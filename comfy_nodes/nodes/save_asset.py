@@ -18,8 +18,8 @@ from typing import Any
 import torch
 
 from galley import sound, sprite
-from galley.assets import copy_with_record, read_record
-from galley.errors import InputError
+from galley.core.errors import InputError
+from galley.core.records import copy_with_record, read_record
 from galley.imaging import clean_faint_alpha
 
 from ..common import CATEGORY, META_IN, ga_errors

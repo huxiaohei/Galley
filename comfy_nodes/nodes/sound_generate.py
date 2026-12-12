@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from galley import audio
 from galley.briefs import MAX_DURATION, MIN_DURATION
-from galley.config import model_choices
+from galley.core.config import model_choices
 from galley.providers.base import SoundRequest
 from galley.sound import requested_seconds
 

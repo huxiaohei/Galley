@@ -12,10 +12,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from galley.assets import read_record
 from galley.briefs import load_briefs, parse_briefs
-from galley.errors import GAError, InputError
-from galley.paths import resolve_repo_path
+from galley.core.errors import GAError, InputError
+from galley.core.paths import resolve_repo_path
+from galley.core.records import read_record
 from galley.style import load_style_card
 
 from .nodes.save_asset import copy_asset, finalize_asset

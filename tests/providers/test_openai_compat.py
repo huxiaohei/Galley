@@ -8,8 +8,8 @@ import pytest
 import responses as rsps
 from PIL import Image
 
-from galley.config import ProviderConfig, Settings
-from galley.errors import InputError, UpstreamError
+from galley.core.config import ProviderConfig, Settings
+from galley.core.errors import InputError, UpstreamError
 from galley.imaging import to_png_bytes
 from galley.providers.base import ImageRequest, Message
 from galley.providers.openai_compat import OpenAICompatProvider

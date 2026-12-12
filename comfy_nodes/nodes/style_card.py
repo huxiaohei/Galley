@@ -4,8 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from galley.errors import InputError
-from galley.paths import resolve_repo_path
+from galley.core.errors import InputError
+from galley.core.paths import resolve_repo_path
 from galley.style import StyleCard, load_style_card
 
 from ..common import CATEGORY, ga_errors

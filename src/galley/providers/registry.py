@@ -1,11 +1,11 @@
 """按配置实例化 provider。"""
 from __future__ import annotations
 
-from ..config import Settings
-from ..errors import InputError
-from .base import Provider, SoundProvider
-from .elevenlabs_sfx import ElevenLabsSFXProvider
-from .openai_compat import OpenAICompatProvider
+from galley.core.config import Settings
+from galley.core.errors import InputError
+from galley.providers.base import Provider, SoundProvider
+from galley.providers.elevenlabs_sfx import ElevenLabsSFXProvider
+from galley.providers.openai_compat import OpenAICompatProvider
 
 
 def get_provider(settings: Settings, name: str) -> Provider:

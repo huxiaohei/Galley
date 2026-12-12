@@ -19,7 +19,7 @@ import numpy.typing as npt
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict
 
-from .errors import InputError, UpstreamError
+from galley.core.errors import InputError, UpstreamError
 
 SR = 44100
 Audio = npt.NDArray[np.float32]

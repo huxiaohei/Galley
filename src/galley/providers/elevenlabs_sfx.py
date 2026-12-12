@@ -9,9 +9,9 @@ from typing import Any
 
 import requests
 
-from ..config import ProviderConfig
-from ..errors import UpstreamError
-from .base import SoundRequest, SoundResult
+from galley.core.config import ProviderConfig
+from galley.core.errors import UpstreamError
+from galley.providers.base import SoundRequest, SoundResult
 
 _BODY_LIMIT = 2000
 DEFAULT_FORMAT = "mp3_44100_128"

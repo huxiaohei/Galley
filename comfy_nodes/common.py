@@ -15,9 +15,9 @@ import torch
 from PIL import Image
 
 from galley import imaging
-from galley.config import Settings, Target, find_config_path, load_settings
-from galley.errors import GAError, InputError, UpstreamError
-from galley.models import all_model_choices
+from galley.core.catalog import all_model_choices
+from galley.core.config import Settings, Target, find_config_path, load_settings
+from galley.core.errors import GAError, InputError, UpstreamError
 from galley.providers.base import ChatResult, ImageResult, Message
 from galley.providers.router import Router
 

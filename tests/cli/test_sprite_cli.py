@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 
 from galley import sprite
 from galley.cli import app as cli
-from galley.paths import REPO_ROOT
+from galley.core.paths import REPO_ROOT
 from tests.conftest import write_cfg
 from tests.test_sprite import WALK, make_sheet
 

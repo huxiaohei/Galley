@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
-from galley.errors import InputError
+from galley.core.errors import InputError
 
 
 def test_apply_sets_number_and_string() -> None:

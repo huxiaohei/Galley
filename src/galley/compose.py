@@ -9,7 +9,7 @@ import yaml
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field, ValidationError
 
-from galley.errors import InputError
+from galley.core.errors import InputError
 
 Box = tuple[int, int, int, int]
 

@@ -10,11 +10,11 @@ from typing import Any
 import requests
 from PIL import Image, UnidentifiedImageError
 
-from ..config import ProviderConfig
-from ..errors import InputError, UpstreamError
-from ..imaging import from_bytes, to_data_url, to_png_bytes
-from . import gemini_image
-from .base import ChatResult, ImageRequest, ImageResult, Message
+from galley.core.config import ProviderConfig
+from galley.core.errors import InputError, UpstreamError
+from galley.imaging import from_bytes, to_data_url, to_png_bytes
+from galley.providers import gemini_image
+from galley.providers.base import ChatResult, ImageRequest, ImageResult, Message
 
 _BODY_LIMIT = 2000
 _REASON_LIMIT = 300

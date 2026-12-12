@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pytest
 
-from galley.config import Pricing
-from galley.errors import BudgetExceeded
-from galley.ledger import Ledger
+from galley.core.config import Pricing
+from galley.core.errors import BudgetExceeded
+from galley.core.ledger import Ledger
 
 
 def test_cost_from_pricing(tmp_path: Path) -> None:
@@ -65,7 +65,7 @@ def test_spent_missing_file_and_bad_lines(tmp_path: Path) -> None:
 
 
 def test_from_settings(tmp_path: Path) -> None:
-    from galley.config import Settings
+    from galley.core.config import Settings
     s = Settings(comfy_root=tmp_path, data_dir=tmp_path / "d", config_dir=tmp_path,
                  pricing={"p:m": Pricing(per_image=1)})
     lg = Ledger.from_settings(s)

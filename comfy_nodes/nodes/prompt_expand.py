@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from galley.briefs import load_briefs
-from galley.errors import InputError
-from galley.paths import resolve_repo_path
+from galley.core.errors import InputError
+from galley.core.paths import resolve_repo_path
 from galley.steps import ASSET_TYPES, expand_key, expand_prompt, feedback_lines
 from galley.style import StyleCard
 

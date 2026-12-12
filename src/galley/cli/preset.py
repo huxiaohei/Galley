@@ -23,12 +23,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from galley import assets, sprite
+from galley import sprite
 from galley.briefs import load_briefs
 from galley.comfy.editor import from_editor_graph, is_editor_graph
 from galley.comfy.workflow import load_workflow, resolve_repo_values
-from galley.errors import InputError
-from galley.paths import resolve_repo_path
+from galley.core import records
+from galley.core.errors import InputError
+from galley.core.paths import resolve_repo_path
 from galley.steps import feedback_lines
 
 EXPAND, QC, SAVE = "expand", "qc", "save"
@@ -116,7 +117,7 @@ def _sheet_from_record(wf: dict[str, Any], record: dict[str, Any]) -> None:
 def _save_next_to(wf: dict[str, Any], png: Path) -> None:
     """新图存到候选图旁边，名字沿用它去掉编号的部分，编号由保存节点接着排。"""
     save = node(wf, SAVE, "保存资产")
-    save.update(subfolder=str(png.parent), name=assets.base_name(png))
+    save.update(subfolder=str(png.parent), name=records.base_name(png))
 
 
 def prune_to(wf: dict[str, Any], keep: str) -> dict[str, Any]:
@@ -138,7 +139,7 @@ def prepare_fix(wf: dict[str, Any], png: Path, record: dict[str, Any], issues: l
                 quality: str | None = None, fidelity: str | None = None) -> dict[str, Any]:
     """「修这张」：只带细节类问题（最多 3 条）和补充；没写的选项沿用预设里的值。"""
     wf = copy.deepcopy(wf)
-    picked = assets.pick_issues(record, issues, details_only=True)
+    picked = records.pick_issues(record, issues, details_only=True)
     lines: list[str] = []
     for text in [i["text"] for i in picked] + notes:
         if text.strip() and text.strip() not in lines:
@@ -174,7 +175,7 @@ def _choice(flag: str, value: str, allowed: tuple[str, ...]) -> None:
 def regen_feedback(record: dict[str, Any], issues: list[int], notes: list[str], *, reset: bool) -> list[str]:
     """修订意见逐轮累积：这张图出图时带的意见（记录里的 feedback）+ 这次选的问题 + 补充，去重保持先后。"""
     earlier = [] if reset else [str(x) for x in record.get("feedback") or [] if isinstance(x, str)]
-    picked = [i["text"] for i in assets.pick_issues(record, issues, details_only=False)]
+    picked = [i["text"] for i in records.pick_issues(record, issues, details_only=False)]
     return feedback_lines("\n".join([*earlier, *picked, *notes]))
 
 
@@ -189,7 +190,7 @@ def prepare_regen(wf: dict[str, Any], png: Path, record: dict[str, Any], issues:
         apply_item(wf, item)  # 素材种类等跟着清单走
     brief = str(record.get("brief") or "").strip()
     if not brief:
-        raise InputError("no_brief", f"这张图的记录里没有描述（brief），不知道该画什么：{assets.record_path(png)}")
+        raise InputError("no_brief", f"这张图的记录里没有描述（brief），不知道该画什么：{records.record_path(png)}")
     expand.update(brief=brief, item=item, feedback="\n".join(regen_feedback(record, issues, notes, reset=reset)))
     if record.get("kind") == "sound":
         duration = record.get("duration")

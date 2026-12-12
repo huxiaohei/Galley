@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .errors import InputError
+from galley.core.errors import InputError
 
 FINAL_BACKUP = "_final_backup"
 _NUMBERED = re.compile(r"(.+)_\d{5}")

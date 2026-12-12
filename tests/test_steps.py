@@ -4,8 +4,9 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from galley.config import Target
-from galley.errors import InputError, UpstreamError
+from galley.core.config import Target
+from galley.core.errors import InputError, UpstreamError
+from galley.core.paths import REPO_ROOT
 from galley.providers.base import ChatResult, Message
 from galley.steps import (
     analyze_reference,
@@ -17,7 +18,7 @@ from galley.steps import (
 )
 from galley.style import StyleCard, load_style_card
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = REPO_ROOT
 
 
 class FakeRouter:

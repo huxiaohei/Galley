@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from galley.errors import ExecutionError, InputError, TimeoutError_, UpstreamError
+from galley.core.errors import ExecutionError, InputError, TimeoutError_, UpstreamError
 
 
 class ComfyClient:

@@ -6,8 +6,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from .errors import InputError
-from .paths import resolve_repo_path
+from galley.core.errors import InputError
+from galley.core.paths import resolve_repo_path
 
 _SPLIT = re.compile(r"[\n;]")
 

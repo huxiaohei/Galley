@@ -1,10 +1,10 @@
 import json
-from pathlib import Path
 from typing import Any
 
 from galley.cli.preset import prune_to
-from galley.config import Settings
-from galley.estimate import estimate_cost, unpriced
+from galley.core.config import Settings
+from galley.core.estimate import estimate_cost, unpriced
+from galley.core.paths import REPO_ROOT
 
 SETTINGS = Settings.model_validate({
     "comfy_root": "/tmp/comfy", "config_dir": "/tmp/cfg",
@@ -19,7 +19,7 @@ TXT, VIS = 0.003 + 0.002, 0.006 + 0.004  # 一次调用按 3000 输入 + 1000 �
 
 
 def _wf() -> dict[str, Any]:
-    raw = (Path(__file__).resolve().parents[1] / "workflows" / "text_to_asset_qc.json").read_text(encoding="utf-8")
+    raw = (REPO_ROOT / "workflows" / "text_to_asset_qc.json").read_text(encoding="utf-8")
     wf: dict[str, Any] = json.loads(raw)
     return wf
 
@@ -50,7 +50,7 @@ def test_fix_and_qc_modes_skip_upstream() -> None:
 
 
 def test_sound_effect_by_requested_seconds() -> None:
-    raw = (Path(__file__).resolve().parents[1] / "workflows" / "sound_effect.json").read_text(encoding="utf-8")
+    raw = (REPO_ROOT / "workflows" / "sound_effect.json").read_text(encoding="utf-8")
     wf: dict[str, Any] = json.loads(raw)
     s = Settings.model_validate({**SETTINGS.model_dump(), "profiles": {**SETTINGS.model_dump()["profiles"],
                                                                        "sound": ["e:sfx"]},
@@ -64,7 +64,7 @@ def test_sound_effect_by_requested_seconds() -> None:
 
 
 def _sfx(pricing: dict[str, Any]) -> tuple[dict[str, Any], Settings]:
-    raw = (Path(__file__).resolve().parents[1] / "workflows" / "sound_effect.json").read_text(encoding="utf-8")
+    raw = (REPO_ROOT / "workflows" / "sound_effect.json").read_text(encoding="utf-8")
     base = SETTINGS.model_dump()
     s = Settings.model_validate({**base, "profiles": {**base["profiles"], "sound": ["e:sfx"]},
                                  "pricing": {**base["pricing"], **pricing}})

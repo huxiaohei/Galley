@@ -18,9 +18,10 @@ from typing import Any
 
 from PIL import Image
 
-from . import assets, audio
-from .audio import Audio, ProcessParams, QCLimits
-from .errors import InputError
+from galley import audio
+from galley.audio import Audio, ProcessParams, QCLimits
+from galley.core import records
+from galley.core.errors import InputError
 
 SOURCE_SUFFIX = ".src.wav"
 PREVIEW_SUFFIX = ".preview.png"
@@ -91,13 +92,13 @@ def save_candidate(folder: Path, name: str, src: Audio, y: Audio, record: dict[s
     audio.preview(y, record.get("qc"), wav.name).save(preview_of(wav), format="PNG")
     out = {**record, "kind": "sound", "file": wav.name, "source": source_of(wav).name,
            "preview": preview_of(wav).name, "saved_at": datetime.now(UTC).isoformat()}
-    assets.write_record(wav, out)
+    records.write_record(wav, out)
     return wav
 
 
 def _checked(wav: Path) -> tuple[Path, dict[str, Any]]:
-    wav = assets.checked_asset(wav, (".wav",))
-    return wav, assets.read_record(wav)
+    wav = records.checked_asset(wav, (".wav",))
+    return wav, records.read_record(wav)
 
 
 def fix_file(wav: Path, ops: dict[str, float]) -> Path:
@@ -119,7 +120,7 @@ def fix_file(wav: Path, ops: dict[str, float]) -> Path:
                                                       "copied_from")}
     new.update(process=info, qc=qc, fix=ops, cost=0.0)  # 本机修整，这一条没有花钱
     new["from"] = wav.name
-    return save_candidate(wav.parent, assets.base_name(wav), src, y, new)
+    return save_candidate(wav.parent, records.base_name(wav), src, y, new)
 
 
 def requalify(wav: Path) -> dict[str, Any]:
@@ -129,7 +130,7 @@ def requalify(wav: Path) -> dict[str, Any]:
     qc = audio.measure(y, target_of(record), params_of(record), limits_of(record))
     audio.preview(y, qc, wav.name).save(preview_of(wav), format="PNG")
     record["qc"] = qc
-    assets.write_record(wav, record)
+    records.write_record(wav, record)
     return qc
 
 
@@ -149,17 +150,17 @@ def credits_line(final: Path, record: dict[str, Any]) -> str:
 
 def add_credits(final: Path) -> str:
     """给定稿的记录写上 credits 那一行，返回它。"""
-    record = assets.read_record(final)
+    record = records.read_record(final)
     line = credits_line(final, record)
     record["credits"] = line
-    assets.write_record(final, record)
+    records.write_record(final, record)
     return line
 
 
 def finalize(wav: Path, name: str, *, force: bool) -> tuple[Path, Path | None, str]:
     """定稿成 <name>.wav 和 <name>.json（原始声音和预览图不跟着拷），候选不删。
     返回（定稿路径，旧定稿的备份或 None，CREDITS 那一行）。"""
-    dest, backup = assets.finalize(wav, name, force=force)
+    dest, backup = records.finalize(wav, name, force=force)
     return dest, backup, add_credits(dest)
 
 

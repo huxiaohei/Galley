@@ -5,10 +5,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from galley import assets, sound
 from galley import audio as audio_lib  # run() 的参数叫 audio（ComfyUI 按输入名传参），模块换个名字
+from galley import sound
 from galley.audio import ProcessParams, QCLimits
-from galley.errors import InputError
+from galley.core import records
+from galley.core.errors import InputError
 
 from ..common import CATEGORY, META_OUT, ga_errors
 from ..tensors import audio_to_np, np_to_audio
@@ -22,11 +23,11 @@ _PER_FILE = ("file", "source", "preview", "saved_at", "credits", "copied_from", 
 
 def _redo_source(path: str) -> tuple[audio_lib.Audio, dict[str, Any]]:
     """「按处理参数重做这条」：从那条候选的原始声音和记录出发。"""
-    wav = assets.checked_asset(Path(path.strip()), (".wav",))
+    wav = records.checked_asset(Path(path.strip()), (".wav",))
     src = sound.source_of(wav)
     if not src.is_file():
         raise InputError("no_source", f"找不到这条音效的原始声音 {src.name}，没法重做")
-    record = assets.read_record(wav)
+    record = records.read_record(wav)
     meta = {k: v for k, v in record.items() if k not in _PER_FILE}
     meta.update({"from": wav.name, "cost": 0.0})  # 重做只在本机算，这一条没有花钱
     return audio_lib.read_wav(src), meta

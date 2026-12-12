@@ -12,8 +12,8 @@ from PIL import Image
 from comfy_nodes import common, nodes
 from comfy_nodes.tensors import pil_to_tensors, tensors_to_pils
 from galley import imaging
-from galley.config import Pricing, Target
-from galley.errors import InputError, UpstreamError
+from galley.core.config import Pricing, Target
+from galley.core.errors import InputError, UpstreamError
 from galley.providers.base import ChatResult, ImageRequest, ImageResult, Message
 from galley.style import StyleCard
 from tests.conftest import write_cfg
@@ -1124,15 +1124,15 @@ def test_size_is_a_dropdown_from_config(tmp_path: pathlib.Path, monkeypatch: pyt
 def test_model_dropdown_includes_upstream_models(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import responses
 
-    from galley import models
+    from galley.core import catalog
 
-    models._MEM.clear()
+    catalog._MEM.clear()
     monkeypatch.setenv("GAME_ART_CONFIG", str(write_cfg(tmp_path, data_dir=str(tmp_path / "data"))))
     monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
     with responses.RequestsMock() as rsps:
         rsps.get("https://example.test/v1/models", json={"data": [{"id": "chat-x"}, {"id": "flux-y"}]})
         choices = nodes.GAPromptExpand.INPUT_TYPES()["required"]["profile"][0]
-    models._MEM.clear()
+    catalog._MEM.clear()
     assert choices[:2] == ["image", "text"] and {"aihubmix:chat-x", "aihubmix:flux-y"} <= set(choices)
 
 

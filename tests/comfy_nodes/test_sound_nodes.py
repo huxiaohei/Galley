@@ -12,7 +12,7 @@ from comfy_nodes.nodes.save_asset import finalize_asset
 from comfy_nodes.tensors import audio_to_np, np_to_audio
 from galley import audio
 from galley.audio import SR
-from galley.config import Pricing, ProviderConfig, Settings, Target
+from galley.core.config import Pricing, ProviderConfig, Settings, Target
 from galley.providers.base import SoundRequest, SoundResult
 from tests.test_audio import hit
 

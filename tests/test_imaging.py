@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from galley.errors import InputError
+from galley.core.errors import InputError
 from galley.imaging import (
     clean_faint_alpha,
     contact_sheet,

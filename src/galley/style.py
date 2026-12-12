@@ -6,7 +6,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ValidationError
 
-from .errors import InputError
+from galley.core.errors import InputError
 
 
 class StyleCard(BaseModel):

@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from galley.errors import InputError
-from galley.paths import resolve_repo_path
+from galley.core.errors import InputError
+from galley.core.paths import resolve_repo_path
 
 UPLOAD_PREFIX = "@upload{"
 

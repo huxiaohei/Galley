@@ -7,7 +7,7 @@ import pytest
 from PIL import Image
 
 from galley import sprite
-from galley.errors import InputError
+from galley.core.errors import InputError
 
 RED = (200, 30, 30, 255)
 

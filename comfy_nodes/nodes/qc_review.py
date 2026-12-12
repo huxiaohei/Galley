@@ -24,7 +24,7 @@ import torch
 from PIL import Image
 
 from galley import imaging
-from galley.errors import GAError, InputError, UpstreamError
+from galley.core.errors import GAError, InputError, UpstreamError
 from galley.providers.base import ImageRequest
 from galley.steps import (
     DEFAULT_QC_STANDARD,

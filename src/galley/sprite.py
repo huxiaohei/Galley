@@ -20,7 +20,7 @@ import numpy.typing as npt
 from PIL import Image, ImageColor
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .errors import InputError
+from galley.core.errors import InputError
 
 # 排几列几行 → 出图的画布（宽, 高），让每格尽量是正方形。只列出图模型画得稳的排法
 LAYOUTS: dict[tuple[int, int], tuple[int, int]] = {

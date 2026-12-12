@@ -6,7 +6,7 @@ from typing import Any
 import torch
 from PIL import Image
 
-from galley.errors import InputError
+from galley.core.errors import InputError
 from galley.providers.base import ImageRequest
 
 from .. import common

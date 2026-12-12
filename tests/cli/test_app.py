@@ -8,8 +8,8 @@ import responses
 from typer.testing import CliRunner
 
 from galley.cli import app as cli
-from galley.errors import ExecutionError, TimeoutError_
-from galley.paths import REPO_ROOT
+from galley.core.errors import ExecutionError, TimeoutError_
+from galley.core.paths import REPO_ROOT
 from tests.conftest import write_cfg
 
 runner = CliRunner()

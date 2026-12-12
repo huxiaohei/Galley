@@ -12,12 +12,12 @@ from typing import Any, Literal, Protocol
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from .briefs import SOUND_ASSET_TYPE
-from .config import Target
-from .errors import InputError, UpstreamError
-from .imaging import flatten_for_review
-from .providers.base import ChatResult, Message
-from .style import StyleCard
+from galley.briefs import SOUND_ASSET_TYPE
+from galley.core.config import Target
+from galley.core.errors import InputError, UpstreamError
+from galley.imaging import flatten_for_review
+from galley.providers.base import ChatResult, Message
+from galley.style import StyleCard
 
 
 class ChatRouter(Protocol):

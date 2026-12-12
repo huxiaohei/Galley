@@ -10,8 +10,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .config import Pricing, Settings, Target
-from .sound import requested_seconds
+from galley.core.config import Pricing, Settings, Target
+from galley.sound import requested_seconds
 
 EST_INPUT_TOKENS = 3000  # 一次文字/看图调用大约的输入 token（含一张图）
 EST_OUTPUT_TOKENS = 1000

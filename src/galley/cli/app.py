@@ -17,17 +17,18 @@ from typing import TYPE_CHECKING, Any
 import typer
 from PIL import Image
 
-from galley import assets, audio, imaging, sound, sprite
+from galley import audio, imaging, sound, sprite
 from galley.cli import preset
 from galley.comfy.client import ComfyClient
 from galley.comfy.editor import to_editor_graph
 from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
-from galley.config import is_sound_model, is_sound_provider, load_settings
-from galley.errors import BudgetExceeded, GAError, InputError
-from galley.estimate import estimate_cost, unpriced
-from galley.ledger import Ledger
-from galley.models import probe_models
-from galley.paths import REPO_ROOT
+from galley.core import records
+from galley.core.catalog import probe_models
+from galley.core.config import is_sound_model, is_sound_provider, load_settings
+from galley.core.errors import BudgetExceeded, GAError, InputError
+from galley.core.estimate import estimate_cost, unpriced
+from galley.core.ledger import Ledger
+from galley.core.paths import REPO_ROOT
 from galley.steps import feedback_lines
 
 if TYPE_CHECKING:
@@ -384,13 +385,13 @@ def _submit(client: ComfyClient, wf: dict[str, Any], timeout: float) -> tuple[st
 def _image_row(png: Path, threshold: float | None = None) -> dict[str, Any]:
     """一张图的结果：路径、质检分数、是否及格、问题列表（带序号、必须改/建议改、细节/构图）。"""
     try:
-        record = assets.read_record(png)
+        record = records.read_record(png)
     except InputError:
         record = {}
-    qc = assets.qc_of(record)
-    row = {"path": str(png), "record": str(assets.record_path(png)),
+    qc = records.qc_of(record)
+    row = {"path": str(png), "record": str(records.record_path(png)),
            "score": qc.get("score") if qc else None, "passed": qc.get("passed") if qc else None,
-           "threshold": threshold, "issues": assets.issues_of(record), "image_cost": record.get("cost")}
+           "threshold": threshold, "issues": records.issues_of(record), "image_cost": record.get("cost")}
     sheet = _sheet_row(png, record)
     if sheet is not None:
         row["sheet"] = sheet
@@ -400,12 +401,12 @@ def _image_row(png: Path, threshold: float | None = None) -> dict[str, Any]:
 def _sound_row(wav: Path) -> dict[str, Any]:
     """一条音效的结果：路径、预览图、质检（合格与否、不合格的几条、各项数字）、估算费用。"""
     try:
-        record = assets.read_record(wav)
+        record = records.read_record(wav)
     except InputError:
         record = {}
     raw = record.get("qc")
     qc: dict[str, Any] = raw if isinstance(raw, dict) else {}
-    return {"kind": "sound", "path": str(wav), "record": str(assets.record_path(wav)),
+    return {"kind": "sound", "path": str(wav), "record": str(records.record_path(wav)),
             "preview": str(sound.preview_of(wav)), "source": str(sound.source_of(wav)), "ok": qc.get("ok"),
             "fails": qc.get("fails") or [], "metrics": qc.get("metrics") or {}, "prompt": record.get("prompt"),
             "cost": record.get("cost")}
@@ -498,11 +499,11 @@ def _mark_preset(pngs: list[Path], preset_path: Path) -> None:
     """在新图的记录里记下用的是哪个预设，之后 fix / regen / qc 不用再写 --preset。"""
     for png in pngs:
         try:
-            record = assets.read_record(png)
+            record = records.read_record(png)
         except InputError:
             continue
         record["preset"] = str(preset_path)
-        assets.write_record(png, record)
+        records.write_record(png, record)
 
 
 def _resolve_preset(given: Path | None, record: dict[str, Any], png: Path) -> Path:
@@ -607,8 +608,8 @@ DRY_RUN_OPT = typer.Option(False, "--dry-run", help="只打印要提交的工作
 
 def _load_for(image: Path, preset_opt: Path | None) -> tuple[Path, dict[str, Any], Path, ComfyClient,
                                                              dict[str, Any]]:
-    png = assets.checked_asset(image, assets.SUFFIXES)
-    record = assets.read_record(png)
+    png = records.checked_asset(image, records.SUFFIXES)
+    record = records.read_record(png)
     preset_path = _resolve_preset(preset_opt, record, png)
     client = ComfyClient(load_settings().comfy_url)
     wf = preset.load_preset(preset_path, client.object_info())
@@ -707,7 +708,7 @@ def qc(
     音效（.wav）在本机量指标（时长、开头空当、峰值、削波、响度），重画波形频谱图，不花钱、不用开 ComfyUI。"""
     def body() -> None:
         if sound.is_sound(image):
-            wav = assets.checked_asset(image, (".wav",))
+            wav = records.checked_asset(image, (".wav",))
             sound.requalify(wav)
             _report_sounds([_sound_row(wav)], 0.0, as_json)
             return
@@ -720,10 +721,10 @@ def qc(
             _emit_json(wf)
             return
         prompt_id, entry = _submit(client, wf, timeout)
-        record = assets.read_record(png)  # 等待期间可能被别处改过，写回前重新读
+        record = records.read_record(png)  # 等待期间可能被别处改过，写回前重新读
         record["qc"] = preset.qc_result(entry)
         record.setdefault("preset", str(preset_path_))
-        assets.write_record(png, record)
+        records.write_record(png, record)
         _report_images(prompt_id, tag, [png], wf, as_json)
 
     _guarded(as_json, body)
@@ -747,10 +748,10 @@ def final(
         if sound.is_sound(image):
             if split or layout != "grid":
                 raise InputError("bad_option", "--layout 和 --split 只对序列图有用")
-            wav = assets.checked_asset(image, (".wav",))
-            dest, backup, credits = sound.finalize(wav, name or assets.base_name(wav), force=force)
+            wav = records.checked_asset(image, (".wav",))
+            dest, backup, credits = sound.finalize(wav, name or records.base_name(wav), force=force)
             if as_json:
-                _emit_json({"ok": True, "path": str(dest), "record": str(assets.record_path(dest)), "from": str(wav),
+                _emit_json({"ok": True, "path": str(dest), "record": str(records.record_path(dest)), "from": str(wav),
                             "backup": str(backup) if backup else None, "cost": 0.0, "credits": credits})
             else:
                 typer.echo(str(dest))
@@ -758,16 +759,16 @@ def final(
                 if backup:
                     _err(f"旧定稿已备份到 {backup}")
             return
-        png = assets.checked_asset(image)
-        spec = sprite.spec_from_record(assets.read_record(png))
+        png = records.checked_asset(image)
+        spec = sprite.spec_from_record(records.read_record(png))
         if spec is None and (split or layout != "grid"):
             raise InputError("not_a_sheet", f"--layout 和 --split 只对序列图有用，这张图的记录里没有 sheet：{png}")
         if layout not in ("grid", "row"):
             raise InputError("bad_option", f"--layout 只能是 grid 或 row：{layout!r}")
-        dest, backup = assets.finalize(png, name or assets.base_name(png), force=force)
+        dest, backup = records.finalize(png, name or records.base_name(png), force=force)
         exported = sprite.export_final(dest, spec, layout=layout, split=split) if spec is not None else {}
         if as_json:
-            _emit_json({"ok": True, "path": str(dest), "record": str(assets.record_path(dest)), "from": str(png),
+            _emit_json({"ok": True, "path": str(dest), "record": str(records.record_path(dest)), "from": str(png),
                         "backup": str(backup) if backup else None, "cost": 0.0, **exported})
         else:
             typer.echo(str(dest))
@@ -788,8 +789,8 @@ def compare(
 ) -> None:
     """把几条音效的波形频谱图竖着拼成一张对照图，给听不了声音的人比较。本机处理，不花钱。"""
     def body() -> None:
-        wavs = [assets.checked_asset(f, (".wav",)) for f in files]
-        dest = (out or wavs[0].with_name(f"{assets.base_name(wavs[0])}_compare.png")).expanduser()
+        wavs = [records.checked_asset(f, (".wav",)) for f in files]
+        dest = (out or wavs[0].with_name(f"{records.base_name(wavs[0])}_compare.png")).expanduser()
         sound.compare_image(wavs).save(dest, format="PNG")
         if as_json:
             _emit_json({"ok": True, "path": str(dest), "files": [str(w) for w in wavs], "cost": 0.0})
@@ -816,8 +817,8 @@ def slice_(
         png = image.expanduser().resolve()
         if png.suffix.lower() != ".png" or not png.is_file() or sprite.is_sidecar(png):
             raise InputError("bad_asset", f"找不到这张序列图（要写原图 .png 的路径，不是 .aligned.png）：{png}")
-        has_record = assets.record_path(png).is_file()
-        record = assets.read_record(png) if has_record else {}
+        has_record = records.record_path(png).is_file()
+        record = records.read_record(png) if has_record else {}
         kept = record.get("sheet")
         old: dict[str, Any] = kept if isinstance(kept, dict) else {}
         given = {"cols": cols, "rows": rows, "anchor": anchor, "fps": fps, "loop": loop, "background": background}
@@ -828,7 +829,7 @@ def slice_(
         sheet = sprite.process(png, sprite.make_spec(**values))
         if has_record:
             record["sheet"] = sheet
-            assets.write_record(png, record)
+            records.write_record(png, record)
         row = _sheet_row(png, {"sheet": sheet}) or {}
         if as_json:
             _emit_json({"ok": True, "path": str(png), "sheet": row, "cost": 0.0})
@@ -868,7 +869,7 @@ def fit_file(path: Path, ratio: float, tolerance: float, backup: bool, dry_run: 
         row["reason"] = "没有透明底，量不出主体"
         return row
     side = path.with_suffix(".json")
-    if side.is_file() and sprite.spec_from_record(assets.read_record(path)) is not None:
+    if side.is_file() and sprite.spec_from_record(records.read_record(path)) is not None:
         row["reason"] = "这是序列图，各帧由切帧时对齐，不调整整张图的主体大小"
         return row
     goal = imaging.subject_target(img, ratio) or ratio

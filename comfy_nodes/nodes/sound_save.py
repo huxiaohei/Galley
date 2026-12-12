@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from galley import audio, sound
-from galley.errors import InputError
+from galley.core.errors import InputError
 
 from ..common import CATEGORY, META_IN, ga_errors
 from ..tensors import audio_to_np

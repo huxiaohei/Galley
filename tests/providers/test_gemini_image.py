@@ -7,8 +7,8 @@ import pytest
 import responses as rsps
 from PIL import Image
 
-from galley.config import ProviderConfig
-from galley.errors import InputError, UpstreamError
+from galley.core.config import ProviderConfig
+from galley.core.errors import InputError, UpstreamError
 from galley.imaging import to_png_bytes
 from galley.providers import gemini_image
 from galley.providers.base import ImageRequest

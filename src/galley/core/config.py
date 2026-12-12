@@ -10,8 +10,8 @@ from typing import Any, Self
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .errors import InputError
-from .paths import REPO_ROOT
+from galley.core.errors import InputError
+from galley.core.paths import REPO_ROOT
 
 EXAMPLE_CONFIG = REPO_ROOT / "config" / "config.example.yaml"
 

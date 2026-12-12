@@ -5,9 +5,10 @@ import pytest
 from PIL import Image
 
 from galley.compose import Layout, compose, load_layout
-from galley.errors import InputError
+from galley.core.errors import InputError
+from galley.core.paths import REPO_ROOT
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = REPO_ROOT
 # 示例字体不随仓库分发（见 examples/fonts/README.md）；没下载时跳过依赖它的测试
 needs_demo_font = pytest.mark.skipif(
     not (ROOT / "examples/fonts/SourceHanSerifHK-Bold.otf").is_file(), reason="未下载示例字体")

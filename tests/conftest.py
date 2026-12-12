@@ -5,7 +5,9 @@ from typing import Any
 import pytest
 import yaml
 
-REPO = Path(__file__).resolve().parents[1]
+from galley.core.paths import REPO_ROOT
+
+REPO = REPO_ROOT
 
 # 依赖 torch 的测试（ComfyUI 节点相关）在没有 torch 的环境里整体跳过收集
 collect_ignore: list[str] = []

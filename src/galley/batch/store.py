@@ -19,9 +19,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from galley.errors import InputError
-
-from .manifest import Manifest
+from galley.batch.manifest import Manifest
+from galley.core.errors import InputError
 
 
 class BatchStore:

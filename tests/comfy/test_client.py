@@ -9,7 +9,7 @@ import requests
 import responses
 
 from galley.comfy.client import ComfyClient
-from galley.errors import ExecutionError, InputError, TimeoutError_, UpstreamError
+from galley.core.errors import ExecutionError, InputError, TimeoutError_, UpstreamError
 
 BASE = "http://comfy.test:8188"
 

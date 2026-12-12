@@ -6,7 +6,7 @@ import pytest
 
 from galley import audio
 from galley.audio import SR, ProcessParams
-from galley.errors import InputError
+from galley.core.errors import InputError
 
 
 def hit(lead_s: float = 0.005, body_s: float = 0.6, amp: float = 0.5, seed: int = 0) -> audio.Audio:

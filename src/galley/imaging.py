@@ -8,7 +8,7 @@ from typing import Literal, cast
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-from galley.errors import InputError
+from galley.core.errors import InputError
 
 
 def to_png_bytes(img: Image.Image) -> bytes:
@@ -35,7 +35,7 @@ def _rembg_hint() -> str:
     """ComfyUI 实际运行在 <comfy_root>/.venv；尽量用配置里的 comfy_root 拼出安装命令。"""
     root = _DEFAULT_COMFY_ROOT
     try:
-        from .config import load_settings
+        from galley.core.config import load_settings
         root = str(load_settings().comfy_root)
     except Exception:
         pass

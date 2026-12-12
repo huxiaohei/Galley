@@ -8,8 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from .config import Pricing, Settings
-from .errors import BudgetExceeded
+from galley.core.config import Pricing, Settings
+from galley.core.errors import BudgetExceeded
 
 
 class LedgerEntry(BaseModel):

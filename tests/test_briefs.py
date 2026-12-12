@@ -3,9 +3,10 @@ from pathlib import Path
 import pytest
 
 from galley.briefs import load_briefs, parse_briefs
-from galley.errors import InputError
+from galley.core.errors import InputError
+from galley.core.paths import REPO_ROOT
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = REPO_ROOT
 
 
 def test_example_briefs_load() -> None:

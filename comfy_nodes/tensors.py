@@ -20,7 +20,7 @@ import numpy.typing as npt
 import torch
 from PIL import Image
 
-from galley.errors import InputError
+from galley.core.errors import InputError
 
 
 def pil_to_tensors(images: list[Image.Image]) -> tuple[torch.Tensor, torch.Tensor]:

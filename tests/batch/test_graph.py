@@ -11,10 +11,10 @@ from typer.testing import CliRunner
 from galley.batch import graph as G
 from galley.batch.store import BatchStore
 from galley.cli import app as cli
-from galley.config import Pricing, Settings
-from galley.errors import ExecutionError, GAError, InputError, TimeoutError_, UpstreamError
-from galley.ledger import Ledger
-from galley.paths import REPO_ROOT
+from galley.core.config import Pricing, Settings
+from galley.core.errors import ExecutionError, GAError, InputError, TimeoutError_, UpstreamError
+from galley.core.ledger import Ledger
+from galley.core.paths import REPO_ROOT
 from galley.steps import QCResult
 from galley.style import StyleCard
 
@@ -372,7 +372,7 @@ def test_cli_rerun_and_bad_item_arg(cli_env: Env) -> None:
 
 
 def test_comfy_unreachable_aborts_run_resumable(fake_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    from galley.errors import UpstreamError
+    from galley.core.errors import UpstreamError
     orig, state = fake_env.client.submit, {"down": True}
 
     def down(wf: JSON) -> str:
@@ -509,7 +509,7 @@ def test_wait_timeout_or_comfy_5xx_halts_run_resumable(
 
 
 def test_comfy_4xx_still_fails_only_that_item(fake_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    from galley.errors import UpstreamError
+    from galley.core.errors import UpstreamError
     orig = fake_env.client.wait
 
     def bad(pid: str, timeout: float) -> JSON:

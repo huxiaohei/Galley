@@ -5,8 +5,8 @@ import pytest
 import yaml
 
 from galley.batch.manifest import load_manifest
-from galley.errors import InputError
-from galley.paths import REPO_ROOT
+from galley.core.errors import InputError
+from galley.core.paths import REPO_ROOT
 
 
 def _write(tmp_path: Path, **kw: Any) -> Path:

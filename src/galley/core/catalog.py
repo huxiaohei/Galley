@@ -8,8 +8,8 @@ from typing import Any
 
 import requests
 
-from .config import Settings, is_sound_model, is_sound_provider, model_choices
-from .errors import GAError
+from galley.core.config import Settings, is_sound_model, is_sound_provider, model_choices
+from galley.core.errors import GAError
 
 CACHE_FILE = "models_cache.json"
 TTL = 3600.0          # 列表多久重新请求一次（秒）
