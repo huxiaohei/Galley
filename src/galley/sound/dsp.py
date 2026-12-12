@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import io
 import math
-import os
-import shutil
 import subprocess
 import wave
 from pathlib import Path
@@ -19,6 +17,7 @@ import numpy.typing as npt
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict
 
+from galley.core import media
 from galley.core.errors import InputError, UpstreamError
 
 SR = 44100
@@ -32,7 +31,6 @@ CUT_FRAME_S = 0.005      # 判断"安静"用的小段长度
 QUIET_RATIO = 4.0        # 能量不超过最安静处的这么多倍，就算"够安静"
 EARLY_S = 0.1            # "前 0.1 秒占了多少能量"
 FOCUS_S = 0.05           # "能量最集中的 50 毫秒"
-FFMPEG_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 
 
 # ---------------------------------------------------------------- 参数
@@ -134,22 +132,9 @@ def write_wav(path: Path, x: Audio) -> None:
 
 
 def find_ffmpeg(configured: str = "") -> str:
-    """找 ffmpeg：配置里写了就用它，否则按 PATH、/opt/homebrew/bin、/usr/local/bin 的顺序找。"""
-    if configured:
-        p = Path(configured).expanduser()
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-        raise InputError("no_ffmpeg", f"配置里写的 ffmpeg 不存在或不能执行：{p}")
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    for d in FFMPEG_DIRS:
-        p = Path(d) / "ffmpeg"
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-    raise InputError("no_ffmpeg", (
-        "找不到 ffmpeg，解码不了 mp3。请先安装（brew install ffmpeg），"
-        "或在 config.yaml 里写 ffmpeg: <完整路径>；也可以把音效的 output_format 改成 pcm_44100（要较高档的套餐）"))
+    """找解码 mp3 用的 ffmpeg（见 core/media.py）。"""
+    return media.find_ffmpeg(configured, purpose="解码不了 mp3",
+                             hint="也可以把音效的 output_format 改成 pcm_44100（要较高档的套餐）")
 
 
 def decode(data: bytes, fmt: str, *, ffmpeg: str = "") -> Audio:

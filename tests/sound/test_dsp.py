@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from galley.core import media
 from galley.core.errors import InputError
 from galley.sound import dsp
 from galley.sound.dsp import SR, ProcessParams
@@ -101,7 +102,7 @@ def test_decode_mp3_without_ffmpeg(tmp_path: Path) -> None:
 
 def test_find_ffmpeg_reports_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("shutil.which", lambda _n: None)
-    monkeypatch.setattr(dsp, "FFMPEG_DIRS", ())
+    monkeypatch.setattr(media, "FFMPEG_DIRS", ())
     with pytest.raises(InputError) as e:
         dsp.find_ffmpeg()
     assert "brew install ffmpeg" in e.value.message
