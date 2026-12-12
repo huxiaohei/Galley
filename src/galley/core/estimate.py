@@ -16,6 +16,7 @@ from galley.sound.candidates import requested_seconds
 EST_INPUT_TOKENS = 3000  # 一次文字/看图调用大约的输入 token（含一张图）
 EST_OUTPUT_TOKENS = 1000
 LAZY_QC_INPUTS = ("image", "mask", "meta")  # 「质检结果」在修图/补质检时不向上游要的输入
+VIDEO_SECONDS = 6  # 「图生视频」没写 seconds 时每段的秒数（和 anim.pipeline.TAKE_SECONDS 一致）
 LAZY_SOUND_INPUTS = ("audio", "meta")  # 「本机处理」重做时（source 不为空）不向上游要的输入
 
 
@@ -84,7 +85,8 @@ def _executed(wf: dict[str, Any]) -> set[str]:
     return seen
 
 
-Charge = tuple[str, tuple[str, ...], float]  # (chat / image / sound，可能用到的模型组（取最贵的），次数、张数或秒数)
+# (chat / image / sound / video，可能用到的模型组（取最贵的），次数、张数或秒数)
+Charge = tuple[str, tuple[str, ...], float]
 
 
 def _charges(wf: dict[str, Any]) -> list[Charge]:
@@ -108,6 +110,13 @@ def _charges(wf: dict[str, Any]) -> list[Charge]:
         elif cls == "GalleySoundGenerate":
             seconds = requested_seconds(float(ins.get("duration") or 0))
             out.append(("sound", (str(ins.get("profile", "sound")),), seconds))
+        elif cls == "GalleyMotionExpand":
+            out.append(("chat", (str(ins.get("profile", "text")),), 1))
+        elif cls == "GalleyVideoGenerate":  # 按"要几段"全额估：已经有的段不再花钱，所以是上限
+            seconds = float(ins.get("seconds") or VIDEO_SECONDS)
+            out += [("video", (str(ins.get("profile", "video")),), seconds)] * n
+        elif cls == "GalleyAnimReview" and ins.get("qc", True) is not False:
+            out.append(("chat", (str(ins.get("profile", "vision")),), 1))
         elif cls == "GalleyQCScore":
             out.append(("chat", (str(ins.get("profile", "vision")),), images))
         elif cls == "GalleyQCReview":
@@ -136,7 +145,7 @@ def _qc_review_charges(ins: dict[str, Any], job: dict[str, Any] | None, images: 
 def _cost(settings: Settings, kind: str, profile: str, qty: float) -> float:
     if kind == "image":
         return image_cost(settings, profile, int(qty))
-    if kind == "sound":
+    if kind in ("sound", "video"):
         return sound_cost(settings, profile, qty)
     return chat_cost(settings, profile, int(qty))
 
@@ -153,14 +162,14 @@ def _has_rate(kind: str, p: Pricing | None) -> bool:
         return False
     if kind == "image":
         return p.per_image > 0
-    if kind == "sound":
+    if kind in ("sound", "video"):
         return p.per_second > 0
     return p.per_1k_input_tokens > 0 or p.per_1k_output_tokens > 0
 
 
 def unpriced(wf: dict[str, Any], settings: Settings) -> dict[str, list[str]]:
-    """这次运行会用到、但配置里没写单价的模型。generate：出图、改图、出音效的（费用的大头，缺了估算就没有意义）；
-    chat：文字和看图的（缺了估算只是偏低）。"""
+    """这次运行会用到、但配置里没写单价的模型。generate：出图、改图、出音效、出视频的（费用的大头，缺了估算就没有意义）；
+    chat：文字和看图的；视频也算 generate（缺了估算只是偏低）。"""
     out: dict[str, set[str]] = {"generate": set(), "chat": set()}
     for kind, profiles, _ in _charges(wf):
         for profile in profiles:

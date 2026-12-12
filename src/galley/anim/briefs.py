@@ -1,0 +1,135 @@
+"""动作清单：一个角色一份，列出要做的动作，和出图的描述清单是一个意思。
+
+    character: hj_boss_guanhai
+    master: masters/hj_boss_guanhai.png   # 定稿图，相对清单所在的文件夹；旁边的 .json 一起读
+    key: auto                             # 抠图底色：auto，或写成 #ff00ff 这样的颜色
+    target_height: 256                    # 后期高度（像素）
+    finish: hd                            # 可选：hd / pixel / hibit
+    actions:
+      - id: attack
+        action: attack                    # 动作类型，见 ACTION_KINDS
+        brief: 双手举刀从右上方劈向左下方
+        duration: 0.7                     # 可选：成品时长（秒），默认取动作类型的值
+        hit: 0.4                          # 可选：打击点在第几成的位置（只对单次动作有意义）
+
+清单在提交之前就校验：id 不重复、动作类型认得、时长和打击点在范围内。
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from galley.core.errors import InputError
+
+# 动作类型 → 剪辑方式。loop 挑一段首尾相接的循环；oneshot 调节奏、只播一遍；
+# hold 播一遍后停在最后的姿势（胜利、倒地）。名字和上游 prepare 的动作模板一一对应。
+ACTION_KINDS: dict[str, Literal["loop", "oneshot", "hold"]] = {
+    "idle": "loop", "walk": "loop", "run": "loop",
+    "attack": "oneshot", "cast": "oneshot", "guard": "oneshot", "hurt": "oneshot",
+    "victory": "hold", "defeat": "hold",
+}
+# 没写 duration 时成品的时长（秒）：上游各动作的经验值，循环动作取一个周期附近
+DEFAULT_SECONDS = {"idle": 2.6, "walk": 0.8, "run": 0.5, "attack": 0.7, "cast": 1.2, "guard": 1.0,
+                   "hurt": 0.5, "victory": 1.2, "defeat": 1.2}
+FINISHES = ("hd", "pixel", "hibit")
+MIN_SECONDS, MAX_SECONDS = 0.2, 6.0
+_ID = re.compile(r"^[\w\-.]+$")
+_COLOUR = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+class AnimAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1)
+    action: str
+    brief: str = Field(min_length=1)
+    duration: float | None = Field(default=None, ge=MIN_SECONDS, le=MAX_SECONDS)
+    hit: float | None = Field(default=None, gt=0, lt=1)
+
+    @field_validator("id")
+    @classmethod
+    def _id(cls, value: str) -> str:
+        if not _ID.match(value):
+            raise ValueError("id 只能用字母、数字、汉字和 _ - .")
+        return value
+
+    @field_validator("action")
+    @classmethod
+    def _action(cls, value: str) -> str:
+        if value not in ACTION_KINDS:
+            raise ValueError(f"动作类型只能是 {' / '.join(ACTION_KINDS)}")
+        return value
+
+    @property
+    def kind(self) -> Literal["loop", "oneshot", "hold"]:
+        return ACTION_KINDS[self.action]
+
+    @property
+    def seconds(self) -> float:
+        return self.duration if self.duration is not None else DEFAULT_SECONDS[self.action]
+
+
+class AnimBriefs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    character: str = Field(min_length=1)
+    master: str = Field(min_length=1)
+    key: str = "auto"
+    target_height: int = Field(default=256, ge=16, le=2048)
+    finish: Literal["hd", "pixel", "hibit"] = "hd"
+    actions: list[AnimAction] = Field(min_length=1)
+    folder: Path = Field(default=Path("."), exclude=True)  # 清单所在的文件夹，相对路径从这里算
+
+    @field_validator("key")
+    @classmethod
+    def _key(cls, value: str) -> str:
+        if value != "auto" and not _COLOUR.match(value):
+            raise ValueError("key 写 auto，或者 #ff00ff 这样的颜色")
+        return value.lower()
+
+    @model_validator(mode="after")
+    def _unique(self) -> AnimBriefs:
+        seen: set[str] = set()
+        for a in self.actions:
+            if a.id in seen:
+                raise ValueError(f"动作 id 重复：{a.id}")
+            seen.add(a.id)
+        return self
+
+    def master_path(self) -> Path:
+        path = Path(self.master).expanduser()
+        return path if path.is_absolute() else (self.folder / path).resolve()
+
+    def get(self, item: str) -> AnimAction:
+        for a in self.actions:
+            if a.id == item:
+                return a
+        raise InputError("unknown_item", f"动作清单里没有 {item}", {"available": [a.id for a in self.actions]})
+
+
+def parse_anim_briefs(text: str, *, folder: Path, where: str = "拖入的内容") -> AnimBriefs:
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise InputError("bad_briefs", f"动作清单不是合法的 YAML: {where}（{e}）") from e
+    if not isinstance(data, dict) or "actions" not in data:
+        raise InputError("bad_briefs", f"这不是一份动作清单: {where}（需要 character、master 和 actions）")
+    try:
+        return AnimBriefs.model_validate({**data, "folder": folder})
+    except ValidationError as e:
+        first = e.errors()[0]
+        place = ".".join(str(p) for p in first["loc"])
+        raise InputError("bad_briefs", f"动作清单格式不对: {where}（{place}：{first['msg']}）") from e
+
+
+def load_anim_briefs(path: Path) -> AnimBriefs:
+    path = Path(path).expanduser().resolve()
+    if path.suffix.lower() not in {".yaml", ".yml"}:
+        raise InputError("bad_briefs", f"动作清单必须是 .yaml 文件：{path}")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise InputError("bad_briefs", f"读取动作清单失败: {path}（{e}）") from e
+    return parse_anim_briefs(text, folder=path.parent, where=str(path))

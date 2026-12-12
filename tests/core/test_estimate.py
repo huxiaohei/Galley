@@ -86,3 +86,19 @@ def test_unpriced_lists_models_without_a_price() -> None:
     assert unpriced(wf, s) == {"generate": [], "chat": []}
     wf["proc"]["inputs"]["source"] = "/x/hit_1_00001.wav"  # 重做不调模型，没有单价也无所谓
     assert unpriced(wf, _sfx({})[1]) == {"generate": [], "chat": []}
+
+
+
+def test_video_and_motion_charges() -> None:
+    base = SETTINGS.model_dump()
+    s = Settings.model_validate({**base, "profiles": {**base["profiles"], "video": ["v:wan"]},
+                                 "pricing": {**base["pricing"], "v:wan": {"per_second": 0.141}}})
+    wf: dict[str, Any] = {
+        "act": {"class_type": "GalleyAnimAction", "inputs": {}},
+        "expand": {"class_type": "GalleyMotionExpand", "inputs": {"profile": "text", "anim": ["act", 0]}},
+        "gen": {"class_type": "GalleyVideoGenerate",
+                "inputs": {"anim": ["expand", 0], "profile": "video", "n": 2, "seconds": 6}},
+    }
+    assert estimate_cost(wf, s) == round(TXT + 2 * 6 * 0.141, 4)
+    assert unpriced(wf, s) == {"generate": [], "chat": []}
+    assert unpriced(wf, SETTINGS) == {"generate": [], "chat": []}  # 没有 video 组：没有目标可查
