@@ -27,7 +27,7 @@ from galley.batch.store import BatchStore
 from galley.comfy.client import ComfyClient
 from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
 from galley.core.config import Settings, load_settings
-from galley.core.errors import BudgetExceeded, ExecutionError, GAError, InputError
+from galley.core.errors import BudgetExceeded, ExecutionError, GalleyError, InputError
 from galley.core.ledger import Ledger
 from galley.image.sheet_preview import contact_sheet
 from galley.prompting.qc import QCResult, qc_score
@@ -174,7 +174,7 @@ def _attempt_no(it: ItemState, k: int | None = None) -> int:
     return it.get("offset", 0) + (it["attempts"] if k is None else k)
 
 
-def _halts_run(e: GAError) -> bool:
+def _halts_run(e: GalleyError) -> bool:
     """ComfyUI 不可达 / 等待超时 / ComfyUI 5xx：属于环境问题而非该项本身，中止运行等待续跑。"""
     if e.code in ("comfy_unreachable", "comfy_wait_timeout"):
         return True
@@ -247,7 +247,7 @@ def build_graph(m: Manifest, store: BatchStore, deps: Deps) -> StateGraph[BatchS
                 if prompt_id is None:  # 续等已提交的任务不花新钱，不查预算
                     budget = await_budget(budget)
                 pngs = run_comfy(item_id, it["brief"], k, prompt_id)
-            except GAError as e:
+            except GalleyError as e:
                 if _halts_run(e):  # 不是单项的问题：中止本次运行，galley batch resume 续跑（会续等已提交的任务）
                     e.details["resume"] = f"galley batch resume {store.root}"
                     raise
@@ -268,7 +268,7 @@ def build_graph(m: Manifest, store: BatchStore, deps: Deps) -> StateGraph[BatchS
                     img = im.convert("RGBA")
                 r = deps.qc(deps.router, img, brief=it["brief"], style=style, threshold=m.qc_threshold, tag=tag)
                 cands.append({**c, "qc": r.model_dump()})
-        except (GAError, OSError) as e:  # OSError：下载的图打不开
+        except (GalleyError, OSError) as e:  # OSError：下载的图打不开
             it.update({"status": "needs_review", "error": f"质检失败：{getattr(e, 'message', e)}"})
             return {"items": {**state["items"], item_id: it}}
         it["candidates"] = cands

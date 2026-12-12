@@ -91,7 +91,7 @@ def test_rembg_hint_uses_comfy_root_from_settings(tmp_path: Path, monkeypatch: p
     import yaml
     cfg = tmp_path / "c.yaml"
     cfg.write_text(yaml.safe_dump({"comfy_root": str(tmp_path / "MyComfy")}))
-    monkeypatch.setenv("GAME_ART_CONFIG", str(cfg))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
     from galley.image.alpha import _rembg_hint
     h = _rembg_hint()
     assert f"{tmp_path / 'MyComfy'}/.venv/bin/python3 -m pip install rembg" in h
@@ -99,7 +99,7 @@ def test_rembg_hint_uses_comfy_root_from_settings(tmp_path: Path, monkeypatch: p
 
 
 def test_rembg_hint_falls_back_when_config_broken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GAME_ART_CONFIG", str(tmp_path / "missing.yaml"))
+    monkeypatch.setenv("GALLEY_CONFIG", str(tmp_path / "missing.yaml"))
     from galley.image.alpha import _rembg_hint
     assert "Documents/ComfyUI/.venv/bin/python3 -m pip install rembg" in _rembg_hint()
 

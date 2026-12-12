@@ -24,7 +24,7 @@ from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
 from galley.core import records
 from galley.core.catalog import probe_models
 from galley.core.config import is_sound_model, is_sound_provider, load_settings
-from galley.core.errors import BudgetExceeded, GAError, InputError
+from galley.core.errors import BudgetExceeded, GalleyError, InputError
 from galley.core.estimate import estimate_cost, unpriced
 from galley.core.ledger import Ledger
 from galley.core.paths import REPO_ROOT
@@ -46,10 +46,12 @@ batch_app = typer.Typer(help="批量生成：清单 → 候选 → 质检 → �
 app.add_typer(batch_app, name="batch")
 
 EDITOR_DIR = "editor"  # workflows/editor/：由 API 格式生成的编辑器（图）格式，供 ComfyUI 侧边栏打开
-NODES_LINK = "game_art_nodes"  # 不能叫 game_art：ComfyUI 按目录名导入，会遮蔽核心包
+NODES_LINK = "galley_nodes"  # 不能叫 galley：ComfyUI 按目录名导入，会遮蔽核心包
 WORKFLOWS_LINK = "Galley"  # 编辑器侧边栏"工作流"里看到的文件夹名
-OLD_WORKFLOWS_LINK = "game_art"  # 改名前的文件夹名：指向本仓库时安装命令会把它换掉
-GA_NODE_MARKER = "GACloudGenerate"
+# 改名前的链接名：指向本仓库时安装命令会把它们去掉（节点包、侧边栏的工作流文件夹）
+OLD_NODES_LINKS = ("game_art_nodes",)
+OLD_WORKFLOWS_LINKS = ("game_art", "GameArt")
+GALLEY_NODE_MARKER = "GalleyCloudGenerate"
 
 
 # ---------------------------------------------------------------- 公共
@@ -62,7 +64,7 @@ def _emit_json(obj: Any) -> None:
 
 
 def _guarded(as_json: bool, fn: Callable[[], None]) -> None:
-    """统一错误出口：GAError 按 exit_code 退出，--json 时 stdout 为错误对象。"""
+    """统一错误出口：GalleyError 按 exit_code 退出，--json 时 stdout 为错误对象。"""
     try:
         try:
             fn()
@@ -71,7 +73,7 @@ def _guarded(as_json: bool, fn: Callable[[], None]) -> None:
             where = f"（路径：{path}）" if path else ""
             raise InputError("io_error", f"文件系统操作失败：{e.strerror or e}{where}",
                              {"path": str(path) if path else None, "cause": type(e).__name__}) from e
-    except GAError as e:
+    except GalleyError as e:
         _err(f"错误 [{e.code}] {e.message}")
         resume = e.details.get("resume") if isinstance(e.details, dict) else None
         if resume:
@@ -182,14 +184,14 @@ def config_check(as_json: bool = typer.Option(False, "--json", help="stdout 输�
         else:
             add("ComfyUI", True, f"{settings.comfy_url} 可访问")
             try:
-                loaded = GA_NODE_MARKER in client.object_info()
-            except GAError as e:
-                add("GA 节点", False, e.message, "确认 ComfyUI 运行正常", kind="upstream")
+                loaded = GALLEY_NODE_MARKER in client.object_info()
+            except GalleyError as e:
+                add("Galley 节点", False, e.message, "确认 ComfyUI 运行正常", kind="upstream")
             else:
                 if loaded:
-                    add("GA 节点", True, f"ComfyUI 已加载 {GA_NODE_MARKER}")
+                    add("Galley 节点", True, f"ComfyUI 已加载 {GALLEY_NODE_MARKER}")
                 else:
-                    add("GA 节点", False, f"ComfyUI 未加载 {GA_NODE_MARKER}",
+                    add("Galley 节点", False, f"ComfyUI 未加载 {GALLEY_NODE_MARKER}",
                         "运行 galley comfy install 后重启 ComfyUI")
         ok = all(c["ok"] for c in checks)
         code = 0 if ok else (3 if any(not c["ok"] and c["kind"] == "local" for c in checks) else 4)
@@ -228,7 +230,7 @@ def comfy_install(
     comfy_root: Path | None = typer.Option(None, "--comfy-root", help="ComfyUI 根目录，默认取配置中的 comfy_root"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """把 GA 节点包与工作流目录以符号链接装入 ComfyUI（幂等）。"""
+    """把 Galley 节点包与工作流目录以符号链接装入 ComfyUI（幂等）。"""
     def body() -> None:
         root = (comfy_root.expanduser() if comfy_root else load_settings().comfy_root)
         if not root.is_dir():
@@ -237,15 +239,18 @@ def comfy_install(
         editor_dir.mkdir(parents=True, exist_ok=True)
         # 编辑器只能打开图格式，所以链接到 workflows/editor/；早期版本链接的是 workflows/（API 格式），自动改指
         plan: list[tuple[Path, Path, Path | None]] = [
-            (root / "custom_nodes" / NODES_LINK, REPO_ROOT / "comfy_nodes", None),
+            (root / "custom_nodes" / NODES_LINK, REPO_ROOT / "comfyui", None),
             (root / "user" / "default" / "workflows" / WORKFLOWS_LINK, editor_dir, REPO_ROOT / "workflows"),
         ]
         states = [_link_state(link, target, legacy) for link, target, legacy in plan]  # 先全部检查，再动手
-        # 改名前侧边栏里的文件夹叫 game_art：它是指向本仓库的链接时去掉（内容都在 workflows/editor/ 里，不会丢）；
-        # 指向别处或者是真的文件夹就不碰
-        old = root / "user" / "default" / "workflows" / OLD_WORKFLOWS_LINK
-        ours = {editor_dir.resolve(), (REPO_ROOT / "workflows").resolve()}
-        drop_old = old.is_symlink() and old.resolve() in ours
+        # 改名前的链接（节点包叫 game_art_nodes，侧边栏的文件夹叫 game_art / GameArt）：是指向本仓库的链接时去掉
+        # （工作现场都在本仓库里，不会丢）；指向别处或者是真的文件夹就不碰。旧节点包指向的 comfy_nodes/ 已经不在了，
+        # 所以按链接里写的路径判断，不要求目标还存在
+        ours = {editor_dir.resolve(), (REPO_ROOT / "workflows").resolve(), (REPO_ROOT / "comfy_nodes").resolve(),
+                (REPO_ROOT / "comfyui").resolve(), (REPO_ROOT / "workflows" / EDITOR_DIR).resolve()}
+        olds = [root / "custom_nodes" / n for n in OLD_NODES_LINKS]
+        olds += [root / "user" / "default" / "workflows" / n for n in OLD_WORKFLOWS_LINKS]
+        drop = [o for o in olds if o.is_symlink() and o.resolve(strict=False) in ours]
         labels = {"ok": "exists", "missing": "created", "legacy": "updated"}
         results: list[dict[str, str]] = []
         for (link, target, _), st in zip(plan, states, strict=True):
@@ -255,15 +260,16 @@ def comfy_install(
                 link.parent.mkdir(parents=True, exist_ok=True)
                 link.symlink_to(target, target_is_directory=True)
             results.append({"link": str(link), "target": str(target), "status": labels[st]})
-        if drop_old:
+        for old in drop:
+            pointed = str(old.readlink())
             old.unlink()
-            results.append({"link": str(old), "target": str(editor_dir), "status": "removed"})
+            results.append({"link": str(old), "target": pointed, "status": "removed"})
         if as_json:
             _emit_json({"ok": True, "links": results})
         else:
             for r in results:
                 if r["status"] == "removed":
-                    typer.echo(f"已去掉旧名字的链接：{r['link']}（侧边栏里现在叫 {WORKFLOWS_LINK}）")
+                    typer.echo(f"已去掉旧名字的链接：{r['link']}")
                     continue
                 word = {"exists": "已存在", "created": "已创建", "updated": "已改指"}[r["status"]]
                 typer.echo(f"{word}：{r['link']} -> {r['target']}")

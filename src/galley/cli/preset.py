@@ -89,7 +89,7 @@ def apply_item(wf: dict[str, Any], item: str) -> None:
 
 def _set_duration(wf: dict[str, Any], duration: float) -> None:
     """音效的项：时长填进「出音效」节点。"""
-    if GEN not in wf or wf[GEN].get("class_type") != "GASoundGenerate":
+    if GEN not in wf or wf[GEN].get("class_type") != "GalleySoundGenerate":
         raise InputError("preset_node_missing", (
             "这一项是音效，但预设里没有 gen 节点（出音效）。音效的预设要由 sound_effect 工作流另存"),
             {"available": list(wf)})
@@ -216,14 +216,14 @@ def saved_files(history: dict[str, Any]) -> list[Path]:
     """「保存资产」节点这次写下的图（完整路径）。"""
     out: list[Path] = []
     for node_out in (history.get("outputs") or {}).values():
-        for f in node_out.get("ga_files") or []:
+        for f in node_out.get("galley_files") or []:
             out.append(Path(f))
     return out
 
 
 def qc_result(history: dict[str, Any]) -> dict[str, Any]:
     """「质检这张」那次运行里质检节点给出的结果（第一张图），格式和记录里的 qc 一样。"""
-    payload = ((history.get("outputs") or {}).get(QC) or {}).get("ga_qc") or []
+    payload = ((history.get("outputs") or {}).get(QC) or {}).get("galley_qc") or []
     results = payload[0].get("results") if payload and isinstance(payload[0], dict) else None
     if not results:
         raise InputError("no_qc_result", "ComfyUI 没有返回质检结果：确认 ComfyUI 里的节点是最新的（更新后要重启）")

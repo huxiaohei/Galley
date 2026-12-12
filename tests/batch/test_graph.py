@@ -12,7 +12,7 @@ from galley.batch import graph as G
 from galley.batch.store import BatchStore
 from galley.cli import app as cli
 from galley.core.config import Pricing, Settings
-from galley.core.errors import ExecutionError, GAError, InputError, TimeoutError_, UpstreamError
+from galley.core.errors import ExecutionError, GalleyError, InputError, TimeoutError_, UpstreamError
 from galley.core.ledger import Ledger
 from galley.core.paths import REPO_ROOT
 from galley.prompting.qc import QCResult
@@ -488,7 +488,7 @@ def test_rerun_crash_during_wait_reuses_unique_attempt(fake_env: Env) -> None:
     lambda: UpstreamError("comfy_http_error", "ComfyUI 读取历史 失败：HTTP 502", {"status": 502}),
 ], ids=["timeout", "http_502"])
 def test_wait_timeout_or_comfy_5xx_halts_run_resumable(
-        fake_env: Env, err: Callable[[], GAError], monkeypatch: pytest.MonkeyPatch) -> None:
+        fake_env: Env, err: Callable[[], GalleyError], monkeypatch: pytest.MonkeyPatch) -> None:
     orig, state = fake_env.client.wait, {"armed": True}
 
     def flaky(pid: str, timeout: float) -> JSON:
@@ -497,7 +497,7 @@ def test_wait_timeout_or_comfy_5xx_halts_run_resumable(
         return orig(pid, timeout)
 
     monkeypatch.setattr(fake_env.client, "wait", flaky)
-    with pytest.raises(GAError) as ei:
+    with pytest.raises(GalleyError) as ei:
         fake_env.start()
     assert ei.value.details["resume"] == f"galley batch resume {fake_env.dir}"
     st = G.get_status(fake_env.dir, deps=fake_env.deps)

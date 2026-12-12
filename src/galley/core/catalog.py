@@ -9,7 +9,7 @@ from typing import Any
 import requests
 
 from galley.core.config import Settings, is_sound_model, is_sound_provider, model_choices
-from galley.core.errors import GAError
+from galley.core.errors import GalleyError
 
 CACHE_FILE = "models_cache.json"
 TTL = 3600.0          # 列表多久重新请求一次（秒）
@@ -83,7 +83,7 @@ def provider_models(settings: Settings, provider: str, *, refresh: bool = False)
         return models
     try:
         base_url, key = settings.base_url(provider), settings.api_key(provider)
-    except GAError:
+    except GalleyError:
         return models
     kind, _, ids = probe_models(base_url, key, timeout=NODE_TIMEOUT)
     if kind != "ok":

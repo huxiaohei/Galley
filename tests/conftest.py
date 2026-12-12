@@ -12,7 +12,7 @@ REPO = REPO_ROOT
 # 依赖 torch 的测试（ComfyUI 节点相关）在没有 torch 的环境里整体跳过收集
 collect_ignore: list[str] = []
 if importlib.util.find_spec("torch") is None:
-    collect_ignore += ["comfy_nodes", "test_workflows.py"]
+    collect_ignore += ["nodes", "test_workflows.py"]
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +20,7 @@ def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.delenv("GAME_ART_CONFIG", raising=False)
+    monkeypatch.delenv("GALLEY_CONFIG", raising=False)
     # 先 set 再 del，确保 load_settings 写入 os.environ 的 .env 值在测试后被还原
     monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "x")
     monkeypatch.delenv("COMFYUI_LLM_BASE_KEY")

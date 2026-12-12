@@ -1,6 +1,6 @@
 {
   "style": {
-    "class_type": "GAStyleCard",
+    "class_type": "GalleyStyleCard",
     "inputs": {
       "path": "@repo/examples/sfx/style_card.yaml"
     },
@@ -9,7 +9,7 @@
     }
   },
   "expand": {
-    "class_type": "GAPromptExpand",
+    "class_type": "GalleyPromptExpand",
     "inputs": {
       "brief": "",
       "asset_type": "sound_effect",
@@ -29,7 +29,7 @@
     }
   },
   "gen": {
-    "class_type": "GASoundGenerate",
+    "class_type": "GalleySoundGenerate",
     "inputs": {
       "prompt": [
         "expand",
@@ -49,7 +49,7 @@
     }
   },
   "proc": {
-    "class_type": "GASoundProcess",
+    "class_type": "GalleySoundProcess",
     "inputs": {
       "audio": [
         "gen",
@@ -78,7 +78,7 @@
     }
   },
   "save": {
-    "class_type": "GASaveSound",
+    "class_type": "GalleySaveSound",
     "inputs": {
       "audio": [
         "proc",
@@ -92,7 +92,7 @@
         "proc",
         2
       ],
-      "subfolder": "game_art/sfx",
+      "subfolder": "galley/sfx",
       "name": "sfx"
     },
     "_meta": {

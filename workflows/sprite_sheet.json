@@ -1,6 +1,6 @@
 {
   "style": {
-    "class_type": "GAStyleCard",
+    "class_type": "GalleyStyleCard",
     "inputs": {
       "path": "@repo/examples/style_cards/sanguo_chibi.yaml"
     },
@@ -9,7 +9,7 @@
     }
   },
   "ref": {
-    "class_type": "GAReferenceImages",
+    "class_type": "GalleyReferenceImages",
     "inputs": {
       "paths": "",
       "shrink": false,
@@ -20,7 +20,7 @@
     }
   },
   "expand": {
-    "class_type": "GAPromptExpand",
+    "class_type": "GalleyPromptExpand",
     "inputs": {
       "brief": "",
       "asset_type": "sprite_sheet",
@@ -39,7 +39,7 @@
     }
   },
   "gen": {
-    "class_type": "GACloudGenerate",
+    "class_type": "GalleyCloudGenerate",
     "inputs": {
       "prompt": [
         "expand",
@@ -70,7 +70,7 @@
     }
   },
   "qc": {
-    "class_type": "GAQCReview",
+    "class_type": "GalleyQCReview",
     "inputs": {
       "image": [
         "gen",
@@ -112,7 +112,7 @@
     }
   },
   "bg": {
-    "class_type": "GARemoveBackground",
+    "class_type": "GalleyRemoveBackground",
     "inputs": {
       "image": [
         "qc",
@@ -129,7 +129,7 @@
     }
   },
   "sheet": {
-    "class_type": "GASpriteSheet",
+    "class_type": "GalleySpriteSheet",
     "inputs": {
       "image": [
         "bg",
@@ -155,7 +155,7 @@
     }
   },
   "save": {
-    "class_type": "GASaveAsset",
+    "class_type": "GalleySaveAsset",
     "inputs": {
       "image": [
         "sheet",

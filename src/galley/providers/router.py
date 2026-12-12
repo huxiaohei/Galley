@@ -5,7 +5,7 @@ from collections.abc import Callable
 from typing import Any, Literal
 
 from galley.core.config import Settings, Target, is_sound_model
-from galley.core.errors import GAError, InputError, UpstreamError
+from galley.core.errors import GalleyError, InputError, UpstreamError
 from galley.core.ledger import Ledger
 from galley.providers.base import (
     ChatResult,
@@ -60,7 +60,7 @@ class Router:
             try:
                 factory = self._sound_factory if kind == "sound" else self._factory
                 result = call(factory(self.settings, target.provider), target)
-            except GAError as e:
+            except GalleyError as e:
                 self.ledger.record(tag=tag, provider=target.provider, model=target.model,
                                    kind=kind, ok=False, error=f"{e.code}: {e.message}")
                 attempts.append({"target": label, "code": e.code, "message": e.message})

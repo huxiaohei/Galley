@@ -9,7 +9,7 @@
     }
   },
   "compose": {
-    "class_type": "GAComposeTemplate",
+    "class_type": "GalleyComposeTemplate",
     "inputs": {
       "layout_path": "@repo/examples/layouts/demo_tile.yaml",
       "vars_json": "{\"name\": \"萬\"}",
@@ -27,7 +27,7 @@
     }
   },
   "save": {
-    "class_type": "GASaveAsset",
+    "class_type": "GalleySaveAsset",
     "inputs": {
       "image": [
         "compose",

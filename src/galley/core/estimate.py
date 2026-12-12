@@ -76,9 +76,9 @@ def _executed(wf: dict[str, Any]) -> set[str]:
         seen.add(nid)
         node = wf[nid]
         skip: tuple[str, ...] = ()
-        if node["class_type"] == "GAQCReview" and _fix_job(node):
+        if node["class_type"] == "GalleyQCReview" and _fix_job(node):
             skip = LAZY_QC_INPUTS
-        elif node["class_type"] == "GASoundProcess" and str(node["inputs"].get("source") or "").strip():
+        elif node["class_type"] == "GalleySoundProcess" and str(node["inputs"].get("source") or "").strip():
             skip = LAZY_SOUND_INPUTS
         stack += [v[0] for k, v in node["inputs"].items() if _is_link(v) and k not in skip]
     return seen
@@ -91,26 +91,26 @@ def _charges(wf: dict[str, Any]) -> list[Charge]:
     """这次运行里每一笔要花钱的调用。"""
     run = _executed(wf)
     images = sum(int(n["inputs"].get("n") or 1) for nid, n in wf.items()
-                 if nid in run and n["class_type"] in ("GACloudGenerate", "GACloudEdit")) or 1
+                 if nid in run and n["class_type"] in ("GalleyCloudGenerate", "GalleyCloudEdit")) or 1
     out: list[Charge] = []
     for nid in sorted(run):
         node = wf[nid]
         ins, cls = node["inputs"], node["class_type"]
         n = int(ins.get("n") or 1)
-        if cls == "GAPromptExpand":
+        if cls == "GalleyPromptExpand":
             out.append(("chat", (str(ins.get("profile", "text")),), 1))
-        elif cls == "GAReferenceAnalyze":
+        elif cls == "GalleyReferenceAnalyze":
             out.append(("chat", (str(ins.get("profile", "vision")),), 1))
-        elif cls == "GACloudGenerate":
+        elif cls == "GalleyCloudGenerate":
             out.append(("image", (str(ins.get("profile", "image")), str(ins.get("edit_profile", "image_edit"))), n))
-        elif cls == "GACloudEdit":
+        elif cls == "GalleyCloudEdit":
             out.append(("image", (str(ins.get("profile", "image_edit")),), n))
-        elif cls == "GASoundGenerate":
+        elif cls == "GalleySoundGenerate":
             seconds = requested_seconds(float(ins.get("duration") or 0))
             out.append(("sound", (str(ins.get("profile", "sound")),), seconds))
-        elif cls == "GAQCScore":
+        elif cls == "GalleyQCScore":
             out.append(("chat", (str(ins.get("profile", "vision")),), images))
-        elif cls == "GAQCReview":
+        elif cls == "GalleyQCReview":
             out += _qc_review_charges(ins, _fix_job(node), images)
     return out
 

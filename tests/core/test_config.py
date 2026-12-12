@@ -11,7 +11,7 @@ from tests.conftest import REPO, write_cfg
 
 def test_load_from_env_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = write_cfg(tmp_path)
-    monkeypatch.setenv("GAME_ART_CONFIG", str(cfg))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
     s = load_settings()
     assert s.profiles["image"][0].provider == "aihubmix"
     assert s.profiles["image"][0].model == "img-model-a"
@@ -34,9 +34,9 @@ def test_dotenv_does_not_override_env(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_dotenv_reload_overwrites_keys_from_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """ComfyUI 常驻进程里改了 .env：来自 .env 的键要更新，真实 shell 环境变量仍优先。"""
     monkeypatch.delenv("COMFYUI_LLM_BASE_KEY", raising=False)
-    monkeypatch.setenv("GA_SHELL_ONLY", "shell")
-    monkeypatch.setenv("GA_DOTENV_GONE", "x")
-    monkeypatch.delenv("GA_DOTENV_GONE")
+    monkeypatch.setenv("GALLEY_SHELL_ONLY", "shell")
+    monkeypatch.setenv("GALLEY_DOTENV_GONE", "x")
+    monkeypatch.delenv("GALLEY_DOTENV_GONE")
     cfg = write_cfg(tmp_path)
     env = tmp_path / ".env"
     env.write_text("COMFYUI_LLM_BASE_KEY=k1\nGA_SHELL_ONLY=fromfile\nGA_DOTENV_GONE=1\n")
@@ -44,8 +44,8 @@ def test_dotenv_reload_overwrites_keys_from_dotenv(tmp_path: Path, monkeypatch: 
     env.write_text("COMFYUI_LLM_BASE_KEY=k2\nGA_SHELL_ONLY=fromfile2\n")
     assert load_settings(cfg).api_key("aihubmix") == "k2"
     import os
-    assert os.environ["GA_SHELL_ONLY"] == "shell"
-    assert "GA_DOTENV_GONE" not in os.environ  # 从 .env 删掉的键也撤销
+    assert os.environ["GALLEY_SHELL_ONLY"] == "shell"
+    assert "GALLEY_DOTENV_GONE" not in os.environ  # 从 .env 删掉的键也撤销
 
 
 def test_dotenv_reload_keeps_shell_value_set_later(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

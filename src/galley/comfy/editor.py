@@ -130,7 +130,7 @@ def to_editor_graph(wf: dict[str, Any], object_info: dict[str, Any], name: str) 
             "inputs": inputs,
             "outputs": [{"name": n, "type": t, "links": None}
                         for n, t in zip(info.get("output_name", out_types), out_types, strict=True)],
-            "properties": {"Node name for S&R": node["class_type"], "ga_id": nid},
+            "properties": {"Node name for S&R": node["class_type"], "galley_id": nid},
             "widgets_values": widgets,
         })
 
@@ -182,7 +182,7 @@ def _widget_values(node: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]
 def from_editor_graph(graph: dict[str, Any], object_info: dict[str, Any]) -> dict[str, Any]:
     """编辑器里保存的工作流（图格式）→ galley run 用的 API 格式，结果和在编辑器里点运行时发给后台的一致。
 
-    节点 id 优先用 properties.ga_id（由 to_editor_graph 写入的可读名，如 expand、gen），没有时用编号。
+    节点 id 优先用 properties.galley_id（由 to_editor_graph 写入的可读名，如 expand、gen），没有时用编号。
     说明框会被去掉、转接点（Reroute）会被连通；静音的节点去掉，连到它的输入一并去掉；
     旁路（bypass）的节点不支持，遇到会报错。
     """
@@ -194,7 +194,7 @@ def from_editor_graph(graph: dict[str, Any], object_info: dict[str, Any]) -> dic
     links = {link[0]: link for link in graph["links"] if link}
     names: dict[int, str] = {}
     for nid, n in nodes.items():
-        name = str((n.get("properties") or {}).get("ga_id") or nid)
+        name = str((n.get("properties") or {}).get("galley_id") or nid)
         if name in names.values():
             name = str(nid)
         names[nid] = name

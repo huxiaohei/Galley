@@ -61,7 +61,7 @@ class FakeComfy:
         record = {"brief": wf["expand"]["inputs"]["brief"], "item": wf["expand"]["inputs"]["item"],
                   "size": wf["gen"]["inputs"]["size"], "file": png.name, "sheet": sprite.process(png, spec)}
         png.with_suffix(".json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-        return {"outputs": {"save": {"images": [], "ga_files": [str(png)]}}}
+        return {"outputs": {"save": {"images": [], "galley_files": [str(png)]}}}
 
 
 @pytest.fixture
@@ -69,7 +69,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     cfg = write_cfg(tmp_path, comfy_root=str(tmp_path / "comfy"),
                     profiles={"image": ["p:img"], "image_edit": ["p:edit"], "text": ["p:txt"], "vision": ["p:vis"]},
                     pricing={"p:img": {"per_image": 0.04}, "p:edit": {"per_image": 0.05}})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(cfg))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
     (tmp_path / "briefs.yaml").write_text(BRIEFS % ", 六", encoding="utf-8")
     wf = json.loads((REPO_ROOT / "workflows" / "sprite_sheet.json").read_text(encoding="utf-8"))
     wf["expand"]["inputs"]["briefs_path"] = str(tmp_path / "briefs.yaml")

@@ -1,6 +1,6 @@
 {
   "style": {
-    "class_type": "GAStyleCard",
+    "class_type": "GalleyStyleCard",
     "inputs": {
       "path": "@repo/examples/style_cards/sanguo_chibi.yaml"
     },
@@ -9,7 +9,7 @@
     }
   },
   "ref": {
-    "class_type": "GAReferenceImages",
+    "class_type": "GalleyReferenceImages",
     "inputs": {
       "paths": ""
     },
@@ -18,7 +18,7 @@
     }
   },
   "expand": {
-    "class_type": "GAPromptExpand",
+    "class_type": "GalleyPromptExpand",
     "inputs": {
       "brief": "",
       "asset_type": "texture",
@@ -34,7 +34,7 @@
     }
   },
   "gen": {
-    "class_type": "GACloudGenerate",
+    "class_type": "GalleyCloudGenerate",
     "inputs": {
       "prompt": [
         "expand",
@@ -65,7 +65,7 @@
     }
   },
   "seamless": {
-    "class_type": "GAMakeSeamless",
+    "class_type": "GalleyMakeSeamless",
     "inputs": {
       "image": [
         "gen",
@@ -82,7 +82,7 @@
     }
   },
   "save": {
-    "class_type": "GASaveAsset",
+    "class_type": "GalleySaveAsset",
     "inputs": {
       "image": [
         "seamless",

@@ -48,7 +48,7 @@ class FakeComfy:
             f.write(json.dumps({"tag": tag, "cost": 0.01}) + "\n")
         result = {"score": 6.0, "passed": False, "issues": FakeComfy.qc_issues}
         if job and job.get("qc"):
-            return {"outputs": {"qc": {"ga_qc": [{"mode": "qc", "results": [result]}]}}}
+            return {"outputs": {"qc": {"galley_qc": [{"mode": "qc", "results": [result]}]}}}
         save = wf["save"]["inputs"]
         folder, name = Path(save["subfolder"]), save["name"]
         folder.mkdir(parents=True, exist_ok=True)
@@ -69,7 +69,7 @@ class FakeComfy:
             if expand["feedback"]:
                 record["feedback"] = expand["feedback"].split("\n")
         png.with_suffix(".json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-        return {"outputs": {"save": {"images": [], "ga_files": [str(png)]}}}
+        return {"outputs": {"save": {"images": [], "galley_files": [str(png)]}}}
 
 
 @pytest.fixture
@@ -78,7 +78,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     cfg = write_cfg(tmp_path, comfy_root=str(tmp_path / "comfy"),
                     profiles={"image": ["p:img"], "image_edit": ["p:edit"], "text": ["p:txt"], "vision": ["p:vis"]},
                     pricing={"p:img": {"per_image": 0.04}, "p:edit": {"per_image": 0.05}})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(cfg))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
     (tmp_path / "briefs.yaml").write_text(
         "asset_type: prop\nprefix: '俯视。'\nitems:\n  - id: archer_lv1\n    brief: 木箭楼\n  - id: sword\n"
         "    brief: 一把剑\n    asset_type: icon\n", encoding="utf-8")

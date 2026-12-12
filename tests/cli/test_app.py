@@ -18,16 +18,16 @@ runner = CliRunner()
 @pytest.fixture
 def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     p = write_cfg(tmp_path, comfy_root=str(tmp_path / "comfy"), comfy_url="http://comfy.test:8188")
-    monkeypatch.setenv("GAME_ART_CONFIG", str(p))
+    monkeypatch.setenv("GALLEY_CONFIG", str(p))
     return p
 
 
 @pytest.fixture
 def tmp_wf(tmp_path: Path) -> Path:
     wf = {
-        "gen": {"class_type": "GACloudGenerate", "inputs": {"n": 1, "prompt": "x", "tag": ""}},
+        "gen": {"class_type": "GalleyCloudGenerate", "inputs": {"n": 1, "prompt": "x", "tag": ""}},
         "ref": {"class_type": "LoadImage", "inputs": {"image": f"@upload{{{tmp_path / 'r.png'}}}"}},
-        "save": {"class_type": "GASaveAsset", "inputs": {"tag": "keep"}},
+        "save": {"class_type": "GalleySaveAsset", "inputs": {"tag": "keep"}},
     }
     (tmp_path / "r.png").write_bytes(b"png")
     p = tmp_path / "wf.json"
@@ -182,11 +182,11 @@ def test_comfy_install_creates_symlinks(tmp_path: Path) -> None:
     root.mkdir()
     r = runner.invoke(cli.app, ["comfy", "install", "--comfy-root", str(root)])
     assert r.exit_code == 0, r.output
-    nodes = root / "custom_nodes" / "game_art_nodes"
+    nodes = root / "custom_nodes" / "galley_nodes"
     wfs = root / "user" / "default" / "workflows" / "Galley"
-    assert nodes.is_symlink() and nodes.resolve() == (REPO_ROOT / "comfy_nodes").resolve()
+    assert nodes.is_symlink() and nodes.resolve() == (REPO_ROOT / "comfyui").resolve()
     assert wfs.is_symlink() and wfs.resolve() == (REPO_ROOT / "workflows" / "editor").resolve()
-    assert not (root / "custom_nodes" / "game_art").exists()
+    assert not (root / "custom_nodes" / "galley").exists()
     assert "重启" in r.stderr
     # 幂等
     r2 = runner.invoke(cli.app, ["comfy", "install", "--comfy-root", str(root), "--json"])
@@ -212,10 +212,16 @@ def test_comfy_install_replaces_folder_named_before_rename(tmp_path: Path) -> No
     wf_dir = root / "user" / "default" / "workflows"
     wf_dir.mkdir(parents=True)
     (wf_dir / "game_art").symlink_to(REPO_ROOT / "workflows" / "editor", target_is_directory=True)
+    (wf_dir / "GameArt").symlink_to(REPO_ROOT / "workflows", target_is_directory=True)
+    (root / "custom_nodes").mkdir(parents=True)
+    # 旧节点包指向的 comfy_nodes/ 已经不存在了，悬空的链接也要去掉
+    (root / "custom_nodes" / "game_art_nodes").symlink_to(REPO_ROOT / "comfy_nodes", target_is_directory=True)
     r = runner.invoke(cli.app, ["comfy", "install", "--comfy-root", str(root), "--json"])
     assert r.exit_code == 0, r.output
-    assert [x["status"] for x in json.loads(r.stdout)["links"]] == ["created", "created", "removed"]
+    assert [x["status"] for x in json.loads(r.stdout)["links"]] == ["created", "created", "removed", "removed",
+                                                                     "removed"]
     assert not (wf_dir / "game_art").is_symlink() and (wf_dir / "Galley").is_symlink()
+    assert not (wf_dir / "GameArt").is_symlink() and not (root / "custom_nodes" / "game_art_nodes").is_symlink()
 
     other = tmp_path / "ComfyUI2" / "user" / "default" / "workflows"
     (other / "game_art").mkdir(parents=True)
@@ -229,16 +235,16 @@ def test_comfy_install_refuses_foreign_symlink(tmp_path: Path) -> None:
     (root / "custom_nodes").mkdir(parents=True)
     other = tmp_path / "other"
     other.mkdir()
-    (root / "custom_nodes" / "game_art_nodes").symlink_to(other)
+    (root / "custom_nodes" / "galley_nodes").symlink_to(other)
     r = runner.invoke(cli.app, ["comfy", "install", "--comfy-root", str(root)])
     assert r.exit_code == 3 and "不会覆盖" in r.stderr
-    assert (root / "custom_nodes" / "game_art_nodes").resolve() == other.resolve()
+    assert (root / "custom_nodes" / "galley_nodes").resolve() == other.resolve()
     assert not (root / "user").exists()  # 先检查后动手：另一条链接也没建
 
 
 def test_comfy_install_refuses_real_dir_and_missing_root(tmp_path: Path) -> None:
     root = tmp_path / "ComfyUI"
-    (root / "custom_nodes" / "game_art_nodes").mkdir(parents=True)
+    (root / "custom_nodes" / "galley_nodes").mkdir(parents=True)
     assert runner.invoke(cli.app, ["comfy", "install", "--comfy-root", str(root)]).exit_code == 3
     assert runner.invoke(cli.app, ["comfy", "install", "--comfy-root", str(tmp_path / "no")]).exit_code == 3
 
@@ -274,7 +280,7 @@ def test_config_check_all_ok(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "sk-secret")
     responses.get("https://example.test/v1/models", json={"data": [{"id": "img-model-a"}, {"id": "txt-model"}]})
     responses.get(f"{CB}/api/system_stats", json={})
-    responses.get(f"{CB}/api/object_info", json={"GACloudGenerate": {}})
+    responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 0, r.output
     assert "✗" not in r.stdout and r.stdout.count("✓") == 4
@@ -285,7 +291,7 @@ def test_config_check_all_ok(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> None
 @responses.activate
 def test_config_check_reports_missing_key(cfg: Path) -> None:
     responses.get(f"{CB}/api/system_stats", json={})
-    responses.get(f"{CB}/api/object_info", json={"GACloudGenerate": {}})
+    responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 3
     line = next(x for x in r.stdout.splitlines() if x.startswith("✗"))
@@ -299,11 +305,11 @@ def test_config_check_base_url_from_dotenv(tmp_path: Path, monkeypatch: pytest.M
     p = write_cfg(tmp_path, comfy_url="http://comfy.test:8188",
                   providers={"aihubmix": {"type": "openai_compatible", "base_url_env": "COMFYUI_LLM_BASE_URL",
                                           "api_key_env": "COMFYUI_LLM_BASE_KEY"}})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(p))
+    monkeypatch.setenv("GALLEY_CONFIG", str(p))
     (tmp_path / ".env").write_text("COMFYUI_LLM_BASE_KEY=k\nCOMFYUI_LLM_BASE_URL=https://proxy.test/v1\n")
     responses.get("https://proxy.test/v1/models", json={"data": [{"id": "img-model-a"}, {"id": "txt-model"}]})
     responses.get(f"{CB}/api/system_stats", json={})
-    responses.get(f"{CB}/api/object_info", json={"GACloudGenerate": {}})
+    responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 0, r.output
     assert "proxy.test" in r.stdout
@@ -314,10 +320,10 @@ def test_config_check_reports_missing_base_url(tmp_path: Path, monkeypatch: pyte
     p = write_cfg(tmp_path, comfy_url="http://comfy.test:8188",
                   providers={"aihubmix": {"type": "openai_compatible", "base_url_env": "COMFYUI_LLM_BASE_URL",
                                           "api_key_env": "COMFYUI_LLM_BASE_KEY"}})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(p))
+    monkeypatch.setenv("GALLEY_CONFIG", str(p))
     monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
     responses.get(f"{CB}/api/system_stats", json={})
-    responses.get(f"{CB}/api/object_info", json={"GACloudGenerate": {}})
+    responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 3
     line = next(x for x in r.stdout.splitlines() if x.startswith("✗"))
@@ -326,7 +332,7 @@ def test_config_check_reports_missing_base_url(tmp_path: Path, monkeypatch: pyte
 
 def _ok_comfy() -> None:
     responses.get(f"{CB}/api/system_stats", json={})
-    responses.get(f"{CB}/api/object_info", json={"GACloudGenerate": {}})
+    responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
 
 
 @responses.activate
@@ -370,7 +376,7 @@ def test_config_check_accepts_declared_unlisted_models(tmp_path: Path, monkeypat
     p = write_cfg(tmp_path, comfy_url="http://comfy.test:8188",
                   providers={"aihubmix": {"type": "openai_compatible", "base_url": "https://example.test/v1",
                                           "api_key_env": "COMFYUI_LLM_BASE_KEY", "unlisted_models": ["img-model-a"]}})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(p))
+    monkeypatch.setenv("GALLEY_CONFIG", str(p))
     monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
     responses.get("https://example.test/v1/models", json={"data": [{"id": "txt-model"}]})
     _ok_comfy()
@@ -478,10 +484,10 @@ def test_config_check_sound_provider_needs_key_and_ffmpeg(tmp_path: Path, monkey
     p = write_cfg(tmp_path, comfy_url=CB, providers={"el": {"type": "elevenlabs_sfx", "base_url": "https://el.test/v1",
                                                             "api_key_env": "EL_KEY"}},
                   profiles={"sound": ["el:sfx"]}, ffmpeg=str(tmp_path / "no-ffmpeg"))
-    monkeypatch.setenv("GAME_ART_CONFIG", str(p))
+    monkeypatch.setenv("GALLEY_CONFIG", str(p))
     monkeypatch.setenv("EL_KEY", "secret-el")
     responses.get(f"{CB}/api/system_stats", json={})
-    responses.get(f"{CB}/api/object_info", json={"GACloudGenerate": {}})
+    responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 3
     assert "✓ provider el：已设置密钥 EL_KEY" in r.stdout and "✗ ffmpeg" in r.stdout
@@ -498,11 +504,11 @@ def test_config_check_says_sound_model_is_declared_not_probed(tmp_path: Path, mo
                   profiles={"text": ["aihubmix:txt-model"], "sound": [
                       {"provider": "aihubmix", "model": "eleven_sfx", "params": {"output_format": "pcm_44100"}}]},
                   pricing={"aihubmix:txt-model": {"per_1k_input_tokens": 0.001}})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(p))
+    monkeypatch.setenv("GALLEY_CONFIG", str(p))
     monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "sk-secret")
     responses.get("https://example.test/v1/models", json={"data": [{"id": "txt-model"}]})
     responses.get(f"{CB}/api/system_stats", json={})
-    responses.get(f"{CB}/api/object_info", json={"GACloudGenerate": {}})
+    responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 0, r.output
     assert "配置的 1 个模型都可用；音效模型 eleven_sfx 按 sound_models 声明放行" in r.stdout and "没查" in r.stdout
@@ -511,7 +517,7 @@ def test_config_check_says_sound_model_is_declared_not_probed(tmp_path: Path, mo
 
 
 def _sfx_wf(tmp_path: Path) -> Path:
-    wf = {"gen": {"class_type": "GASoundGenerate", "inputs": {"prompt": "p", "duration": 0.15, "profile": "sound",
+    wf = {"gen": {"class_type": "GalleySoundGenerate", "inputs": {"prompt": "p", "duration": 0.15, "profile": "sound",
                                                              "tag": ""}}}
     p = tmp_path / "sfx.json"
     p.write_text(json.dumps(wf), encoding="utf-8")
@@ -520,7 +526,7 @@ def _sfx_wf(tmp_path: Path) -> Path:
 
 def test_dry_run_without_price_says_unknown_not_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_path = write_cfg(tmp_path, profiles={"sound": ["aihubmix:eleven_sfx"]}, pricing={})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(cfg_path))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg_path))
     r = runner.invoke(cli.app, ["run", str(_sfx_wf(tmp_path)), "--dry-run"])
     assert r.exit_code == 0, r.output
     assert "估不出来" in r.stderr and "aihubmix:eleven_sfx 没有配单价" in r.stderr
@@ -532,7 +538,7 @@ def test_dry_run_without_price_says_unknown_not_zero(tmp_path: Path, monkeypatch
 def test_dry_run_estimate_rounds_up_to_billing_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_path = write_cfg(tmp_path, profiles={"sound": ["aihubmix:eleven_sfx"]},
                          pricing={"aihubmix:eleven_sfx": {"per_second": 0.0022, "second_step": 1}})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(cfg_path))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg_path))
     r = runner.invoke(cli.app, ["run", str(_sfx_wf(tmp_path)), "--dry-run", "--max-cost", "0.01"])
     assert r.exit_code == 0 and "估算费用 0.0022 美元" in r.stderr
 

@@ -47,7 +47,7 @@ class FakeComfy:
                   "provider": "el", "model": "sfx", "generated_at": "2026-12-10T00:00:00+00:00",
                   "license": {"name": "Terms", "url": "https://x.test"}, "cost": 0.001}
         wav = candidates.save_candidate(Path(save["subfolder"]), save["name"], src, y, record)
-        return {"outputs": {"save": {"images": [], "ga_files": [str(wav)]}}}
+        return {"outputs": {"save": {"images": [], "galley_files": [str(wav)]}}}
 
 
 @pytest.fixture
@@ -55,7 +55,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     cfg = write_cfg(tmp_path, comfy_root=str(tmp_path / "comfy"),
                     profiles={"text": ["p:txt"], "sound": ["el:sfx"]},
                     pricing={"el:sfx": {"per_second": 0.002}})
-    monkeypatch.setenv("GAME_ART_CONFIG", str(cfg))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
     (tmp_path / "briefs.yaml").write_text(BRIEFS, encoding="utf-8")
     wf = json.loads((REPO_ROOT / "workflows" / "sound_effect.json").read_text(encoding="utf-8"))
     wf["expand"]["inputs"]["briefs_path"] = str(tmp_path / "briefs.yaml")

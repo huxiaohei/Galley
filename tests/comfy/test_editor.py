@@ -39,8 +39,8 @@ WF: dict[str, Any] = {
 }
 
 
-def _node(g: dict[str, Any], ga_id: str) -> dict[str, Any]:
-    return next(n for n in g["nodes"] if n["properties"]["ga_id"] == ga_id)
+def _node(g: dict[str, Any], galley_id: str) -> dict[str, Any]:
+    return next(n for n in g["nodes"] if n["properties"]["galley_id"] == galley_id)
 
 
 def test_graph_shape_and_ids() -> None:
@@ -128,7 +128,7 @@ def test_from_editor_graph_edited_values_and_helpers() -> None:
         {"id": 10, "type": "Note", "mode": 0, "inputs": [], "widgets_values": ["备注"]},
         {"id": 11, "type": "Reroute", "mode": 0, "inputs": [{"name": "", "type": "*", "link": 90}]},
         {"id": 12, "type": "Load", "mode": 2, "inputs": [], "widgets_values": ["a.png", "image"],
-         "properties": {"ga_id": "muted"}},
+         "properties": {"galley_id": "muted"}},
     ]
     prompt = next(i for i in _node(g, "gen")["inputs"] if i["name"] == "prompt")
     mask = next(i for i in _node(g, "gen")["inputs"] if i["name"] == "mask")

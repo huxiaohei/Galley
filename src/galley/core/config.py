@@ -176,7 +176,7 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
 
 
 def find_config_path() -> Path:
-    env = os.environ.get("GAME_ART_CONFIG")
+    env = os.environ.get("GALLEY_CONFIG")
     if env:
         return Path(os.path.expanduser(env))
     user = Path.home() / ".game_art" / "config.yaml"

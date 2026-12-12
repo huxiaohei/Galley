@@ -5,10 +5,10 @@ from typing import Any
 import pytest
 import torch
 
-from comfy_nodes import nodes
-from comfy_nodes.nodes import NODE_CLASS_MAPPINGS
 from galley.comfy.workflow import apply_sets, load_workflow
 from galley.core.paths import REPO_ROOT, resolve_repo_path
+from galley.nodes import NODE_CLASS_MAPPINGS
+from galley.nodes import registry as nodes
 
 WF_DIR = REPO_ROOT / "workflows"
 NAMES = ["text_to_asset", "text_to_asset_qc", "ref_to_asset", "style_samples", "compose_template",
@@ -79,13 +79,13 @@ def test_ids_are_readable_and_tags_empty(wf: Path) -> None:
 def test_expected_structure() -> None:
     t = load_workflow(WF_DIR / "text_to_asset.json")
     assert [t[k]["class_type"] for k in ("style", "expand", "gen", "bg", "save")] == [
-        "GAStyleCard", "GAPromptExpand", "GACloudGenerate", "GARemoveBackground", "GASaveAsset"]
+        "GalleyStyleCard", "GalleyPromptExpand", "GalleyCloudGenerate", "GalleyRemoveBackground", "GalleySaveAsset"]
     assert t["gen"]["inputs"]["transparent"] is True and t["bg"]["inputs"]["method"] == "none"
     assert t["save"]["inputs"]["subfolder"] == "ga/text_to_asset" and t["save"]["inputs"]["name"] == "asset"
     assert t["bg"]["inputs"]["image"] == ["gen", 0] and t["bg"]["inputs"]["mask"] == ["gen", 1]
     assert t["save"]["inputs"]["image"] == ["bg", 0] and t["save"]["inputs"]["mask"] == ["bg", 1]
     # 参考图由 ref 节点提供（默认留空 = 纯文字出图），不再经过风格卡
-    assert t["ref"]["class_type"] == "GAReferenceImages" and t["ref"]["inputs"]["paths"] == ""
+    assert t["ref"]["class_type"] == "GalleyReferenceImages" and t["ref"]["inputs"]["paths"] == ""
     assert t["gen"]["inputs"]["refs"] == ["ref", 0] and "style" not in t["gen"]["inputs"]
     assert t["save"]["inputs"]["clean_alpha"] == 0
     # 扩写出的提示词在画布上看得见
@@ -93,14 +93,14 @@ def test_expected_structure() -> None:
     assert t["show_negative"]["inputs"]["source"] == ["expand", 1]
     # 带质检的版本：质检结果放在生成和去背景之间，图片、蒙版、记录都经过它
     q = load_workflow(WF_DIR / "text_to_asset_qc.json")
-    assert q["qc"]["class_type"] == "GAQCReview" and q["qc"]["inputs"]["image"] == ["gen", 0]
+    assert q["qc"]["class_type"] == "GalleyQCReview" and q["qc"]["inputs"]["image"] == ["gen", 0]
     assert q["qc"]["inputs"]["mask"] == ["gen", 1] and q["qc"]["inputs"]["meta"] == ["gen", 2]
     assert q["qc"]["inputs"]["style"] == ["style", 0] and q["qc"]["inputs"]["brief"] == ""
     assert q["bg"]["inputs"]["image"] == ["qc", 0] and q["bg"]["inputs"]["mask"] == ["qc", 1]
     assert q["save"]["inputs"]["meta"] == ["qc", 2] and q["expand"]["inputs"]["feedback"] == ""
     assert list(q).index("gen") < list(q).index("qc") < list(q).index("bg")
     r = load_workflow(WF_DIR / "ref_to_asset.json")
-    assert r["ref"]["class_type"] == "GAReferenceImages" and r["ref"]["inputs"]["paths"] == ""
+    assert r["ref"]["class_type"] == "GalleyReferenceImages" and r["ref"]["inputs"]["paths"] == ""
     assert r["expand"]["inputs"]["ref_description"] == ["analyze", 0]
     assert r["analyze"]["inputs"]["refs"] == ["ref", 0] and r["edit"]["inputs"]["refs"] == ["ref", 0]
     assert "images" not in r["edit"]["inputs"] and "images" not in r["analyze"]["inputs"]
@@ -118,7 +118,8 @@ def test_expected_structure() -> None:
 def test_sound_effect_structure() -> None:
     t = load_workflow(WF_DIR / "sound_effect.json")
     assert [t[k]["class_type"] for k in ("style", "expand", "gen", "proc", "save", "listen")] == [
-        "GAStyleCard", "GAPromptExpand", "GASoundGenerate", "GASoundProcess", "GASaveSound", "PreviewAudio"]
+        "GalleyStyleCard", "GalleyPromptExpand", "GalleySoundGenerate", "GalleySoundProcess", "GalleySaveSound",
+        "PreviewAudio"]
     assert t["expand"]["inputs"]["asset_type"] == "sound_effect"
     assert t["save"]["inputs"]["source"] == ["proc", 1]
 
@@ -126,7 +127,7 @@ def test_sound_effect_structure() -> None:
 def test_sprite_sheet_structure() -> None:
     """序列帧：在带质检的流程上，保存之前多一个「序列帧」节点；参考图不缩小，质检换标准，不查主体大小。"""
     s = load_workflow(WF_DIR / "sprite_sheet.json")
-    assert s["sheet"]["class_type"] == "GASpriteSheet" and s["sheet"]["inputs"]["image"] == ["bg", 0]
+    assert s["sheet"]["class_type"] == "GalleySpriteSheet" and s["sheet"]["inputs"]["image"] == ["bg", 0]
     assert s["sheet"]["inputs"]["mask"] == ["bg", 1] and s["sheet"]["inputs"]["meta"] == ["qc", 2]
     assert [s["save"]["inputs"][k] for k in ("image", "mask", "meta")] == [["sheet", 0], ["sheet", 1], ["sheet", 2]]
     assert s["ref"]["inputs"]["shrink"] is False and s["gen"]["inputs"]["transparent"] is True
@@ -164,13 +165,13 @@ def test_load_workflow_resolves_nested_strings(tmp_path: Path) -> None:
 
 
 def test_nodes_resolve_repo_prefix() -> None:
-    card = nodes.GAStyleCard().run("@repo/examples/style_cards/sanguo_chibi.yaml")[0]
+    card = nodes.GalleyStyleCard().run("@repo/examples/style_cards/sanguo_chibi.yaml")[0]
     assert card.name == "三国守御录 · 日系Q版"
 
 
 @pytest.mark.skipif(not (REPO_ROOT / "examples/fonts/SourceHanSerifHK-Bold.otf").is_file(),
                     reason="未下载示例字体")
 def test_compose_node_resolves_repo_prefix() -> None:
-    img, _ = nodes.GAComposeTemplate().run(
+    img, _ = nodes.GalleyComposeTemplate().run(
         "@repo/examples/layouts/demo_tile.yaml", '{"name": "萬"}', art=torch.ones((1, 16, 16, 3)))
     assert img.shape[1:3] == (560, 400)

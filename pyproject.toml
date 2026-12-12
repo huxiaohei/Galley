@@ -48,7 +48,7 @@ torch = { index = "pytorch-cpu" }
 [tool.mypy]
 python_version = "3.13"
 strict = true
-files = ["src", "comfy_nodes", "tests", "examples"]
+files = ["src", "comfyui", "tests", "examples"]
 mypy_path = ["src", "."]
 explicit_package_bases = true
 warn_unreachable = true
