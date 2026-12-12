@@ -23,7 +23,7 @@ def panel(job: J.AnimJob) -> dict[str, Any]:
     for i, take in enumerate(record.takes):
         gates = take.gates or {}
         issues = list((take.qc or {}).get("issues") or [])
-        suggested = clauses_for_gates([str(g) for g in gates.get("failed") or []], action=action)
+        suggested = clauses_for_gates([str(g) for g in gates.get("gates") or []], action=action)
         for issue in issues:
             cid = issue.get("clause")
             if cid and cid not in suggested:
@@ -97,3 +97,38 @@ class GalleyAnimExport:
         job = pipeline.export(anim, formats=formats, godot=godot, name=name.strip())
         done = job.read().steps[pipeline.PACKAGE].result
         return {"ui": {"text": [str(done["package"])]}, "result": (str(done["package"]),)}
+
+
+CAST_SLOTS = 6
+
+
+class GalleyAnimProfile:
+    CATEGORY = CATEGORY
+    FUNCTION = "run"
+    OUTPUT_NODE = True
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("report",)
+    DESCRIPTION = ("角色档案：把同一个角色的几个动作（待机、走、攻击……）放在一起比。用它们的对位结果写一份角色档案"
+                   "（共用的原画、缩放、抠图参数），逐个核对缩放和静止时的脚底线，并把各动作的第一帧按原大小并排，"
+                   "一眼看出人物是不是一样大、颜色是不是一样。还没做到对位的动作会跳过。不花钱。")
+    OUTPUT_TOOLTIPS = ("检查结果：通过没有、比了哪几个动作、哪一个对不上。",)
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        optional = {f"anim_{i}": ANIM_IN for i in range(2, CAST_SLOTS + 1)}
+        return {"required": {"anim": ANIM_IN}, "optional": optional}
+
+    @galley_errors
+    def run(self, anim: J.AnimJob, **more: J.AnimJob | None) -> dict[str, Any]:
+        jobs = [anim, *(more[f"anim_{i}"] for i in range(2, CAST_SLOTS + 1) if more.get(f"anim_{i}") is not None)]
+        report = pipeline.cast_check([j for j in jobs if j is not None])
+        lines = [f"{report['character']}：{'通过' if report['status'] == 'pass' else '没通过'}，"
+                 f"比了 {'、'.join(report['actions'])}"]
+        if report["skipped"]:
+            lines.append(f"还没做到对位、跳过了：{'、'.join(report['skipped'])}")
+        for r in report["results"]:
+            if r.get("issues"):
+                lines.append(f"{r['clip']}：{'；'.join(r['issues'])}")
+        text = "\n".join(lines)
+        shown = previews([Path(report["lineup"])]) if report["lineup"] else []
+        return {"ui": {"images": shown, "text": [text]}, "result": (text,)}

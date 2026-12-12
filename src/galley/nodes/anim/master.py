@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from galley.anim import job as J
+from galley.anim import video
+from galley.core.config import load_settings
 from galley.core.errors import InputError
 from galley.core.paths import resolve_repo_path
 from galley.nodes.anim.common import ANIM, ANIM_OUT, output_root, previews
@@ -55,6 +57,7 @@ class GalleyAnimMaster:
             folder: str = "") -> dict[str, Any]:
         if not master.strip():
             raise InputError("anim_master_missing", "还没填定稿图的路径")
+        video.set_ffmpeg_path(load_settings().ffmpeg)   # 后面几步解视频、打包都用配置里的 ffmpeg
         job = J.create(Path(resolve_repo_path(master.strip())), output_root(folder), character=character.strip(),
                        key=key.strip() or "auto", target_height=target_height)
         return {"ui": {"images": previews([job.path(J.MASTER)])}, "result": (job,)}

@@ -1,0 +1,121 @@
+"""一个动作从原画走到审阅的整条链：命令行（galley anim）和批量（batch/anim_graph.py）共用。
+
+每一步参数没变就沿用上次的结果（见 anim/job.py 的 cached），所以同样的选项再走一遍几乎不花时间，
+也不会重复生成视频。要花钱的只有动作扩写、生成视频和看图质检；router 为 None 时这三样一律不许做。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from galley.anim import job as J
+from galley.anim import pipeline
+from galley.anim.briefs import load_anim_briefs
+from galley.core import files
+from galley.core.config import load_settings
+from galley.core.errors import InputError
+from galley.prompting.style import StyleCard, load_style_card
+from galley.providers.router import Router
+
+OPTIONS = "cli.json"
+
+
+class RunOptions(BaseModel):
+    """一个动作的选项，存在动作目录的 cli.json，之后的命令按它再走一遍。"""
+
+    briefs: str
+    item: str
+    root: str
+    brief: str = ""            # 不用清单里的描述时写这里
+    style: str = ""
+    clips: list[str] = []
+    n: int = 1
+    video_profile: str = "video"
+    seconds: int = pipeline.TAKE_SECONDS
+    resolution: str = "720p"
+    text_profile: str = "text"
+    vision_profile: str = "vision"
+    finish: str = ""
+    height: int = 0
+    colour_lock: bool = True
+    lock_feet: bool | None = None
+    protect: list[str] = []
+    cut_seconds: float | None = None
+    hit: float | None = None
+    hold_ms: int = 80
+    qc: bool = True
+
+
+def save_options(job_dir: Path, opts: RunOptions) -> None:
+    files.write_json(job_dir / OPTIONS, opts.model_dump(mode="json"), no_clobber=False)
+
+
+def load_options(job_dir: Path) -> tuple[Path, RunOptions]:
+    folder = Path(job_dir).expanduser().resolve()
+    path = folder / OPTIONS
+    if not path.is_file():
+        raise InputError("anim_no_options", f"{folder} 不是 galley anim run 建的动作目录（没有 {OPTIONS}）")
+    return folder, RunOptions.model_validate(files.read_json(path))
+
+
+def _style(opts: RunOptions) -> StyleCard | None:
+    return load_style_card(Path(opts.style)) if opts.style else None
+
+
+class _NoRouter:
+    """不许花钱的时候：万一某一步要调模型，直接报错而不是悄悄花钱。"""
+
+    def __getattr__(self, name: str) -> Any:
+        raise InputError("anim_would_pay", "这一步要调用模型（会花钱），这条命令不做；用 galley anim retake")
+
+
+def need(router: Router | None) -> Any:
+    return router if router is not None else _NoRouter()
+
+
+def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[str] | None = None,
+              feedback: str = "", qc: bool = False) -> J.AnimJob:
+    """从原画一路走到审阅。fixes 为 None 时沿用上次的修正语句和意见；给了就换成这些。"""
+    from galley.anim import video
+
+    video.set_ffmpeg_path(load_settings().ffmpeg)
+    briefs = load_anim_briefs(Path(opts.briefs))
+    action = briefs.get(opts.item)
+    base = J.create(briefs.master_path(), Path(opts.root), character=briefs.character, key=briefs.key,
+                    target_height=briefs.target_height)
+    job = J.for_action(base, action)
+    record = job.read()
+    if not opts.clips:
+        if router is None and not (record.prompt and record.prompt.get("key")):
+            raise InputError("anim_no_prompt", "这个动作还没有扩写过提示词，先用 galley anim run")
+        old = record.prompt or {}
+        chosen = fixes if fixes is not None else list(old.get("fixes") or [])
+        note = feedback if fixes is not None else str(old.get("feedback") or "")
+        job = pipeline.expand(job, need(router), brief=opts.brief, style=_style(opts), fixes=chosen, feedback=note,
+                              profile=opts.text_profile, tag=tag)
+    job = pipeline.prepare(job)
+    for clip in opts.clips:
+        job = pipeline.load_clip(job, Path(clip))
+    if not opts.clips:
+        job = pipeline.generate(job, need(router), n=opts.n, profile=opts.video_profile, seconds=opts.seconds,
+                                resolution=opts.resolution, tag=tag)
+    job = pipeline.gates(job)
+    job = pipeline.matte(job, protect=tuple(opts.protect))
+    job = pipeline.register(job, lock_feet=opts.lock_feet)
+    job = pipeline.finish(job, mode=opts.finish or briefs.finish, target_height=opts.height or None,
+                          colour_lock=opts.colour_lock)
+    job = pipeline.cut(job, seconds=opts.cut_seconds, hit=opts.hit, hold_ms=opts.hold_ms)
+    return pipeline.review(job, router=router if qc else None, style=_style(opts), profile=opts.vision_profile,
+                           tag=tag)
+
+
+def step_errors(fn: Any) -> Any:
+    """算法里的 ValueError（找不到循环、抠图质检不过……）转成本地输入错误。"""
+    try:
+        return fn()
+    except (ValueError, FileExistsError) as e:
+        if isinstance(e, InputError):
+            raise
+        raise InputError("anim_step_failed", f"动画处理失败：{e}") from e

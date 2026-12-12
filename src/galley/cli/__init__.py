@@ -5,9 +5,9 @@
 """
 from galley.cli import common, preset
 from galley.cli._apps import app
-from galley.cli.commands import batch, comfy, config, image, run, sound
+from galley.cli.commands import anim, batch, comfy, config, image, run, sound
 
-__all__ = ["app", "batch", "comfy", "common", "config", "image", "main", "preset", "run", "sound"]
+__all__ = ["anim", "app", "batch", "comfy", "common", "config", "image", "main", "preset", "run", "sound"]
 
 
 def main() -> None:

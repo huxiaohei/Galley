@@ -215,7 +215,7 @@ def gates(job: J.AnimJob) -> J.AnimJob:
             continue
         report = G.judge_take(job.path(JOB_FILE), video=job.path(take.file), take=Path(take.file).stem,
                               takes=ledger)
-        verdict = {k: report.get(k) for k in ("status", "reasons", "warnings", "failed", "warned", "score")}
+        verdict = {k: report.get(k) for k in ("status", "reasons", "warnings", "failed", "warned", "score", "gates")}
         verdict["checks"] = report.get("checks", [])
 
         def change(r: J.AnimRecord, i: int = index, v: dict[str, Any] = verdict) -> None:
@@ -228,11 +228,9 @@ def gates(job: J.AnimJob) -> J.AnimJob:
 
 
 def failed_gates(job: J.AnimJob, take: int | None = None) -> list[str]:
-    """这段视频初检没过的项（修正语句库的 id），用来挑修正语句。"""
-    index, chosen = job.accepted_take() if take is None else (take, job.read().takes[take])
-    del index
-    gates_ = chosen.gates or {}
-    return [str(g) for g in gates_.get("failed") or []]
+    """这段视频初检没过（或要留意）的项换算成的修正语句库分类（area、edge、identity……），用来挑修正语句。"""
+    chosen = job.accepted_take()[1] if take is None else job.read().takes[take]
+    return [str(g) for g in (chosen.gates or {}).get("gates") or []]
 
 
 def matte(job: J.AnimJob, *, protect: tuple[str, ...] = (), local_background: int = 0) -> J.AnimJob:
@@ -387,10 +385,11 @@ def review(job: J.AnimJob, *, router: ChatRouter | None = None, style: StyleCard
                                  tag=tag or "anim/review", profile=profile)
             done["qc"] = result.model_dump()
     index, _take = job.accepted_take()
+    if router is not None:   # 不看图时保留这段视频上次的质检结果
 
-    def change(r: J.AnimRecord) -> None:
-        r.takes[index].qc = done.get("qc") if done else None
-    job.update(change)
+        def change(r: J.AnimRecord) -> None:
+            r.takes[index].qc = done.get("qc") if done else None
+        job.update(change)
     return J.finish(job, REVIEW, key, done)
 
 
@@ -424,3 +423,78 @@ def export(job: J.AnimJob, *, formats: tuple[str, ...] = ("png", "webm"), godot:
             export_godot([out], target, name=record.character, default=label)
             done["godot"] = str(target)
     return J.finish(job, PACKAGE, key, done)
+
+
+# ---------------------------------------------------------------- 同一个角色的几个动作放在一起看
+CAST = "_cast"
+
+
+def _rest_frame(job: J.AnimJob) -> Path | None:
+    done = job.read().steps.get(FINISH)
+    if done is None:
+        return None
+    frames = sorted(Path(done.result["frames"]).glob("*.png"))
+    return frames[0] if frames else None
+
+
+def cast_strip(frames: list[tuple[str, Path]], out: Path, *, gap: int = 16,
+               background: tuple[int, int, int] = (128, 128, 128)) -> Path:
+    """几个动作的第一帧按原大小并排、脚底对齐：一眼看出各动作的人物是不是一样大、颜色是不是一样。"""
+    images = []
+    for _name, path in frames:
+        with Image.open(path) as im:
+            images.append(im.convert("RGBA"))
+    width = sum(frame.width for frame in images) + gap * (len(images) + 1)
+    height = max(frame.height for frame in images) + gap * 2
+    strip = Image.new("RGB", (width, height), background)
+    x = gap
+    for frame in images:
+        strip.paste(frame, (x, height - gap - frame.height), frame)
+        x += frame.width + gap
+    strip.save(out)
+    return out
+
+
+def cast_check(jobs: list[J.AnimJob]) -> dict[str, Any]:
+    """同一个角色的几个动作：用它们的对位结果写一份角色档案（共用的原画、缩放、抠图参数），再拿档案逐个核对
+    （缩放差太多、静止时脚底不在同一条线上会报出来），并把各动作的第一帧并排成一张图。
+    还没做到对位的动作列在 skipped 里。结果写在 <角色>/_cast/。"""
+    from galley.anim import register as reg
+
+    if not jobs:
+        raise InputError("anim_no_jobs", "至少接一个动作")
+    records = [job.read() for job in jobs]
+    names = {r.character for r in records}
+    if len(names) != 1:
+        raise InputError("anim_mixed_cast", f"只能放同一个角色的动作，现在有：{'、'.join(sorted(names))}")
+    character = names.pop()
+    ready: list[tuple[str, J.AnimJob]] = []
+    skipped: list[str] = []
+    seen: set[Path] = set()
+    for job, record in zip(jobs, records, strict=True):
+        label = record.action.id if record.action else job.dir.name
+        if job.dir in seen:
+            continue
+        seen.add(job.dir)
+        if REGISTER in record.steps and job.path(REGISTER, "registration.json").is_file():
+            ready.append((label, job))
+        else:
+            skipped.append(label)
+    if not ready:
+        raise InputError("anim_cast_empty", "这些动作都还没做到对位，没法放在一起比")
+    out = _clear(jobs[0].dir.parent / CAST)
+    out.mkdir(parents=True)
+    registrations = [job.path(REGISTER, "registration.json") for _label, job in ready]
+    profile = out / "profile.json"
+    written = reg.write_profile(registrations, character, profile)
+    try:
+        checked = reg.validate_profile(profile, registrations)
+    except reg.ProfileValidationError as e:
+        checked = e.summary
+    rest = [(label, frame) for label, job in ready if (frame := _rest_frame(job)) is not None]
+    strip = cast_strip(rest, out / "lineup.png") if rest else None
+    report = {"character": character, "status": checked.get("status"), "actions": [label for label, _j in ready],
+              "skipped": skipped, "profile": str(profile), "lineup": str(strip) if strip else None,
+              "foot_range": written.get("nativeFootBottomRange"), "results": checked.get("results", [])}
+    files.write_json(out / "cast.json", report, no_clobber=False)
+    return report

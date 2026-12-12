@@ -6,7 +6,7 @@ from galley.nodes.anim.action import GalleyAnimAction
 from galley.nodes.anim.load_clip import GalleyAnimLoadClip
 from galley.nodes.anim.master import GalleyAnimMaster
 from galley.nodes.anim.motion_expand import GalleyMotionExpand
-from galley.nodes.anim.review import GalleyAnimExport, GalleyAnimReview
+from galley.nodes.anim.review import GalleyAnimExport, GalleyAnimProfile, GalleyAnimReview
 from galley.nodes.anim.steps import (
     GalleyAnimCut,
     GalleyAnimFinish,
@@ -40,7 +40,7 @@ _NODES: tuple[type, ...] = (
     GalleySoundGenerate, GalleySoundProcess, GalleySaveSound,
     GalleyAnimMaster, GalleyAnimAction, GalleyMotionExpand, GalleyAnimPrepare, GalleyVideoGenerate,
     GalleyAnimLoadClip, GalleyAnimGates, GalleyAnimMatte, GalleyAnimRegister, GalleyAnimFinish, GalleyAnimCut,
-    GalleyAnimReview, GalleyAnimExport,
+    GalleyAnimReview, GalleyAnimExport, GalleyAnimProfile,
 )
 
 NODE_CLASS_MAPPINGS: dict[str, type] = {c.__name__: c for c in _NODES}
@@ -62,7 +62,7 @@ NODE_DISPLAY_NAME_MAPPINGS: dict[str, str] = {
     "GalleyAnimGates": "Galley Anim Gates", "GalleyAnimMatte": "Galley Anim Matte",
     "GalleyAnimRegister": "Galley Anim Register", "GalleyAnimFinish": "Galley Anim Finish",
     "GalleyAnimCut": "Galley Anim Cut", "GalleyAnimReview": "Galley Anim Review",
-    "GalleyAnimExport": "Galley Anim Export",
+    "GalleyAnimExport": "Galley Anim Export", "GalleyAnimProfile": "Galley Anim Profile",
 }
 
 __all__ = [
@@ -77,6 +77,7 @@ __all__ = [
     "GalleyAnimMaster",
     "GalleyAnimMatte",
     "GalleyAnimPrepare",
+    "GalleyAnimProfile",
     "GalleyAnimRegister",
     "GalleyAnimReview",
     "GalleyCloudEdit",

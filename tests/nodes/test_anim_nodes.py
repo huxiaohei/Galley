@@ -20,7 +20,8 @@ def _job(tmp_path: Path) -> J.AnimJob:
     clip.write_bytes(b"video")
     for _ in range(2):
         J.add_take(job, clip, J.Take(file="", source="generated", prompt_key="k", model="m"))
-    gates = [({"status": "rejected", "failed": ["identity"]}, 0.4), ({"status": "kept", "failed": []}, 0.9)]
+    gates = [({"status": "rejected", "failed": ["identity-calm"], "gates": ["identity"]}, 0.4),
+             ({"status": "kept", "failed": [], "gates": []}, 0.9)]
 
     def change(r: J.AnimRecord) -> None:
         for take, (g, score) in zip(r.takes, gates, strict=True):
@@ -36,14 +37,15 @@ def test_panel_lists_takes_and_suggests_clauses(tmp_path: Path) -> None:
     data = review.panel(job)
     assert data["accepted"] == 1 and not data["pinned"] and data["kind"] == "oneshot"
     first = data["takes"][0]
-    assert first["failed"] == ["identity"] and "face-visible" in first["suggested"]
+    assert first["failed"] == ["identity-calm"] and first["suggested"][0] == "identity-lock"
+    assert "face-visible" in first["suggested"]
     assert data["labels"]["face-visible"]
 
 
 def test_gates_text_marks_the_chosen_take(tmp_path: Path) -> None:
     text = steps._gates_text(_job(tmp_path))
     lines = text.splitlines()
-    assert lines[0].startswith(" 第 1 段") and "identity" in lines[0]
+    assert lines[0].startswith(" 第 1 段") and "identity-calm" in lines[0]
     assert lines[1].startswith(" 第 2 段") and "0.90" in lines[1]
 
 

@@ -82,6 +82,16 @@ def config_check(as_json: bool = typer.Option(False, "--json", help="stdout 输�
                 add("ffmpeg", True, f"找到 {dsp.find_ffmpeg(settings.ffmpeg)}（解码 mp3 音效用）")
             except InputError as e:
                 add("ffmpeg", False, e.message, "brew install ffmpeg，或在 config.yaml 里写 ffmpeg: <完整路径>")
+        if "video" in settings.profiles:
+            from galley.anim import video
+
+            video.set_ffmpeg_path(settings.ffmpeg)
+            problems = video.encoder_problems()
+            if problems:
+                add("动画的 ffmpeg", False, "；".join(f"{k}：{v}" for k, v in problems.items()),
+                    "brew install ffmpeg（要带 libvpx-vp9 和 libx264），或在 config.yaml 里写 ffmpeg: <完整路径>")
+            else:
+                add("动画的 ffmpeg", True, "ffmpeg、ffprobe、VP9 透明度、libx264 都能用")
         client = common.ComfyClient(settings.comfy_url, timeout=10)
         if not client.ping():
             add("ComfyUI", False, f"无法连接 {settings.comfy_url}", "启动 ComfyUI，或修改配置中的 comfy_url",

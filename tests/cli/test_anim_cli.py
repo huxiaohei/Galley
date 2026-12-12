@@ -1,0 +1,115 @@
+"""galley anim：估价、选项的保存和沿用、不花钱的命令不许调模型。处理链用替身，不联网、不解视频。"""
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from PIL import Image
+from typer.testing import CliRunner
+
+from galley import cli
+from galley.anim import job as J
+from galley.anim import pipeline
+from galley.anim import runner as anim_runner
+from galley.core.errors import InputError
+from tests.conftest import write_cfg
+
+runner = CliRunner()
+BRIEFS = """character: hero
+master: hero.png
+actions:
+  - {id: attack, action: attack, brief: 劈一刀}
+"""
+
+
+@pytest.fixture
+def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    cfg = write_cfg(tmp_path, profiles={"text": ["aihubmix:txt"], "vision": ["aihubmix:txt"],
+                                        "video": ["aihubmix:wan2.7-i2v"]},
+                    pricing={"aihubmix:wan2.7-i2v": {"per_second": 0.1}}, data_dir=str(tmp_path / "data"))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
+    Image.new("RGBA", (16, 24), (200, 0, 0, 255)).save(tmp_path / "hero.png")
+    (tmp_path / "briefs.yaml").write_text(BRIEFS, encoding="utf-8")
+    return tmp_path
+
+
+def _fake_chain(calls: list[dict[str, Any]]) -> Any:
+    def chain(opts: anim_runner.RunOptions, router: Any, *, tag: str, fixes: list[str] | None = None,
+              feedback: str = "", qc: bool = False) -> J.AnimJob:
+        calls.append({"opts": opts, "router": router, "fixes": fixes, "feedback": feedback, "qc": qc})
+        root = Path(opts.root)
+        base = J.create(root.parent / "hero.png", root, character="hero")
+        from galley.anim.briefs import AnimAction
+        job = J.for_action(base, AnimAction(id="attack", action="attack", brief="劈一刀"))
+        if not job.read().takes:
+            clip = root.parent / "clip.mp4"
+            clip.write_bytes(b"video")
+            J.add_take(job, clip, J.Take(file="", source="loaded"))
+        J.finish(job, pipeline.CUT, "k", {"kind": "oneshot", "frames": 8, "duration_ms": 667})
+        J.finish(job, pipeline.REVIEW, "k", {"sheet": "s.png", "preview": "p.gif", "qc": None})
+        return job
+    return chain
+
+
+def test_dry_run_estimates_video_seconds(setup: Path) -> None:
+    r = runner.invoke(cli.app, ["anim", "run", str(setup / "briefs.yaml"), "--item", "attack", "--n", "2",
+                                "--no-qc", "--dry-run", "--json"])
+    assert r.exit_code == 0, r.output
+    data = json.loads(r.stdout)
+    assert data["dry_run"] and data["estimate"] == pytest.approx(2 * 6 * 0.1)
+
+
+def test_max_cost_stops_before_paying(setup: Path) -> None:
+    r = runner.invoke(cli.app, ["anim", "run", str(setup / "briefs.yaml"), "--item", "attack", "--no-qc",
+                                "--max-cost", "0.1", "--json"])
+    assert r.exit_code == 9, r.output
+
+
+def test_unknown_item_is_a_local_error(setup: Path) -> None:
+    r = runner.invoke(cli.app, ["anim", "run", str(setup / "briefs.yaml"), "--item", "walk", "--json"])
+    assert r.exit_code == 3 and json.loads(r.stdout)["error"]["code"] == "unknown_item"
+
+
+def test_run_saves_options_and_recut_reuses_them(setup: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(anim_runner, "run_chain", _fake_chain(calls))
+    clip = setup / "given.mp4"
+    clip.write_bytes(b"v")
+    r = runner.invoke(cli.app, ["anim", "run", str(setup / "briefs.yaml"), "--item", "attack", "--clip", str(clip),
+                                "--out", str(setup / "out"), "--json"])
+    assert r.exit_code == 0, r.output
+    data = json.loads(r.stdout)
+    folder = Path(data["job"])
+    assert data["accepted"] == 1 and data["cut"]["frames"] == 8 and data["sheet"] == "s.png"
+    saved = json.loads((folder / anim_runner.OPTIONS).read_text(encoding="utf-8"))
+    assert saved["clips"] == [str(clip.resolve())] and saved["item"] == "attack"
+
+    r = runner.invoke(cli.app, ["anim", "recut", str(folder), "--seconds", "0.6", "--hit", "0.35", "--json"])
+    assert r.exit_code == 0, r.output
+    last = calls[-1]
+    assert last["router"] is None and last["opts"].cut_seconds == 0.6 and last["opts"].hit == 0.35
+    assert last["opts"].clips == saved["clips"]          # 没改的选项照旧
+    again = json.loads((folder / anim_runner.OPTIONS).read_text(encoding="utf-8"))
+    assert again["cut_seconds"] == 0.6
+
+
+def test_retake_needs_something_to_change_and_a_generated_job(setup: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(anim_runner, "run_chain", _fake_chain([]))
+    clip = setup / "given.mp4"
+    clip.write_bytes(b"v")
+    r = runner.invoke(cli.app, ["anim", "run", str(setup / "briefs.yaml"), "--item", "attack", "--clip", str(clip),
+                                "--out", str(setup / "out"), "--json"])
+    folder = json.loads(r.stdout)["job"]
+    r = runner.invoke(cli.app, ["anim", "retake", folder, "--fix", "never-turn", "--json"])
+    assert r.exit_code == 3 and json.loads(r.stdout)["error"]["code"] == "anim_clip_job"
+
+
+def test_commands_need_a_run_folder(setup: Path) -> None:
+    for args in (["recut", str(setup)], ["accept", str(setup), "--take", "1"], ["final", str(setup)]):
+        r = runner.invoke(cli.app, ["anim", *args, "--json"])
+        assert r.exit_code == 3 and json.loads(r.stdout)["error"]["code"] == "anim_no_options", args
+
+
+def test_free_commands_refuse_to_call_models() -> None:
+    with pytest.raises(InputError, match="花钱"):
+        anim_runner.need(None).chat("text", [], tag="t")

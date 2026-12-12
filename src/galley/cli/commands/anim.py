@@ -1,0 +1,208 @@
+"""galley anim：从定稿图做一个动作的动画。run / recut / retake / accept / final。
+
+这几条命令不经过 ComfyUI，直接调 anim/pipeline.py（和节点用的是同一套函数）。`run` 把这次的选项存进
+动作目录的 cli.json，之后的命令读它、按同样的顺序再走一遍：每一步参数没变就沿用上次的结果，所以只改剪辑
+参数时几秒就完，也不会重新生成视频。要花钱的只有动作扩写、生成视频和看图质检。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import typer
+
+from galley.anim import job as J
+from galley.anim import pipeline, runner
+from galley.anim.briefs import load_anim_briefs
+from galley.anim.runner import RunOptions
+from galley.cli import common
+from galley.cli._apps import app
+from galley.core.config import load_settings
+from galley.core.errors import InputError
+from galley.providers.router import Router
+
+anim_app = typer.Typer(help="动画：定稿图 → 图生视频 → 抠图、对位、后期、剪辑 → 游戏动画包", no_args_is_help=True)
+app.add_typer(anim_app, name="anim")
+DEFAULT_ROOT = Path("outputs") / "anim"
+
+
+def _estimate(opts: RunOptions, *, generate: bool, expand: bool, qc: bool, max_cost: float | None) -> float:
+    """按配置单价估这次最多花多少：沿用出图那套估价（拼一个只有花钱节点的小工作流）。"""
+    wf: dict[str, Any] = {}
+    if expand:
+        wf["expand"] = {"class_type": "GalleyMotionExpand", "inputs": {"profile": opts.text_profile}}
+    if generate:
+        wf["video"] = {"class_type": "GalleyVideoGenerate",
+                       "inputs": {"profile": opts.video_profile, "n": opts.n, "seconds": opts.seconds}}
+    if qc:
+        wf["review"] = {"class_type": "GalleyAnimReview", "inputs": {"profile": opts.vision_profile, "qc": True}}
+    return common.check_cost(wf, max_cost) if wf else 0.0
+
+
+def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, Any] | None = None) -> None:
+    record = job.read()
+    chosen, _take = job.accepted_take()
+    steps = {k: v.result for k, v in record.steps.items()}
+    review = steps.get(pipeline.REVIEW, {})
+    takes: list[dict[str, Any]] = [{"take": i + 1, "file": str(job.path(t.file)), "score": t.score,
+              "status": (t.gates or {}).get("status"), "failed": (t.gates or {}).get("failed") or [],
+              "issues": (t.qc or {}).get("issues") or [], "cost": t.cost} for i, t in enumerate(record.takes)]
+    cut = steps.get(pipeline.CUT, {})
+    out: dict[str, Any] = {
+        "ok": True, "job": str(job.dir), "character": record.character,
+        "action": record.action.id if record.action else None, "accepted": chosen + 1,
+        "pinned": record.accepted is not None, "takes": takes, "cut": cut,
+        "sheet": review.get("sheet"), "preview": review.get("preview"),
+        "cost": common.spent(tag) if tag else 0.0, "total_cost": record.cost, **(extra or {})}
+    if as_json:
+        common.emit_json(out)
+        return
+    typer.echo(f"动作目录：{job.dir}")
+    for t in takes:
+        mark = "*" if t["take"] == chosen + 1 else " "
+        score = "未检" if t["score"] is None else f"{t['score']:.2f}"
+        failed = "、".join(t["failed"]) or "无"
+        typer.echo(f"{mark} 第 {t['take']} 段：{t['status']}，得分 {score}，没过：{failed}")
+        for issue in t["issues"]:
+            typer.echo(f"    {issue.get('level')}：{issue.get('text')}（修正语句 {issue.get('clause') or '无'}）")
+    typer.echo(f"剪辑：{cut.get('frames')} 帧" + (f"，{cut.get('duration_ms')} 毫秒" if cut.get("duration_ms") else ""))
+    typer.echo(f"接触表：{out['sheet']}\n预览：{out['preview']}")
+    for key, value in (extra or {}).items():
+        typer.echo(f"{key}：{value}")
+    typer.echo(f"这次花费约 {out['cost']:.4f} 美元，这个动作累计约 {record.cost:.4f} 美元")
+
+
+@anim_app.command("run")
+def run(
+    briefs: Path = typer.Argument(..., help="动作清单（YAML，格式见 examples/anim/briefs.yaml）"),
+    item: str = typer.Option(..., "--item", help="做清单里的哪个动作（id）"),
+    clip: list[Path] = typer.Option([], "--clip", help="用现成的视频，不生成（可重复；首帧要用准备好的输入图）"),
+    n: int = typer.Option(1, "--n", min=1, max=4, help="生成几段视频，挑分最高的"),
+    style: Path | None = typer.Option(None, "--style", help="风格卡，交给动作扩写和看图质检"),
+    finish: str = typer.Option("", "--finish", help="后期：hd / pixel / hibit，默认用清单里的"),
+    height: int = typer.Option(0, "--height", help="成品高度（像素），默认用清单里的"),
+    qc: bool = typer.Option(True, "--qc/--no-qc", help="让看图模型对照原画看接触表（约 1 美分）"),
+    out: Path = typer.Option(DEFAULT_ROOT, "--out", help="动画任务放在哪，按 <角色>/<动作> 分目录"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="只估费用，不生成"),
+    max_cost: float | None = typer.Option(None, "--max-cost", help="估算超过这个美元数就不做（退出码 9）"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """出一个动作：扩写提示词 → 准备输入 → 生成视频 → 初检 → 抠图、对位、后期、剪辑 → 审阅。
+    做到审阅为止：看过接触表和预览后用 accept 接受、retake 重拍或 recut 重剪，满意了 final 导出。"""
+    def body() -> None:
+        listing = load_anim_briefs(briefs.expanduser().resolve())
+        listing.get(item)
+        opts = RunOptions(briefs=str(briefs.expanduser().resolve()), item=item, root=str(out.expanduser().resolve()),
+                          style=str(style.expanduser().resolve()) if style else "",
+                          clips=[str(c.expanduser().resolve()) for c in clip], n=n, finish=finish, height=height,
+                          qc=qc)
+        est = _estimate(opts, generate=not clip, expand=not clip, qc=qc, max_cost=max_cost)
+        if dry_run:
+            payload = {"ok": True, "dry_run": True, "estimate": est, "item": item, "n": n, "clips": opts.clips}
+            common.emit_json(payload) if as_json else typer.echo(f"估算最多 {est:.4f} 美元（没有生成）")
+            return
+        tag = common.new_tag("anim")
+        router = Router.from_settings(load_settings())
+        job = runner.step_errors(lambda: runner.run_chain(opts, router, tag=tag, qc=qc))
+        runner.save_options(job.dir, opts)
+        _report(job, tag=tag, as_json=as_json)
+
+    common.guarded(as_json, body)
+
+
+@anim_app.command("recut")
+def recut(
+    job_dir: Path = typer.Argument(..., help="动作目录（galley anim run 输出里的 job）"),
+    seconds: float | None = typer.Option(None, "--seconds", help="单次动作剪成多长（秒）"),
+    hit: float | None = typer.Option(None, "--hit", help="打击点放在第几成（0.4 = 40% 处）"),
+    hold: int | None = typer.Option(None, "--hold", help="打击的那一下停多久（毫秒）"),
+    finish: str | None = typer.Option(None, "--finish", help="换后期：hd / pixel / hibit"),
+    height: int | None = typer.Option(None, "--height", help="换成品高度（像素）"),
+    colour_lock: bool | None = typer.Option(None, "--colour-lock/--no-colour-lock", help="颜色锁定"),
+    lock_feet: bool | None = typer.Option(None, "--lock-feet/--free-feet", help="对位时锁不锁脚底"),
+    protect: list[str] = typer.Option([], "--protect", help="抠图时永远不抠的颜色，如 #c050c0（可重复，会替换原来的）"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """只改剪辑、后期、对位、抠图的参数重新做，不重新生成视频，不花钱。"""
+    def body() -> None:
+        folder, opts = runner.load_options(job_dir)
+        changes = {"cut_seconds": seconds, "hit": hit, "hold_ms": hold, "finish": finish, "height": height,
+                   "colour_lock": colour_lock, "lock_feet": lock_feet, "protect": protect or None}
+        opts = opts.model_copy(update={k: v for k, v in changes.items() if v is not None})
+        job = runner.step_errors(lambda: runner.run_chain(opts, None, tag="anim/recut"))
+        runner.save_options(folder, opts)
+        _report(job, tag=None, as_json=as_json)
+
+    common.guarded(as_json, body)
+
+
+@anim_app.command("retake")
+def retake(
+    job_dir: Path = typer.Argument(..., help="动作目录"),
+    fix: list[str] = typer.Option([], "--fix", help="加一条修正语句（id，如 never-turn；见审阅结果里的建议），可重复"),
+    note: list[str] = typer.Option([], "--note", help="我的补充意见，会交给动作扩写，可重复"),
+    n: int = typer.Option(1, "--n", min=1, max=4, help="这次生成几段"),
+    max_cost: float | None = typer.Option(None, "--max-cost", help="估算超过这个美元数就不做（退出码 9）"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """带着修正语句和意见重新扩写、再生成新的视频（要花钱）。旧的几段还在，自动挑分最高的往下做。"""
+    def body() -> None:
+        folder, opts = runner.load_options(job_dir)
+        if opts.clips:
+            raise InputError("anim_clip_job", "这个动作用的是现成的视频，没法重拍：换一段视频用 galley anim run --clip")
+        if not fix and not note:
+            raise InputError("anim_retake_empty", "至少给一条 --fix 或 --note")
+        record = J.open_job(folder).read()
+        old = record.prompt or {}
+        fixes = list(dict.fromkeys([*(old.get("fixes") or []), *fix]))
+        lines = [str(old.get("feedback") or ""), *note]
+        feedback = "\n".join(line for line in dict.fromkeys(s.strip() for s in lines) if line)
+        opts = opts.model_copy(update={"n": n})   # 新提示词补齐到 n 段，旧提示词的几段不动
+        _estimate(opts, generate=True, expand=True, qc=opts.qc, max_cost=max_cost)
+        J.open_job(folder).update(lambda r: setattr(r, "accepted", None))
+        tag = common.new_tag("anim")
+        router = Router.from_settings(load_settings())
+        job = runner.step_errors(lambda: runner.run_chain(opts, router, tag=tag, fixes=fixes, feedback=feedback,
+                                                          qc=opts.qc))
+        runner.save_options(folder, opts)
+        _report(job, tag=tag, as_json=as_json)
+
+    common.guarded(as_json, body)
+
+
+@anim_app.command("accept")
+def accept(
+    job_dir: Path = typer.Argument(..., help="动作目录"),
+    take: int = typer.Option(..., "--take", min=1, help="接受第几段视频（从 1 数）"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """指定用第几段视频，按它重新抠图、对位、后期、剪辑（不花钱）。"""
+    def body() -> None:
+        folder, opts = runner.load_options(job_dir)
+        pipeline.accept(J.open_job(folder), take - 1)
+        job = runner.step_errors(lambda: runner.run_chain(opts, None, tag="anim/accept"))
+        _report(job, tag=None, as_json=as_json)
+
+    common.guarded(as_json, body)
+
+
+@anim_app.command("final")
+def final(
+    job_dir: Path = typer.Argument(..., help="动作目录"),
+    formats: str = typer.Option("png,webm", "--formats", help="png、webm，逗号隔开"),
+    godot: bool = typer.Option(False, "--godot", help="另出 Godot 4 的 SpriteFrames 和场景"),
+    name: str = typer.Option("", "--name", help="包的名字，默认 <角色>-<动作>"),
+    as_json: bool = typer.Option(False, "--json"),
+) -> None:
+    """导出动画包：PNG 图集、带透明的 WebM、animation.json，解码核对一遍；--godot 另出 Godot 的资源。不花钱。"""
+    def body() -> None:
+        _folder, opts = runner.load_options(job_dir)
+        chosen = tuple(f.strip() for f in formats.split(",") if f.strip())
+        if not chosen or set(chosen) - {"png", "webm"}:
+            raise InputError("anim_bad_formats", "--formats 只能是 png、webm，逗号隔开")
+        job = runner.step_errors(lambda: runner.run_chain(opts, None, tag="anim/final"))
+        job = runner.step_errors(lambda: pipeline.export(job, formats=chosen, godot=godot, name=name.strip()))
+        done = job.read().steps[pipeline.PACKAGE].result
+        _report(job, tag=None, as_json=as_json, extra={"package": done["package"], "godot": done.get("godot")})
+
+    common.guarded(as_json, body)

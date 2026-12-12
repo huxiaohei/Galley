@@ -160,7 +160,7 @@ def test_sprite_sheet_structure() -> None:
 @pytest.mark.parametrize("wf", WORKFLOW_FILES, ids=NAMES)
 def test_workflows_accept_sets(wf: Path) -> None:
     data = load_workflow(wf)
-    target = "export.name=x" if wf.parent.name == "anim" else "save.name=x"
+    target = {"anim": "master.folder=x"}.get(wf.parent.name, "save.name=x")
     assert target.split(".", maxsplit=1)[0] in apply_sets(data, [target])
 
 

@@ -25,7 +25,7 @@ ALL = {"GalleyStyleCard", "GalleyReferenceImages", "GalleyPromptExpand", "Galley
        "GalleySpriteSheet", "GalleySoundGenerate", "GalleySoundProcess", "GalleySaveSound",
        "GalleyAnimMaster", "GalleyAnimAction", "GalleyMotionExpand", "GalleyAnimPrepare", "GalleyVideoGenerate",
        "GalleyAnimLoadClip", "GalleyAnimGates", "GalleyAnimMatte", "GalleyAnimRegister", "GalleyAnimFinish",
-       "GalleyAnimCut", "GalleyAnimReview", "GalleyAnimExport"}
+       "GalleyAnimCut", "GalleyAnimReview", "GalleyAnimExport", "GalleyAnimProfile"}
 
 
 @pytest.fixture(autouse=True)

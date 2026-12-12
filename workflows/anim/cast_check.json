@@ -1,0 +1,111 @@
+{
+  "master": {
+    "class_type": "GalleyAnimMaster",
+    "inputs": {
+      "master": "@repo/examples/anim/masters/hj_boss_guanhai.png",
+      "character": "",
+      "key": "auto",
+      "target_height": 256,
+      "folder": ""
+    },
+    "_meta": {
+      "title": "载入原画"
+    }
+  },
+  "action_idle": {
+    "class_type": "GalleyAnimAction",
+    "inputs": {
+      "anim": [
+        "master",
+        0
+      ],
+      "action": "idle",
+      "brief": "",
+      "duration": 0.0,
+      "hit": 0.0,
+      "briefs_path": "@repo/examples/anim/briefs.yaml",
+      "item": "idle"
+    },
+    "_meta": {
+      "title": "动作设定：idle"
+    }
+  },
+  "action_walk": {
+    "class_type": "GalleyAnimAction",
+    "inputs": {
+      "anim": [
+        "master",
+        0
+      ],
+      "action": "walk",
+      "brief": "",
+      "duration": 0.0,
+      "hit": 0.0,
+      "briefs_path": "@repo/examples/anim/briefs.yaml",
+      "item": "walk"
+    },
+    "_meta": {
+      "title": "动作设定：walk"
+    }
+  },
+  "action_attack": {
+    "class_type": "GalleyAnimAction",
+    "inputs": {
+      "anim": [
+        "master",
+        0
+      ],
+      "action": "attack",
+      "brief": "",
+      "duration": 0.0,
+      "hit": 0.0,
+      "briefs_path": "@repo/examples/anim/briefs.yaml",
+      "item": "attack"
+    },
+    "_meta": {
+      "title": "动作设定：attack"
+    }
+  },
+  "action_defeat": {
+    "class_type": "GalleyAnimAction",
+    "inputs": {
+      "anim": [
+        "master",
+        0
+      ],
+      "action": "defeat",
+      "brief": "",
+      "duration": 0.0,
+      "hit": 0.0,
+      "briefs_path": "@repo/examples/anim/briefs.yaml",
+      "item": "defeat"
+    },
+    "_meta": {
+      "title": "动作设定：defeat"
+    }
+  },
+  "cast": {
+    "class_type": "GalleyAnimProfile",
+    "inputs": {
+      "anim": [
+        "action_idle",
+        0
+      ],
+      "anim_2": [
+        "action_walk",
+        0
+      ],
+      "anim_3": [
+        "action_attack",
+        0
+      ],
+      "anim_4": [
+        "action_defeat",
+        0
+      ]
+    },
+    "_meta": {
+      "title": "角色档案"
+    }
+  }
+}
