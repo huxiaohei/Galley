@@ -16,9 +16,9 @@ if importlib.util.find_spec("torch") is None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    home = tmp_path / "home"
-    home.mkdir()
+def _isolate(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    # HOME 不放在 tmp_path 里：动画算法的测试会检查 tmp_path 下"什么都没留下"
+    home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("GALLEY_CONFIG", raising=False)
     # 先 set 再 del，确保 load_settings 写入 os.environ 的 .env 值在测试后被还原

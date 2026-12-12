@@ -33,9 +33,13 @@ packages = ["src/galley"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not e2e'"
-markers = ["e2e: 真实 ComfyUI + 云端密钥的端到端冒烟（默认跳过；GA_E2E=1 uv run pytest -m e2e 运行）"]
-pythonpath = ["src", "."]
+addopts = "-m 'not e2e and not bench'"
+norecursedirs = [".*", "build", "tests/benchmarks", "tests/fixtures"]
+markers = [
+  "perf: 宽松的性能预算（动画算法，来自上游）",
+  "bench: 读真实视频的本机基准（FORGE_BENCH_CLIP），默认跳过",
+  "ffmpeg: 需要 ffmpeg 和 ffprobe，没有时跳过","e2e: 真实 ComfyUI + 云端密钥的端到端冒烟（默认跳过；GA_E2E=1 uv run pytest -m e2e 运行）"]
+pythonpath = ["src", ".", "tests"]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -54,6 +58,15 @@ explicit_package_bases = true
 warn_unreachable = true
 pretty = true
 
+# 临时例外（第 2 阶段）：原样拷入的上游动画算法和它的测试，第 3 阶段改造完必须删掉
+exclude = ["^src/galley/anim/", "^src/galley/image/raster\\.py$", "^src/galley/image/pixel/", "^tests/anim/",
+           "^tests/image/pixel/", "^tests/image/test_raster", "^tests/forge_", "^tests/benchmarks/", "^tests/fixtures/"]
+
+[[tool.mypy.overrides]]
+module = ["galley.anim", "galley.anim.*", "galley.image.raster", "galley.image.pixel", "galley.image.pixel.*"]
+ignore_errors = true
+follow_imports = "skip"
+
 [[tool.mypy.overrides]]
 module = ["rembg", "rembg.*", "folder_paths", "responses.*"]
 ignore_missing_imports = true
@@ -62,6 +75,11 @@ ignore_missing_imports = true
 line-length = 120
 target-version = "py313"
 src = ["src", "."]
+
+# 临时例外（第 2 阶段），同上
+extend-exclude = ["src/galley/anim", "src/galley/image/raster.py", "src/galley/image/pixel", "tests/anim",
+                  "tests/image/pixel", "tests/image/test_raster*.py", "tests/forge_*.py", "tests/benchmarks",
+                  "tests/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "ANN", "RUF", "SIM", "PL"]

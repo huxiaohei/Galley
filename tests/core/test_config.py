@@ -85,7 +85,7 @@ def test_example_config_is_valid() -> None:
 def test_lookup_falls_back_to_user_then_example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     s = load_settings()  # HOME 已隔离、无用户配置 -> 示例配置
     assert s.config_dir == REPO / "config"
-    ud = tmp_path / "home" / ".galley"
+    ud = Path.home() / ".galley"
     ud.mkdir()
     write_cfg(ud)
     assert load_settings().config_dir == ud.resolve()

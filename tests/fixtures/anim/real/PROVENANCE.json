@@ -1,0 +1,20 @@
+{
+  "policy": "Real art may be used in tests only when listed here with a matching sha256. These images are owner-generated, kept for regression tests only, and are not shipped as assets. Nothing comes from outside this repository.",
+  "fixtures": [
+    {
+      "file": "raw-fox-run-v1.png",
+      "source": "outputs/fresh-agent-20261005/sprite/raw-fox-run-v1.png",
+      "source_note": "Git-ignored outputs/ of the owner's working tree (2026-10-05 sprite cold trial); copied byte for byte.",
+      "sha256": "b9f14eaa9b579f743864c923f192fca890edd506750fcbf5cf0759e0919bf6f8",
+      "size": [
+        1536,
+        1024
+      ],
+      "mode": "RGBA",
+      "generator": "Codex host built-in image_gen, one call with transparent_background=true (model version not verified)",
+      "date": "2026-10-05",
+      "usage": "owner-generated, test-only",
+      "content": "2x4 side-view pixel-style fox run sheet with native alpha (0..254); frame 3's tail crosses its cell line."
+    }
+  ]
+}
