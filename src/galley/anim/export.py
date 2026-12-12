@@ -1,63 +1,57 @@
-#!/usr/bin/env python3
-"""Fixed-canvas animation packaging and transport verification (animation.json 3.0).
+"""动画打包和传输校验：把抠好、对好位的 RGBA 帧打成游戏能用的固定画布动画包（animation.json 3.0）。
 
-Verbs (``python engine_export.py <verb> --help``):
+四个入口，后面会由 ``galley anim ...`` 命令和动画流程层调用：
 
-* ``package`` writes a new output directory: a PNG poster and atlas fallback (always),
-  optional VP9-alpha WebM, packed-alpha MP4 (RGB left, alpha right, even halves) and
-  mobile packed tiers, plus animation.json 3.0, animation-qa.json and provenance.json.
-  Frames come from a clean RGBA directory, optionally cut and timed by a frame selection
-  (forge-frame-selection v1/v2), placed by a registration job and accepted by a review
-  verdict. A key-residue gate refuses frames with opaque key pixels or more than 1% key
-  spill on the outer ring unless --allow-key-residue records an override. With --key auto
-  the gate's key comes from <clean-dir>/matte-report.json, then the registration keyColor,
-  then --pipeline-meta, then magenta (keySource records which). Uneven whole-tick durations
-  (retime --ticks rows, held frames) are expanded into repeated frames for video transports.
-* ``verify`` decodes every encoded file completely, compares it with the lossless atlas
-  and publishes verify-qa.json beside the manifest; nothing is written when a gate fails.
-* ``review`` records a review verdict in an existing package without re-encoding:
-  animation.json reviewStatus, its QA, animation-qa.json and provenance.json change
-  together, verify-qa.json is re-bound, and the media files must be unchanged.
-* ``doctor`` prints the functional ffmpeg capabilities as one JSON line.
+* ``package``：写一个新的包目录。总有 PNG 封面和图集（兜底），可选 VP9 透明 WebM、打包透明度的 MP4
+  （左 RGB、右透明度，两半各补成偶数像素）和手机分档，再加 animation.json 3.0、animation-qa.json 和
+  provenance.json。帧来自干净的 RGBA 文件夹，可以按挑帧结果（forge-frame-selection v1/v2）剪切和定时、
+  按对位任务摆放、按审阅结论放行。背景色残留门槛：有不透明背景色像素、或外圈超过 1% 是背景色溢色时拒绝
+  打包，除非 ``allow_key_residue`` 记下放行。``key="auto"`` 时背景色依次取
+  ``<clean_dir>/matte-report.json``、对位记录的 keyColor、pipeline-meta，都没有就是品红（keySource 记来源）。
+  不均匀的整 tick 时长（retime --ticks、停顿帧）给视频时展开成重复帧。
+* ``verify``：把每个编码文件完整解码，和无损图集逐帧比，全部通过才在包里写 verify-qa.json。
+* ``review``：在已有的包里记一条审阅结论，不重新编码：animation.json 的 reviewStatus、QA、
+  animation-qa.json 和 provenance.json 一起改，verify-qa.json 重新绑定，媒体文件必须没变。
+* ``doctor``：ffmpeg 实际能做什么。
 
-``package`` and ``verify`` take ``--progress-file`` (or FORGE_PROGRESS_FILE): one JSON line
-per stage for a host (core_files.Progress); stdout keeps its one summary line.
+``package`` 和 ``verify`` 接受 ``progress``（core.files.Progress 或同样签名的函数），每个阶段报一次。
 
-Geometry stays in source units: sourceSize, sourceAnchor and sourceRect never change with
-the media size, tier or frame rate. Timing is whole milliseconds (durationsMs) played by an
-exact rational transport rate of at most 60 fps. No generation, network access or game edits.
+几何一律用原画单位：sourceSize、sourceAnchor、sourceRect 不随媒体尺寸、分档或帧率变。时间是整毫秒
+（durationsMs），视频按不超过 60 fps 的精确有理帧率播放。不生成、不联网、不改游戏工程。
+
+上游：video2dsprite/scripts/engine_export.py（agent-sprite-forge 0.7.0）。
 """
 from __future__ import annotations
 
-import argparse
 import bisect
 import itertools
-import json
 import math
 import os
 import re
-import shutil
-import sys
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Iterable, Mapping, NamedTuple, Sequence
+from typing import Any, NamedTuple, Protocol
 
 import numpy as np
+import numpy.typing as npt
 from PIL import Image
 
-_HERE = str(Path(__file__).resolve().parent)
-from galley.anim import video as forge_av
+from galley.anim import matte, video
 from galley.core import files as core_files
-from galley.anim import _cli_legacy
 from galley.image import raster
-from galley.anim import matte as forge_matte
+
+Frame = npt.NDArray[np.uint8]
+RateInput = int | float | str | Fraction
+KeyInput = str | Sequence[float] | None
 
 ENGINE_EXPORT_VERSION = "3.0.0"  # the animation.json 3.0 writer; QA envelopes record the package version (D29)
 TOOL_VERSION = raster.UPSTREAM_VERSION
 SCHEMA_VERSION = "3.0"
 TOOL_NAME = "engine_export.py"
 FORMATS = ("png", "webm", "packed")
-MAX_FPS = Fraction(forge_av.MAX_FPS)
+MAX_FPS = Fraction(video.MAX_FPS)
 MAX_INPUT_FPS = Fraction(1000)
 DECODED_PIXEL_BUDGET = 128_000_000
 MANIFEST_FILE, QA_FILE, PROVENANCE_FILE, VERIFY_FILE = (
@@ -134,63 +128,80 @@ RUNTIME_NOTES = (
 
 
 class PackageError(RuntimeError):
-    """A deliberate packaging failure (missing encoder, refused input); the CLI prints it as ``error: ...``."""
+    """有意的打包失败：缺编码器、输入被拒。"""
 
 
 class QualityGateError(PackageError):
-    """A strict QA gate refused the input; nothing was published."""
+    """严格的质检门槛拒绝了输入，什么也没发布。"""
 
 
-# Errors the CLI reports as plain ``error: <message>``; anything else is an internal error (D27).
-CLI_ERRORS = _cli_legacy.CLI_EXPECTED_ERRORS + (PackageError, forge_av.ForgeAVError)
+class ProgressFn(Protocol):
+    """进度回调：core.files.Progress 或同样签名的函数。"""
+
+    def __call__(self, stage: str, done: int | None = None, total: int | None = None,
+                 message: str | None = None) -> None: ...
+
+
+def _no_progress(stage: str, done: int | None = None, total: int | None = None,
+                 message: str | None = None) -> None:
+    """没给进度回调时用它（core.files.Progress 的签名）。"""
 
 
 # --------------------------------------------------------------------------- small helpers
 
-def run(command: Sequence[str], timeout: float = forge_av.DEFAULT_TIMEOUT) -> str:
-    """Run a tool and return its stdout decoded as UTF-8 with replacement (forge_av.run)."""
-    return forge_av.run(command, timeout)
+def doctor() -> dict[str, Any]:
+    """ffmpeg 实际能做的事（video.ffmpeg_info），按上游 doctor 的结构给出。
 
-
-def capabilities() -> dict:
-    """Functional encoder capabilities in the 2.0 doctor shape (forge_av.ffmpeg_info).
-
-    ``webm`` means a VP9 frame with transparency survives encode and libvpx-vp9 decode;
-    ``packed`` means libx264 really encodes. Without ffmpeg and ffprobe nothing is probed.
+    ``webm`` 表示一帧半透明的 VP9 编码后经 libvpx-vp9 解码透明度还在；``packed`` 表示 libx264 真的能编。
+    ffmpeg 或 ffprobe 缺一个时两者都是 False。``png`` 永远可用。
     """
-    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
-        return {"ffmpeg": shutil.which("ffmpeg"), "ffprobe": shutil.which("ffprobe"), "version": None,
-                "webm": False, "packed": False, "png": True,
-                "errors": {"ffmpeg": "ffmpeg 5.1+ and ffprobe are needed for webm and packed transports"},
-                "engineExport": ENGINE_EXPORT_VERSION}
-    info = forge_av.ffmpeg_info()
+    info = video.ffmpeg_info()
+    usable = bool(info["ffmpeg"] and info["ffprobe"])
+    errors = dict(info["errors"])
+    if not usable:
+        errors.setdefault("ffmpeg", "ffmpeg 5.1+ and ffprobe are needed for webm and packed transports")
+    functional = info["functional"]
     return {"ffmpeg": info["ffmpeg"], "ffprobe": info["ffprobe"], "version": info["version"],
-            "webm": info["functional"]["vp9_alpha"], "packed": info["functional"]["libx264"], "png": True,
-            "errors": info["errors"], "engineExport": ENGINE_EXPORT_VERSION}
+            "webm": usable and bool(functional["vp9_alpha"]), "packed": usable and bool(functional["libx264"]),
+            "png": True, "errors": errors, "engineExport": ENGINE_EXPORT_VERSION}
 
 
-def pair(text: str | None, fallback: tuple, integer: bool = False) -> tuple:
-    """Two finite comma-separated numbers (``W,H`` or ``X,Y``), or ``fallback``."""
-    if text is None or text == "":
-        values = tuple(fallback)
-    else:
+def _pair(value: str | Sequence[float], label: str, *, integer: bool) -> tuple[float, float]:
+    """两个有限数：``"W,H"`` / ``"X,Y"`` 文字，或两个数的序列。"""
+    if isinstance(value, str):
         try:
-            values = tuple((int if integer else float)(v) for v in str(text).split(","))
+            values = tuple((int if integer else float)(v) for v in value.split(","))
         except ValueError:
-            raise ValueError(f"expected two comma-separated {'integers' if integer else 'numbers'}, "
-                             f"got {core_files.ascii_text(str(text))!r}") from None
-    if len(values) != 2 or not all(math.isfinite(v) for v in values):
-        raise ValueError("expected two finite comma-separated coordinates")
-    return values
+            raise ValueError(f"{label}: expected two comma-separated {'integers' if integer else 'numbers'}, "
+                             f"got {core_files.ascii_text(value)!r}") from None
+    else:
+        values = tuple(value)
+    if len(values) != 2 or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+        raise ValueError(f"{label}: expected two finite comma-separated coordinates")
+    if integer and not all(float(v).is_integer() for v in values):
+        raise ValueError(f"{label}: expected two whole numbers")
+    return values[0], values[1]
 
 
-def bbox(im: Image.Image) -> tuple | None:
-    """Body bounds: pixels with alpha above raster.BODY_ALPHA_THRESHOLD."""
+def int_pair(value: str | Sequence[float], label: str = "size") -> tuple[int, int]:
+    """两个整数，如 ``"64,64"`` 或 ``(64, 64)``。"""
+    a, b = _pair(value, label, integer=True)
+    return int(a), int(b)
+
+
+def float_pair(value: str | Sequence[float], label: str = "point") -> tuple[float, float]:
+    """两个有限数，如 ``"32,56"`` 或 ``(32, 56)``。"""
+    a, b = _pair(value, label, integer=False)
+    return float(a), float(b)
+
+
+def bbox(im: Image.Image) -> tuple[int, int, int, int] | None:
+    """身体外框：透明度高于 raster.BODY_ALPHA_THRESHOLD 的像素。"""
     return raster.subject_bbox(im, raster.BODY_ALPHA_THRESHOLD)
 
 
-def digest(path: Path) -> dict:
-    """The 2.0 media record of a packaged file: name, byte size and sha256."""
+def digest(path: Path) -> dict[str, Any]:
+    """打包文件的 2.0 媒体记录：文件名、字节数、sha256。"""
     return {"file": path.name, "bytes": path.stat().st_size, "sha256": core_files.sha256_file(path)}
 
 
@@ -198,18 +209,18 @@ round_half_up = core_files.round_half_up  # floor(value + 1/2), exact for Fracti
 
 
 def rational(rate: Fraction) -> str:
-    """Exact ``"num/den"`` rate text (ffmpeg syntax, common fpsValue)."""
+    """精确的 ``"分子/分母"`` 帧率文字（ffmpeg 写法，fpsRational 用它）。"""
     return f"{rate.numerator}/{rate.denominator}"
 
 
-def tier_text(spec: "TierSpec") -> str:
-    """A tier as the --tiers syntax accepts it: ``name:EDGE@FPS``."""
+def tier_text(spec: TierSpec) -> str:
+    """分档写成 ``name:EDGE@FPS``（parse_tiers 认的写法）。"""
     fps = str(spec.fps.numerator) if spec.fps.denominator == 1 else rational(spec.fps)
     return f"{spec.name}:{spec.edge}@{fps}"
 
 
 def parse_rate(value: Any, name: str = "fps", maximum: Fraction = MAX_INPUT_FPS) -> Fraction:
-    """A positive frame rate from a number or an exact ``"num/den"`` string."""
+    """正的帧率：数字或精确的 ``"num/den"`` 文字。"""
     if isinstance(value, bool) or not isinstance(value, (int, float, str, Fraction)):
         raise ValueError(f"{name} must be a number or a 'num/den' string")
     try:
@@ -221,7 +232,7 @@ def parse_rate(value: Any, name: str = "fps", maximum: Fraction = MAX_INPUT_FPS)
     return rate
 
 
-def _finite(value: Any, name: str, *, positive: bool = False) -> float:
+def _finite(value: Any, name: str, *, positive: bool = False) -> int | float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{name} must be a finite number")
     if positive and value <= 0:
@@ -235,8 +246,8 @@ def _whole(value: Any, name: str, minimum: int = 0) -> int:
     return value
 
 
-def _read_object(path: Path, label: str) -> dict:
-    """A JSON object read as UTF-8 with or without a BOM (core_files.read_json, D28; strict JSON)."""
+def _read_object(path: Path, label: str) -> dict[str, Any]:
+    """按 UTF-8（有没有 BOM 都行）读一个 JSON 对象（core_files.read_json, D28; strict JSON）。"""
     try:
         data = core_files.read_json(path, strict=True)
     except FileNotFoundError:
@@ -248,13 +259,13 @@ def _read_object(path: Path, label: str) -> dict:
     return data
 
 
-def _input_ref(path: Path, role: str) -> dict:
-    """fileRef of an input that lives outside the package: its file name (never an absolute path)."""
+def _input_ref(path: Path, role: str) -> dict[str, Any]:
+    """包外输入的 fileRef：只记文件名（从不记绝对路径）。"""
     return {"path": path.name, "sha256": core_files.sha256_file(path), "bytes": path.stat().st_size, "role": role}
 
 
 def relative_dir(target: Path, base: Path) -> str | None:
-    """POSIX path from ``base`` to ``target``, or None when only an absolute one exists (another drive)."""
+    """从 ``base`` 到 ``target`` 的 POSIX 相对路径；只能写成绝对路径时（另一个盘）返回 None。"""
     try:
         text = Path(os.path.relpath(target.resolve(), base.resolve())).as_posix()
     except ValueError:
@@ -263,26 +274,26 @@ def relative_dir(target: Path, base: Path) -> str | None:
 
 
 def frames_digest(hashes: Sequence[str]) -> str:
-    """sha256 of the newline-terminated frame sha256 list in playback order (review binding)."""
+    """按播放顺序、每行一个帧 sha256 再算 sha256（审阅结论绑定的就是它）。"""
     return core_files.sha256_bytes("".join(f"{h}\n" for h in hashes).encode("ascii"))
 
 
 def list_frames(clean_dir: Path) -> list[Path]:
-    """Frames sorted by name: ``clean_*.png`` when present (video2dsprite clean), else every ``*.png``."""
+    """按文件名排序的帧：有 ``clean_*.png`` 就只取它们（video2dsprite clean 的输出），否则取全部 ``*.png``。"""
     return sorted(clean_dir.glob("clean_*.png")) or sorted(clean_dir.glob("*.png"))
 
 
 # --------------------------------------------------------------------------- options
 
 class TierSpec(NamedTuple):
-    """A mobile packed-alpha tier: name, maximum long edge (px) and fps ceiling."""
+    """手机打包透明度分档：名字、最长边（像素）、帧率上限。"""
     name: str
     edge: int
     fps: Fraction
 
 
 def parse_tiers(text: str | None) -> tuple[TierSpec, ...]:
-    """``actor,prop:384@12,custom:256@20``: a default tier name or ``name:EDGE@FPS`` per entry."""
+    """``actor,prop:384@12,custom:256@20``：每项是默认档名或 ``name:EDGE@FPS``。"""
     if not text:
         return ()
     tiers: list[TierSpec] = []
@@ -309,8 +320,9 @@ def parse_tiers(text: str | None) -> tuple[TierSpec, ...]:
     return tuple(tiers)
 
 
-class PackageOptions(NamedTuple):
-    """Every package option, with the cfed170 namespace (video2dsprite.py package) accepted as is."""
+@dataclass(frozen=True)
+class PackageOptions:
+    """打包的全部选项（已校验、已换成确定的类型）。用 ``PackageOptions.create`` 从宽松的输入构造。"""
     clean_dir: Path
     out_dir: Path
     name: str = "clip"
@@ -334,7 +346,7 @@ class PackageOptions(NamedTuple):
     sampling: str | None = None
     resampler: str = "lanczos"
     body_height_px: float | None = None
-    shadow: dict | None = None
+    shadow: dict[str, float] | None = None
     display_scale: float | None = None
     cadence_ms: float | None = None
     stride_world_units: float | None = None
@@ -348,58 +360,71 @@ class PackageOptions(NamedTuple):
     action_padding: tuple[int, int, int, int] | None = None
 
     @classmethod
-    def from_args(cls, args: argparse.Namespace) -> "PackageOptions":
-        get = lambda name, default=None: getattr(args, name, default)  # noqa: E731
-        name = get("name") or "clip"
+    def create(cls, clean_dir: str | os.PathLike[str], out_dir: str | os.PathLike[str], *, name: str = "clip",
+               fps: RateInput | None = None, source_size: str | Sequence[int] | None = None,
+               source_anchor: str | Sequence[float] | None = None, max_side: int = 384, crop_union: bool = False,
+               formats: str | Iterable[str] = "png", loop: bool = False, loop_policy: str | None = None,
+               selection: str | os.PathLike[str] | None = None, registration: str | os.PathLike[str] | None = None,
+               review: str | os.PathLike[str] | None = None, pipeline_meta: str | os.PathLike[str] | None = None,
+               tiers: str | Sequence[TierSpec] | None = None, budget_class: str | None = None, key: str = "auto",
+               allow_key_residue: bool = False, pixel_art: bool = False, sampling: str | None = None,
+               resampler: str | None = None, body_height_px: float | None = None,
+               shadow: str | Sequence[float] | None = None, display_scale: float | None = None,
+               cadence_ms: float | None = None, stride_world_units: float | None = None,
+               speed_ref: float | None = None, cycles: float | None = None, terminal: bool = False,
+               art_source: str = "video", placeholder: bool = False, crf_webm: int = 28, crf_packed: int = 18,
+               action_padding: str | Sequence[int] | None = None) -> PackageOptions:
+        """校验并整理打包选项。尺寸、锚点、阴影、动作边距可以写成逗号分隔的文字；``formats``、``tiers``
+        同上游命令行的写法（``"png,webm"``、``"actor,custom:256@20"``）。选项不合理时抛 ValueError。"""
         if not isinstance(name, str) or not _NAME.fullmatch(name):
             raise ValueError("name must contain only letters, digits, hyphens and underscores")
-        fps = get("fps")
         if isinstance(fps, float) and not math.isfinite(fps):
             raise ValueError("fps must be positive and finite")
-        formats = {p.strip() for p in str(get("formats") or "png").split(",") if p.strip()}
-        if not formats <= set(FORMATS):
+        parts = formats.split(",") if isinstance(formats, str) else list(formats)
+        chosen = {p.strip() for p in parts if p.strip()}
+        if not chosen <= set(FORMATS):
             raise ValueError("formats supports png,webm,packed")
-        max_side = get("max_side", 384)
         if isinstance(max_side, bool) or not isinstance(max_side, int) or not 2 <= max_side <= 4096:
             raise ValueError("max-side must be a whole number in 2..4096")
-        pixel_art = bool(get("pixel_art", False))
-        resampler = get("resampler") or ("nearest" if pixel_art else "lanczos")
-        if resampler not in raster.RESAMPLERS:
+        chosen_resampler = resampler or ("nearest" if pixel_art else "lanczos")
+        if chosen_resampler not in raster.RESAMPLERS:
             raise ValueError(f"resampler must be one of {', '.join(raster.RESAMPLERS)}")
-        sampling = get("sampling") or ("nearest" if pixel_art else None)
-        if sampling not in (None, "nearest", "linear"):
+        chosen_sampling = sampling or ("nearest" if pixel_art else None)
+        if chosen_sampling not in (None, "nearest", "linear"):
             raise ValueError("sampling must be nearest or linear")
-        loop_policy = get("loop_policy")
         if loop_policy not in (None, *LOOP_POLICIES):
             raise ValueError(f"loop-policy must be one of {', '.join(LOOP_POLICIES)}")
-        art_source = get("art_source") or "video"
         if art_source not in ART_SOURCES:
             raise ValueError(f"art-source must be one of {', '.join(ART_SOURCES)}")
-        tiers = parse_tiers(get("tiers"))
-        budget = get("budget_class") or (tiers[0].name if len(tiers) == 1 else None)
+        tier_specs = parse_tiers(tiers) if tiers is None or isinstance(tiers, str) else tuple(tiers)
+        budget = budget_class or (tier_specs[0].name if len(tier_specs) == 1 else None)
         if budget is not None and not _NAME.fullmatch(budget):
             raise ValueError("budget-class must use letters, digits, - or _")
-        numbers = {}
-        for attr, flag in (("body_height_px", "body-height-px"), ("display_scale", "display-scale"),
-                           ("cadence_ms", "cadence-ms"), ("stride_world_units", "stride-world-units"),
-                           ("speed_ref", "speed-ref"), ("cycles", "cycles")):
-            value = get(attr)
+        numbers: dict[str, float | None] = {}
+        for attr, flag, value in (("body_height_px", "body-height-px", body_height_px),
+                                  ("display_scale", "display-scale", display_scale),
+                                  ("cadence_ms", "cadence-ms", cadence_ms),
+                                  ("stride_world_units", "stride-world-units", stride_world_units),
+                                  ("speed_ref", "speed-ref", speed_ref), ("cycles", "cycles", cycles)):
             numbers[attr] = None if value is None else float(_finite(value, flag, positive=True))
         options = cls(
-            clean_dir=Path(get("clean_dir")), out_dir=Path(get("out_dir")), name=name,
+            clean_dir=Path(clean_dir), out_dir=Path(out_dir), name=name,
             fps=None if fps is None else parse_rate(fps),
-            source_size=None if get("source_size") in (None, "") else pair(get("source_size"), (), True),
-            source_anchor=None if get("source_anchor") in (None, "") else pair(get("source_anchor"), ()),
-            max_side=max_side, crop_union=bool(get("crop_union", False)), formats=frozenset(formats | {"png"}),
-            loop=bool(get("loop", False)), loop_policy=loop_policy,
-            selection=_optional_path(get("selection")), registration=_optional_path(get("registration")),
-            review=_optional_path(get("review")), pipeline_meta=_optional_path(get("pipeline_meta")),
-            tiers=tiers, budget_class=budget, key=str(get("key") or "auto"),
-            allow_key_residue=bool(get("allow_key_residue", False)), pixel_art=pixel_art, sampling=sampling,
-            resampler=resampler, shadow=_parse_shadow(get("shadow")), terminal=bool(get("terminal", False)),
-            art_source=art_source, placeholder=bool(get("placeholder", False)),
-            crf_webm=_crf(get("crf_webm", 28), 63, "crf-webm"), crf_packed=_crf(get("crf_packed", 18), 51, "crf-packed"),
-            action_padding=_parse_padding(get("action_padding")), **numbers)
+            source_size=None if source_size in (None, "") else int_pair(source_size or "", "source-size"),
+            source_anchor=None if source_anchor in (None, "") else float_pair(source_anchor or "", "source-anchor"),
+            max_side=max_side, crop_union=bool(crop_union), formats=frozenset(chosen | {"png"}),
+            loop=bool(loop), loop_policy=loop_policy,
+            selection=_optional_path(selection), registration=_optional_path(registration),
+            review=_optional_path(review), pipeline_meta=_optional_path(pipeline_meta),
+            tiers=tier_specs, budget_class=budget, key=str(key or "auto"),
+            allow_key_residue=bool(allow_key_residue), pixel_art=bool(pixel_art), sampling=chosen_sampling,
+            resampler=chosen_resampler, shadow=_parse_shadow(shadow), terminal=bool(terminal),
+            art_source=art_source, placeholder=bool(placeholder),
+            crf_webm=_crf(crf_webm, 63, "crf-webm"), crf_packed=_crf(crf_packed, 51, "crf-packed"),
+            action_padding=_parse_padding(action_padding),
+            body_height_px=numbers["body_height_px"], display_scale=numbers["display_scale"],
+            cadence_ms=numbers["cadence_ms"], stride_world_units=numbers["stride_world_units"],
+            speed_ref=numbers["speed_ref"], cycles=numbers["cycles"])
         if options.source_size is not None and min(options.source_size) <= 0:
             raise ValueError("source-size must be positive")
         if options.pixel_art and options.resampler != "nearest":
@@ -414,22 +439,23 @@ class PackageOptions(NamedTuple):
         return self.formats - {"png"}
 
 
-def _optional_path(value: Any) -> Path | None:
-    return None if value in (None, "") else Path(value)
+def _optional_path(value: str | os.PathLike[str] | None) -> Path | None:
+    return None if value is None or value == "" else Path(value)
 
 
-def _parse_padding(value: Any) -> tuple[int, int, int, int] | None:
-    """``L,T,R,B`` whole source px (register_clip apply --action-padding), or None."""
-    if value in (None, ""):
+def _parse_padding(value: str | Sequence[int] | None) -> tuple[int, int, int, int] | None:
+    """``L,T,R,B`` 整数原画像素（register_clip apply --action-padding），或 None。"""
+    if value is None or value == "":
         return None
-    parts = value if isinstance(value, (list, tuple)) else str(value).split(",")
+    parts = str(value).split(",") if isinstance(value, str) else list(value)
     try:
         numbers = [int(str(part).strip()) for part in parts]
     except ValueError:
-        raise ValueError(f"action-padding must be L,T,R,B whole px, got {core_files.ascii_text(str(value))!r}") from None
+        raise ValueError("action-padding must be L,T,R,B whole px, got "
+                         f"{core_files.ascii_text(str(value))!r}") from None
     if len(numbers) != 4 or min(numbers) < 0:
         raise ValueError(f"action-padding must be four whole px >= 0 (L,T,R,B), got {numbers}")
-    return tuple(numbers)  # type: ignore[return-value]
+    return numbers[0], numbers[1], numbers[2], numbers[3]
 
 
 def _crf(value: Any, maximum: int, flag: str) -> int:
@@ -438,29 +464,28 @@ def _crf(value: Any, maximum: int, flag: str) -> int:
     return value
 
 
-def _parse_shadow(text: Any) -> dict | None:
-    if text in (None, ""):
+def _parse_shadow(value: str | Sequence[float] | None) -> dict[str, float] | None:
+    if value is None or value == "":
         return None
     try:
-        values = [float(v) for v in str(text).split(",")]
+        values = [float(v) for v in (value.split(",") if isinstance(value, str) else value)]
     except ValueError:
         raise ValueError("shadow must be RX,RY or RX,RY,OPACITY") from None
     if len(values) not in (2, 3) or not all(math.isfinite(v) and v >= 0 for v in values):
         raise ValueError("shadow must be RX,RY or RX,RY,OPACITY with values >= 0")
     if len(values) == 3 and values[2] > 1:
         raise ValueError("shadow opacity must be 0..1")
-    return dict(zip(("rx", "ry", "opacity"), values))
+    return dict(zip(("rx", "ry", "opacity"), values, strict=False))
 
 
 # --------------------------------------------------------------------------- timeline
 
 class Timeline(NamedTuple):
-    """Playback order of source frames with whole-millisecond durations.
+    """源帧的播放顺序和整毫秒时长。
 
-    ``indices`` are 0-based positions in the clean-dir listing (repeats are holds);
-    ``durations`` the integer milliseconds per entry; ``rate`` the exact constant frame rate of
-    the video transports; ``seconds`` the exact clip length; ``constant`` whether frames are
-    evenly spaced at ``rate`` (otherwise ``durations`` alone place them).
+    ``indices`` 是 clean 文件夹列表里的 0 起位置（重复就是停顿）；``durations`` 每项的整毫秒；
+    ``rate`` 视频传输的精确恒定帧率；``seconds`` 精确的片长；``constant`` 表示各帧按 ``rate`` 等距
+    （否则只按 ``durations`` 排）。
     """
     indices: tuple[int, ...]
     durations: tuple[int, ...]
@@ -474,11 +499,11 @@ class Timeline(NamedTuple):
 
     @property
     def uniform(self) -> bool:
-        """Durations differ by at most 1 ms, so one constant-rate video can carry them."""
+        """各帧时长最多差 1 毫秒，一段恒定帧率的视频装得下。"""
         return max(self.durations) - min(self.durations) <= 1
 
     def starts(self) -> list[Fraction]:
-        """Exact start time of each entry in seconds."""
+        """每项精确的开始时间（秒）。"""
         if self.constant:
             return [Fraction(i) / self.rate for i in range(len(self.indices))]
         edges, total = [], 0
@@ -488,21 +513,22 @@ class Timeline(NamedTuple):
         return edges
 
     def frame_at(self, at_ms: int) -> int:
-        """0-based entry shown at ``at_ms`` by a runtime that plays ``durations``."""
-        edges = np.cumsum((0,) + self.durations[:-1])
+        """按 ``durations`` 播放时 ``at_ms`` 那一刻显示的项（0 起）。"""
+        edges = np.cumsum((0, *self.durations[:-1]))
         return int(np.searchsorted(edges, at_ms, side="right") - 1)
 
 
-def constant_timeline(indices: Sequence[int], fps: Fraction) -> Timeline:
-    """Evenly spaced frames at ``fps``; durations are frame_durations of the rounded length."""
-    count = len(indices)
+def constant_timeline(indices: Iterable[int], fps: Fraction) -> Timeline:
+    """按 ``fps`` 等距的帧；时长是取整后片长的 frame_durations。"""
+    order = tuple(indices)
+    count = len(order)
     seconds = Fraction(count) / fps
     total = max(count, round_half_up(seconds * 1000))
-    return Timeline(tuple(indices), tuple(raster.frame_durations(total, count)), fps, seconds)
+    return Timeline(order, tuple(raster.frame_durations(total, count)), fps, seconds)
 
 
 def duration_timeline(indices: Sequence[int], durations: Sequence[int], declared: Fraction | None = None) -> Timeline:
-    """Frames with explicit durations; a declared fps is kept when the durations are its rounding."""
+    """给定时长的帧；时长正好是声明帧率的取整结果时保留那个帧率。"""
     count = len(indices)
     if declared is not None:
         expected = raster.frame_durations(max(count, round_half_up(Fraction(count) * 1000 / declared)), count)
@@ -514,10 +540,10 @@ def duration_timeline(indices: Sequence[int], durations: Sequence[int], declared
 
 
 def cap_timeline(timeline: Timeline, max_fps: Fraction) -> tuple[Timeline, list[int]]:
-    """At most ``max_fps`` frames per second without changing the clip length.
+    """片长不变，每秒最多 ``max_fps`` 帧。
 
-    Returns the new timeline and, per new entry, its position in ``timeline``: the entry whose
-    start is nearest to the new frame's start (ties go to the later frame, as in forge_av).
+    返回新时间线和每个新项在 ``timeline`` 里的位置：开始时间离新帧开始时间最近的那项（一样近取后一帧，
+    同 video 模块）。
     """
     count = len(timeline.indices)
     if timeline.rate <= max_fps:
@@ -539,7 +565,7 @@ def cap_timeline(timeline: Timeline, max_fps: Fraction) -> tuple[Timeline, list[
 
 
 def bake_pingpong(timeline: Timeline) -> Timeline:
-    """Forward then back without repeating the end frames (0 1 2 3 2 1), as one cycle."""
+    """先正放再倒放、两头不重复（0 1 2 3 2 1），合成一个循环。"""
     count = len(timeline.indices)
     if count < 3:
         return timeline
@@ -550,32 +576,30 @@ def bake_pingpong(timeline: Timeline) -> Timeline:
     return duration_timeline(indices, [timeline.durations[i] for i in order])
 
 
-def expand_ticks(timeline: Timeline, rates: Iterable[Fraction]) -> tuple[Timeline, dict] | None:
-    """Uneven whole-tick durations as repeated frames at one constant rate, for video transports (D21).
+def expand_ticks(timeline: Timeline, rates: Iterable[Fraction]) -> tuple[Timeline, dict[str, Any]] | None:
+    """把不均匀的整 tick 时长展开成一个恒定帧率下的重复帧，给视频用（D21）。
 
-    A video plays one constant rate, so a frame that lasts ``k`` ticks becomes ``k`` copies of the
-    frame at the tick rate. The first rate in ``rates`` (at most 60 fps) whose tick grid holds every
-    authored frame edge within TICK_EDGE_TOLERANCE_MS (1 ms), and keeps the clip length to the
-    millisecond, wins. Returns the expanded constant timeline and a record of the expansion
-    (``rate``, ``ticks`` per authored frame, the authored ``sourceIndices`` and ``durationsMs``), or
-    None when no rate fits (durations that are not whole ticks).
+    视频只有一个恒定帧率，所以持续 ``k`` 个 tick 的帧在 tick 帧率下复制 ``k`` 份。``rates`` 里第一个
+    （不超过 60 fps）让每条帧边界都落在 tick 网格 TICK_EDGE_TOLERANCE_MS（1 毫秒）以内、片长精确到毫秒
+    不变的帧率胜出。返回展开后的恒定时间线和展开记录（``rate``、每帧的 ``ticks``、原来的
+    ``authoredSourceIndices`` 和 ``authoredDurationsMs``）；没有合适的帧率（时长不是整 tick）时返回 None。
     """
     edges = list(itertools.accumulate(timeline.durations, initial=0))
-    tried = []
+    tried: list[Fraction] = []
     for rate in rates:
         if rate in tried or not 0 < rate <= MAX_FPS:
             continue
         tried.append(rate)
         marks = [round_half_up(Fraction(edge) * rate / 1000) for edge in edges]
-        ticks = [b - a for a, b in zip(marks, marks[1:])]
+        ticks = [b - a for a, b in itertools.pairwise(marks)]
         if min(ticks) < 1:
             continue
-        indices = [index for index, count in zip(timeline.indices, ticks) for _ in range(count)]
+        indices = [index for index, count in zip(timeline.indices, ticks, strict=True) for _ in range(count)]
         expanded = constant_timeline(indices, rate)
         if expanded.total_ms != edges[-1]:
             continue
         grid = list(itertools.accumulate(expanded.durations, initial=0))
-        if any(abs(grid[mark] - edge) > TICK_EDGE_TOLERANCE_MS for mark, edge in zip(marks, edges)):
+        if any(abs(grid[mark] - edge) > TICK_EDGE_TOLERANCE_MS for mark, edge in zip(marks, edges, strict=True)):
             continue
         return expanded, {"rate": rational(rate), "ticks": ticks, "authoredSourceIndices": list(timeline.indices),
                           "authoredDurationsMs": list(timeline.durations)}
@@ -585,10 +609,11 @@ def expand_ticks(timeline: Timeline, rates: Iterable[Fraction]) -> tuple[Timelin
 # --------------------------------------------------------------------------- input documents
 
 class _FrameHashes:
-    """Lazy sha256 per clean-dir frame (selections only hash the frames they bind)."""
+    """按需算每个 clean 帧的 sha256（挑帧结果只给它绑定的那些帧算）。"""
 
     def __init__(self, paths: Sequence[Path]) -> None:
-        self.paths, self._cache = list(paths), {}
+        self.paths = list(paths)
+        self._cache: dict[int, str] = {}
 
     def __call__(self, index: int) -> str:
         if index not in self._cache:
@@ -596,7 +621,7 @@ class _FrameHashes:
         return self._cache[index]
 
 
-def _event_list(raw: Any, total_ms: int, label: str) -> list[dict]:
+def _event_list(raw: Any, total_ms: int, label: str) -> list[dict[str, Any]]:
     """Gameplay events in whole ms with ``0 <= atMs <= total_ms``: the end edge is allowed (D19), so an
     ``end`` event at the last tick edge (retime --ticks) names the last frame. impactMs/holdMs stay strict."""
     if raw is None:
@@ -616,7 +641,7 @@ def _event_list(raw: Any, total_ms: int, label: str) -> list[dict]:
         if at > total_ms:
             raise ValueError(f"{label} event {name} at {at} ms lies outside the {total_ms} ms clip (events may sit "
                              f"at 0..{total_ms} ms, the end edge included)")
-        event = {"name": name, "atMs": at}
+        event: dict[str, Any] = {"name": name, "atMs": at}
         if "data" in item:
             event["data"] = item["data"]
         events.append(event)
@@ -632,13 +657,14 @@ def _instant(value: Any, total_ms: int, label: str) -> int | None:
     return at
 
 
-def load_selection(path: Path, count: int, frame_hash: Any, declared: Fraction | None) -> dict:
-    """Read a forge-frame-selection v1/v2 bound by sha256 to the clean-dir frames.
+def load_selection(path: Path, count: int, frame_hash: Callable[[int], str],
+                   declared: Fraction | None) -> dict[str, Any]:
+    """读一份按 sha256 绑定到 clean 帧的 forge-frame-selection v1/v2。
 
-    v1: ``[start, endExclusive)`` at ``fps``. v2: 0-based ``sourceIndices`` (repeats hold) with
-    ``durations_ms``, ``loopPolicy``, ``events`` and optional ``impactMs``/``holdMs``/``cadenceMs``/
-    ``strideWorldUnits``. ``sourceHashes`` hold one sha256 per frame of ``[start, endExclusive)``
-    (a per-index list is accepted too). A mismatch means the selection is stale and is refused.
+    v1：``fps`` 下的 ``[start, endExclusive)``。v2：0 起的 ``sourceIndices``（重复即停顿）加
+    ``durations_ms``、``loopPolicy``、``events``，可选 ``impactMs``/``holdMs``/``cadenceMs``/
+    ``strideWorldUnits``。``sourceHashes`` 是 ``[start, endExclusive)`` 每帧一个 sha256（也接受按
+    sourceIndices 逐项给的）。对不上说明挑帧结果过期了，拒绝。
     """
     data = _read_object(path, "selection")
     schema = data.get("schema")
@@ -660,20 +686,24 @@ def load_selection(path: Path, count: int, frame_hash: Any, declared: Fraction |
     if declared is not None and rate is not None and declared != rate:
         raise ValueError(f"--fps {rational(declared)} conflicts with the selection fps {rational(rate)}")
     rate = rate or declared
+    indices: list[int]
+    raw_events: Any = None
     if schema == SELECTION_V1:
         if rate is None:
             raise ValueError("a v1 selection needs fps")
         indices = list(range(start, end))
         timeline = constant_timeline(indices, rate)
-        policy, raw_events = None, []
+        policy = None
     else:
-        indices = data.get("sourceIndices")
+        raw_indices = data.get("sourceIndices")
         durations = data.get("durations_ms")
-        if not isinstance(indices, list) or not indices:
+        if not isinstance(raw_indices, list) or not raw_indices:
             raise ValueError("selection sourceIndices must be a non-empty list")
-        for index in indices:
+        indices = []
+        for index in raw_indices:
             if _whole(index, "selection sourceIndices entry") < start or index >= end:
                 raise ValueError(f"selection sourceIndices entry {index} lies outside [{start}, {end})")
+            indices.append(index)
         if not isinstance(durations, list) or len(durations) != len(indices):
             raise ValueError("selection durations_ms needs one whole-millisecond duration per sourceIndices entry")
         for duration in durations:
@@ -690,13 +720,14 @@ def load_selection(path: Path, count: int, frame_hash: Any, declared: Fraction |
     span = [frame_hash(i) for i in range(start, end)]
     if hashes != span and not (schema == SELECTION_V2 and hashes == [frame_hash(i) for i in indices]):
         if len(hashes) == len(span):
-            where = f"first difference at frame {next(start + i for i, (a, b) in enumerate(zip(hashes, span)) if a != b)}"
+            first = next(start + i for i, (a, b) in enumerate(zip(hashes, span, strict=True)) if a != b)
+            where = f"first difference at frame {first}"
         else:
             where = f"{len(hashes)} hashes for the {len(span)} frames of [{start}, {end})"
         raise ValueError(f"selection sourceHashes no longer match the clean-dir frames (stale selection); {where}; "
                          "reselect or package the original frames")
     total, digest_sha = timeline.total_ms, core_files.sha256_file(path)
-    extras = {}
+    extras: dict[str, int | float] = {}
     for key in ("cadenceMs", "strideWorldUnits", "speedRef", "cycles"):
         if data.get(key) is not None:
             value = _finite(data[key], f"selection {key}", positive=True)
@@ -738,7 +769,7 @@ def _padding(value: Any, label: str) -> list[int]:
     return [_whole(v, label) for v in value]
 
 
-def _job_base(data: Mapping) -> tuple[list[int], list[float]]:
+def _job_base(data: Mapping[str, Any]) -> tuple[list[int], list[float]]:
     """The base canvas of a registration_job.v1: the job's ``sourceSize``/``sourceAnchor`` (D21), else the
     master size and anchor, cut to ``master.viewBox`` for one view of a sheet (register_clip load_job)."""
     master = data.get("master")
@@ -758,24 +789,23 @@ def _job_base(data: Mapping) -> tuple[list[int], list[float]]:
             raise ValueError(f"registration job sourceSize {stated} disagrees with master.size/viewBox {size}")
     if data.get("sourceAnchor") is not None:
         stated_anchor = _point(data["sourceAnchor"], "registration job sourceAnchor")
-        if max(abs(a - b) for a, b in zip(stated_anchor, anchor)) > 1e-6:
+        if max(abs(a - b) for a, b in zip(stated_anchor, anchor, strict=True)) > 1e-6:
             raise ValueError(f"registration job sourceAnchor {stated_anchor} disagrees with master.anchor/viewBox "
                              f"{anchor}")
         anchor = stated_anchor
     return size, anchor
 
 
-def load_registration(path: Path, action_padding: Sequence[int] | None = None) -> dict:
-    """The 3.0 registration block from a registration job or a register_clip registration record.
+def load_registration(path: Path, action_padding: Sequence[int] | None = None) -> dict[str, Any]:
+    """从对位任务或 register_clip 的对位记录得到 3.0 的 registration 块。
 
-    A ``video2dsprite.registration_job.v1`` means registration by construction: the job's base canvas
-    (its ``sourceSize``/``sourceAnchor``; else ``master.size``/``anchor``, cut to ``master.viewBox``) plus
-    ``padding`` [left, top, right, bottom] is the source canvas, and the base anchor moves by (left, top).
-    ``action_padding`` replaces the job's padding exactly as ``register_clip.py apply --action-padding``
-    did (D21). Any other document must state ``mode`` (construction, fixed-envelope, preserved); its
-    ``jobSha256``, ``padding``, ``baseSize``/``baseAnchor`` (or ``master.size``/``anchor``), ``sourceSize``
-    and ``sourceAnchor`` are taken when present (register_clip's registration.json is the best input: it
-    records the padding apply used).
+    ``video2dsprite.registration_job.v1`` 表示"按构造对位"：任务的基础画布（它的 ``sourceSize``/
+    ``sourceAnchor``；没有时是 ``master.size``/``anchor``，按 ``master.viewBox`` 切出一个视角）加上
+    ``padding`` [左, 上, 右, 下] 就是原画画布，基础锚点移动 (左, 上)。``action_padding`` 照
+    ``register_clip apply --action-padding`` 的做法替换任务的 padding（D21）。其他文档必须写明 ``mode``
+    （construction、fixed-envelope、preserved）；有 ``jobSha256``、``padding``、``baseSize``/``baseAnchor``
+    （或 ``master.size``/``anchor``）、``sourceSize``、``sourceAnchor`` 就取（register_clip 的
+    registration.json 最好：它记着 apply 用的 padding）。
     """
     data = _read_object(path, "registration")
     sha = core_files.sha256_file(path)
@@ -783,13 +813,14 @@ def load_registration(path: Path, action_padding: Sequence[int] | None = None) -
     if data.get("schema") == REGISTRATION_JOB:
         base_size, base_anchor = _job_base(data)
         padding = override or _padding(data.get("padding"), "registration padding")
-        block = {"mode": "construction", "jobSha256": sha, "baseSize": base_size, "baseAnchor": base_anchor,
-                 "padding": padding,
-                 "sourceSize": [base_size[0] + padding[0] + padding[2], base_size[1] + padding[1] + padding[3]],
-                 "sourceAnchor": [base_anchor[0] + padding[0], base_anchor[1] + padding[1]]}
+        job_block: dict[str, Any] = {
+            "mode": "construction", "jobSha256": sha, "baseSize": base_size, "baseAnchor": base_anchor,
+            "padding": padding,
+            "sourceSize": [base_size[0] + padding[0] + padding[2], base_size[1] + padding[1] + padding[3]],
+            "sourceAnchor": [base_anchor[0] + padding[0], base_anchor[1] + padding[1]]}
         if isinstance(data.get("action"), str):
-            block["action"] = data["action"]
-        return block
+            job_block["action"] = data["action"]
+        return job_block
     mode = data.get("mode")
     if mode not in REGISTRATION_MODES:
         raise ValueError(f"--registration needs a {REGISTRATION_JOB} document or a registration record with "
@@ -804,18 +835,19 @@ def load_registration(path: Path, action_padding: Sequence[int] | None = None) -
         if not isinstance(job, str) or not _SHA256.fullmatch(job):
             raise ValueError("registration jobSha256 must be a lowercase sha256")
         block["jobSha256"] = job
-    master = data.get("master") if isinstance(data.get("master"), dict) else {}
-    base_size = data.get("baseSize", master.get("size"))
-    base_anchor = data.get("baseAnchor", master.get("anchor"))
-    if base_size is not None:
-        block["baseSize"] = _size(base_size, "registration baseSize")
-    if base_anchor is not None:
-        block["baseAnchor"] = _point(base_anchor, "registration baseAnchor")
+    master = data["master"] if isinstance(data.get("master"), dict) else {}
+    stated_size = data.get("baseSize", master.get("size"))
+    stated_anchor = data.get("baseAnchor", master.get("anchor"))
+    if stated_size is not None:
+        block["baseSize"] = _size(stated_size, "registration baseSize")
+    if stated_anchor is not None:
+        block["baseAnchor"] = _point(stated_anchor, "registration baseAnchor")
     if data.get("padding") is not None:
         block["padding"] = _padding(data["padding"], "registration padding")
-    for key, parse in (("sourceSize", _size), ("sourceAnchor", _point)):
-        if data.get(key) is not None:
-            block[key] = parse(data[key], f"registration {key}")
+    if data.get("sourceSize") is not None:
+        block["sourceSize"] = _size(data["sourceSize"], "registration sourceSize")
+    if data.get("sourceAnchor") is not None:
+        block["sourceAnchor"] = _point(data["sourceAnchor"], "registration sourceAnchor")
     if "baseSize" in block and "padding" in block and "sourceSize" not in block:
         left, top, right, bottom = block["padding"]
         block["sourceSize"] = [block["baseSize"][0] + left + right, block["baseSize"][1] + top + bottom]
@@ -825,10 +857,10 @@ def load_registration(path: Path, action_padding: Sequence[int] | None = None) -
     return block
 
 
-def load_review(path: Path, bindings: Mapping[str, str]) -> dict:
-    """A review_verdict.v1 bound to what is packaged (``reviewedSha256`` must be one of ``bindings``).
+def load_review(path: Path, bindings: Mapping[str, str]) -> dict[str, Any]:
+    """读一份绑定到打包内容的 review_verdict.v1（``reviewedSha256`` 必须是 ``bindings`` 里的一个）。
 
-    ``fail_regenerate`` refuses the package. A verdict for other bytes is stale and refused.
+    ``fail_regenerate`` 拒绝打包；对的是别的字节（过期）也拒绝。
     """
     data = _read_object(path, "review verdict")
     if data.get("schema") != REVIEW_VERDICT:
@@ -858,7 +890,7 @@ def load_review(path: Path, bindings: Mapping[str, str]) -> dict:
 
 
 class KeyChoice(NamedTuple):
-    """The residue gate's key (None skips the gate), where it came from (keySource) and the document."""
+    """残留门槛用的背景色（None 表示跳过门槛）、来源（keySource）和来源文档。"""
     key: tuple[int, int, int] | None
     source: str
     document: Path | None = None
@@ -866,20 +898,20 @@ class KeyChoice(NamedTuple):
 
 def resolve_key(option: str, pipeline_meta: Path | None = None, *, clean_dir: Path | None = None,
                 registration: Path | None = None) -> KeyChoice:
-    """Key colour for the residue gate and where it came from (D17).
+    """残留门槛用哪个背景色、从哪来（D17）。
 
-    ``none`` skips the gate (native-alpha footage); a key name, ``#rrggbb`` or an RGB triple is used as
-    given (keySource ``flag``). ``auto`` takes the first of:
+    ``none`` 跳过门槛（原生透明的素材）；背景色名、``#rrggbb`` 或 RGB 三元组照用（keySource ``flag``）。
+    ``auto`` 依次取：
 
-    1. ``<clean_dir>/matte-report.json`` (video2dsprite clean/process): its ``key`` (the clip key the
-       matte used); mode ``none`` skips the gate (keySource ``matte-report``);
-    2. the ``registration`` document's ``keyColor`` (register_clip registration.json or the job; for
-       registered frames, whose folder holds no matte report) (``registration``);
-    3. ``pipeline_meta`` ``matte.key``; mode ``none`` skips (``pipeline-meta``);
-    4. magenta (``default``).
+    1. ``<clean_dir>/matte-report.json``（video2dsprite clean/process）的 ``key``（抠图用的背景色）；
+       mode 为 ``none`` 时跳过门槛（keySource ``matte-report``）；
+    2. ``registration`` 文档的 ``keyColor``（register_clip 的 registration.json 或任务；对位后的帧所在
+       文件夹没有抠图报告）（``registration``）；
+    3. ``pipeline_meta`` 的 ``matte.key``；mode 为 ``none`` 时跳过（``pipeline-meta``）；
+    4. 品红（``default``）。
 
-    A ``matte-report.json`` in ``clean_dir`` that is not a video2dsprite.matte_report.v1 document is an
-    error: the gate would otherwise measure the wrong key silently.
+    ``clean_dir`` 里的 ``matte-report.json`` 不是 video2dsprite.matte_report.v1 时报错，否则门槛会悄悄
+    量错背景色。
     """
     text = option.strip().lower()
     if text == "none":
@@ -902,12 +934,12 @@ def resolve_key(option: str, pipeline_meta: Path | None = None, *, clean_dir: Pa
         if key_color is not None:
             return KeyChoice(_key_rgb(key_color, "registration keyColor"), "registration", registration)
     if pipeline_meta is not None:
-        matte = _read_object(pipeline_meta, "pipeline-meta").get("matte")
-        if isinstance(matte, dict):
-            if matte.get("mode") == "none":
+        meta = _read_object(pipeline_meta, "pipeline-meta").get("matte")
+        if isinstance(meta, dict):
+            if meta.get("mode") == "none":
                 return KeyChoice(None, "pipeline-meta", pipeline_meta)
-            if matte.get("key") is not None:
-                return KeyChoice(_key_rgb(matte["key"], "pipeline-meta matte.key"), "pipeline-meta", pipeline_meta)
+            if meta.get("key") is not None:
+                return KeyChoice(_key_rgb(meta["key"], "pipeline-meta matte.key"), "pipeline-meta", pipeline_meta)
     return KeyChoice(KEY_NAMES["magenta"], "default")
 
 
@@ -919,28 +951,27 @@ def _key_rgb(value: Any, label: str) -> tuple[int, int, int]:
         match = _HEX.fullmatch(name)
         if match:
             digits = match.group(1)
-            return tuple(int(digits[i:i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+            return int(digits[0:2], 16), int(digits[2:4], 16), int(digits[4:6], 16)
     elif isinstance(value, (list, tuple)) and len(value) == 3:
         channels = [round_half_up(_finite(v, label)) for v in value]
         if all(0 <= c <= 255 for c in channels):
-            return tuple(channels)  # type: ignore[return-value]
+            return channels[0], channels[1], channels[2]
     raise ValueError(f"{label} must be magenta, green, blue, #rrggbb, an RGB triple or none")
 
 
 # --------------------------------------------------------------------------- analysis
 
-def analyze(frames: list[Image.Image], fps: float, loop: bool, *, key: Any = "magenta") -> dict:
-    """Report diagnostics, never certify contact or identity from image bounds.
+def analyze(frames: Sequence[Image.Image], fps: float, loop: bool, *, key: KeyInput = "magenta") -> dict[str, Any]:
+    """只报诊断，从不凭图像外框认定接触或身份。
 
-    The cfed170 bounds and seam diagnostics are unchanged. ``keyResidue`` adds matte_qa
-    over every distinct frame (opaque key pixels, outer-ring spill, semitransparency, pockets);
-    ``key=None`` skips it for footage that was never keyed. Pass or fail is the caller's gate.
+    cfed170 的外框和接缝诊断不变。``keyResidue`` 对每个不同的帧跑 matte_qa（不透明背景色像素、外圈溢色、
+    半透明、空洞）；``key=None`` 跳过（从没抠过背景的素材）。过不过由调用方的门槛决定。
     """
     boxes = [bbox(im) for im in frames]
     valid = [b for b in boxes if b]
     w, h = frames[0].size
 
-    def premult(im):
+    def premult(im: Image.Image) -> npt.NDArray[np.floating[Any]]:
         a = np.asarray(im.resize((min(w, 128), min(h, 128))), dtype=np.float32) / 255
         a[..., :3] *= a[..., 3:4]
         return a
@@ -954,17 +985,18 @@ def analyze(frames: list[Image.Image], fps: float, loop: bool, *, key: Any = "ma
         previous = current
     seam = float(np.abs(previous - first).mean())
     median = float(np.median(errors)) if errors else 0
-    report = {
+    report: dict[str, Any] = {
         "status": "needs-visual-review", "loopRequested": loop,
         "frameCount": len(frames), "durationSeconds": len(frames) / fps,
         "blankFrames": [i for i, b in enumerate(boxes) if not b],
         "edgeTouchFrames": [i for i, b in enumerate(boxes) if b and
                             (b[0] == 0 or b[1] == 0 or b[2] == w or b[3] == h)],
         "boundsBottomSpanPx": max(b[3] for b in valid) - min(b[3] for b in valid) if valid else None,
-        "boundsCenterXSpanPx": max((b[0]+b[2])/2 for b in valid) - min((b[0]+b[2])/2 for b in valid) if valid else None,
+        "boundsCenterXSpanPx": (max((b[0] + b[2]) / 2 for b in valid) - min((b[0] + b[2]) / 2 for b in valid)
+                                if valid else None),
         "seamPremultipliedMAE": round(seam, 6),
         "adjacentMedianMAE": round(median, 6),
-        "seamToMedianRatio": round(seam/median, 3) if median > 1e-8 else None,
+        "seamToMedianRatio": round(seam / median, 3) if median > 1e-8 else None,
         "adjacentMaxMAE": round(max(errors, default=0), 6),
         "notes": ["Bounds bottom is a contact-drift proxy, not a tracked foot/root.",
                   "A similar first/last frame does not prove a seamless cycle or stable identity.",
@@ -975,20 +1007,19 @@ def analyze(frames: list[Image.Image], fps: float, loop: bool, *, key: Any = "ma
     return report
 
 
-def key_residue(frames: Sequence[Any], key: Any) -> dict:
-    """forge_matte.matte_qa over every distinct frame, aggregated for the residue gate (report v2 P0-3).
+def key_residue(frames: Sequence[Image.Image | Frame], key: str | Sequence[float]) -> dict[str, Any]:
+    """对每个不同的帧跑 matte.matte_qa，汇总给残留门槛用（report v2 P0-3）。
 
-    Each frame is measured on a copy with alpha <= RESIDUE_ALPHA_FLOOR (16) cleared (D18): invisible
-    resampling halo is not key residue, a visible key fringe is. Pixel counts are sums over distinct
-    frames; fractions are the worst frame; frame lists are 0-based clip positions.
+    每帧在透明度 <= RESIDUE_ALPHA_FLOOR（16）清零后的副本上量（D18）：看不见的缩放光晕不算残留，看得见的
+    背景色描边算。像素数是不同帧的总和；比例取最差的一帧；帧列表是片中的 0 起位置。
     """
-    key_rgb = _key_rgb(key, "key") if not isinstance(key, tuple) else key
-    measured: dict[int, dict] = {}
+    key_rgb = _key_rgb(key, "key")
+    measured: dict[int, dict[str, Any]] = {}
     per_position = []
     for frame in frames:
         qa = measured.get(id(frame))
         if qa is None:
-            qa = measured[id(frame)] = forge_matte.matte_qa(_residue_view(frame), key_rgb)
+            qa = measured[id(frame)] = matte.matte_qa(_residue_view(frame), key_rgb)
         per_position.append(qa)
     distinct = list(measured.values())
     spill = [q["outer_ring_spill_fraction"] for q in per_position]
@@ -1011,20 +1042,20 @@ def key_residue(frames: Sequence[Any], key: Any) -> dict:
     }
 
 
-def _visible_crop(frame: Any) -> np.ndarray:
+def _visible_crop(frame: Image.Image | Frame) -> Frame:
     """The frame cropped to its alpha > 0 box. matte_qa reads only visible pixels and their
     transparent or off-canvas neighbours, so the crop gives identical numbers, faster."""
-    pixels = np.asarray(frame)
+    pixels: Frame = np.asarray(frame)
     box = raster.subject_bbox(pixels, 0)
     if box is None:
         return np.zeros((1, 1, 4), np.uint8)
     return pixels[box[1]:box[3], box[0]:box[2]]
 
 
-def _residue_view(frame: Any, floor: int = RESIDUE_ALPHA_FLOOR) -> np.ndarray:
+def _residue_view(frame: Image.Image | Frame, floor: int = RESIDUE_ALPHA_FLOOR) -> Frame:
     """What the residue gate measures (D18): the frame with alpha <= ``floor`` cleared, cropped to the
     box of what is left (matte_qa gives the same numbers on that crop as on the whole cleared frame)."""
-    pixels = np.asarray(frame)
+    pixels: Frame = np.asarray(frame)
     box = raster.subject_bbox(pixels, floor)
     if box is None:
         return np.zeros((1, 1, 4), np.uint8)
@@ -1033,8 +1064,8 @@ def _residue_view(frame: Any, floor: int = RESIDUE_ALPHA_FLOOR) -> np.ndarray:
     return crop
 
 
-def residue_checks(residue: Mapping | None, allow: bool) -> list[dict]:
-    """QA checks of the key-residue gate; failures become warn when the override is recorded."""
+def residue_checks(residue: Mapping[str, Any] | None, allow: bool) -> list[dict[str, Any]]:
+    """残留门槛的质检项；记下放行时不通过的项记 warn。"""
     if residue is None:
         return [{"id": name, "status": "skipped", "value": None, "threshold": None}
                 for name in ("opaque_key_px", "outer_ring_spill_fraction", "semitransparent_fraction",
@@ -1056,24 +1087,23 @@ def residue_checks(residue: Mapping | None, allow: bool) -> list[dict]:
 
 # --------------------------------------------------------------------------- geometry
 
-def prepare(frames: list[Image.Image], source_size: tuple, source_anchor: tuple,
-            max_side: int, crop_union: bool, *, resampler: str = "lanczos") -> tuple[list[Image.Image], dict]:
-    """One crop and one resize for every frame; even right/bottom transparent padding.
+def prepare(frames: Sequence[Image.Image], source_size: Sequence[float], source_anchor: Sequence[float],
+            max_side: int, crop_union: bool, *, resampler: str = "lanczos") -> tuple[list[Image.Image], dict[str, Any]]:
+    """所有帧同一次裁切、同一次缩放；右边、下边补透明像素到偶数。
 
-    The crop is the full input canvas, or with ``crop_union`` one envelope over every nonzero
-    alpha pixel of the clip (never per frame). The resize keeps the longest side at most
-    ``max_side`` (never upscales) on premultiplied channels (raster.resample_rgba);
-    ``nearest`` only reduces by whole factors, for pixel art. Returns the frames and the 2.0
-    geometry (sourceSize, sourceAnchor, inputFrameSize, sourceRect, encodedSize, contentSize,
-    encodedAnchor, registration).
+    裁切范围是整个输入画布；``crop_union`` 时是整段所有非零透明度像素的一个外包框（从不逐帧裁）。缩放让
+    最长边不超过 ``max_side``（从不放大），在预乘通道上做（raster.resample_rgba）；``nearest`` 只按整数倍
+    缩小，给像素画用。返回帧和 2.0 的几何（sourceSize、sourceAnchor、inputFrameSize、sourceRect、
+    encodedSize、contentSize、encodedAnchor、registration）。
     """
     if not frames or not 2 <= max_side <= 4096 or min(source_size) <= 0:
         raise ValueError("nonempty frames, positive source size and max-side in 2..4096 required")
     input_size = frames[0].size
     if any(im.size != input_size for im in frames):
         raise ValueError("mixed source canvas dimensions are not supported")
-    if abs(source_size[0]/source_size[1] - input_size[0]/input_size[1]) > 0.01:
-        raise ValueError("source-size aspect differs from input canvas; register generated footage to the approved art canvas first")
+    if abs(source_size[0] / source_size[1] - input_size[0] / input_size[1]) > 0.01:
+        raise ValueError("source-size aspect differs from input canvas; register generated footage to the "
+                         "approved art canvas first")
     if not (0 <= source_anchor[0] <= source_size[0] and 0 <= source_anchor[1] <= source_size[1]):
         raise ValueError("source-anchor must be inside source-size")
     # Crop geometry includes every nonzero-alpha pixel, including faint FX.
@@ -1086,7 +1116,8 @@ def prepare(frames: list[Image.Image], source_size: tuple, source_anchor: tuple,
         # One envelope over the entire clip, never per-frame cropping.
         rect = (min(b[0] for b in boxes), min(b[1] for b in boxes),
                 max(b[2] for b in boxes), max(b[3] for b in boxes))
-    w, h = rect[2]-rect[0], rect[3]-rect[1]
+    w, h = rect[2] - rect[0], rect[3] - rect[1]
+    scale: float
     if resampler == "nearest":
         factor = max(1, math.ceil(max(w, h) / max_side))
         if w % factor or h % factor:
@@ -1094,10 +1125,11 @@ def prepare(frames: list[Image.Image], source_size: tuple, source_anchor: tuple,
                              f"divide by {factor}; raise --max-side to {max(w, h)} or pre-scale the frames")
         scale, cw, ch = 1 / factor, w // factor, h // factor
     else:
-        scale = min(1, max_side/max(w, h))
-        cw, ch = max(1, round_half_up(w*scale)), max(1, round_half_up(h*scale))
-    ew, eh = (cw+1)//2*2, (ch+1)//2*2
-    prepared, cache = [], {}
+        scale = min(1, max_side / max(w, h))
+        cw, ch = max(1, round_half_up(w * scale)), max(1, round_half_up(h * scale))
+    ew, eh = (cw + 1) // 2 * 2, (ch + 1) // 2 * 2
+    prepared: list[Image.Image] = []
+    cache: dict[int, Image.Image] = {}
     for im in frames:
         if id(im) not in cache:
             crop = im.crop(rect)
@@ -1108,27 +1140,26 @@ def prepare(frames: list[Image.Image], source_size: tuple, source_anchor: tuple,
             canvas.paste(crop, (0, 0))
             cache[id(im)] = canvas
         prepared.append(cache[id(im)])
-    sx, sy = source_size[0]/input_size[0], source_size[1]/input_size[1]
-    source_rect = [rect[0]*sx, rect[1]*sy, w*sx, h*sy]
+    sx, sy = source_size[0] / input_size[0], source_size[1] / input_size[1]
+    source_rect = [rect[0] * sx, rect[1] * sy, w * sx, h * sy]
     return prepared, {
         "sourceSize": list(source_size), "sourceAnchor": list(source_anchor),
         "inputFrameSize": list(input_size),
         "sourceRect": source_rect, "sourceRectFormat": "x,y,width,height",
         "encodedSize": [ew, eh], "contentSize": [cw, ch],
-        "encodedAnchor": [(source_anchor[0]-source_rect[0])*cw/source_rect[2],
-                          (source_anchor[1]-source_rect[1])*ch/source_rect[3]],
+        "encodedAnchor": [(source_anchor[0] - source_rect[0]) * cw / source_rect[2],
+                          (source_anchor[1] - source_rect[1]) * ch / source_rect[3]],
         "registration": "fixed-union-envelope" if crop_union else "preserved-source-canvas",
     }
 
 
-def plan_tier(spec: TierSpec, geometry: Mapping, timeline: Timeline, name: str, *,
-              resampler: str = "lanczos") -> dict:
-    """Pixel size, packed halves and timing of one mobile tier; source geometry is untouched.
+def plan_tier(spec: TierSpec, geometry: Mapping[str, Any], timeline: Timeline, name: str, *,
+              resampler: str = "lanczos") -> dict[str, Any]:
+    """一个手机分档的像素尺寸、打包两半和时间；原画几何不动。
 
-    The tier is the main content (``contentSize``) scaled so its long edge is at most
-    ``spec.edge`` (never upscaled) and resampled in time to at most ``spec.fps`` without changing
-    the clip length. Runtimes map tier pixels onto ``sourceRect`` exactly like the main media:
-    ``encodedAnchor`` here is the source anchor in tier pixels.
+    分档是主内容（``contentSize``）等比缩到最长边不超过 ``spec.edge``（从不放大），时间上重采样到不超过
+    ``spec.fps``、片长不变。运行时把分档像素映射到 ``sourceRect`` 的方式和主媒体一样：这里的
+    ``encodedAnchor`` 是原画锚点在分档像素里的位置。
     """
     cw, ch = geometry["contentSize"]
     if resampler == "nearest":
@@ -1140,7 +1171,7 @@ def plan_tier(spec: TierSpec, geometry: Mapping, timeline: Timeline, name: str, 
     else:
         ratio = min(Fraction(1), Fraction(spec.edge, max(cw, ch)))
         width, height = max(1, round_half_up(cw * ratio)), max(1, round_half_up(ch * ratio))
-    packed = forge_av.packed_geometry(width, height)
+    packed = video.packed_geometry(width, height)
     tier_timeline, positions = cap_timeline(timeline, spec.fps)
     ax, ay = geometry["encodedAnchor"]
     return {
@@ -1153,12 +1184,11 @@ def plan_tier(spec: TierSpec, geometry: Mapping, timeline: Timeline, name: str, 
     }
 
 
-def tier_frames(content: Mapping[int, np.ndarray], indices: Sequence[int], tier: Mapping) -> list[np.ndarray]:
-    """Tier frames in tier order: ``tier["inputIndices"]`` are positions in the main timeline,
-    ``indices`` the source index at each position and ``content`` the main content frame of each
-    source index, resampled (premultiplied) to the tier size."""
+def tier_frames(content: Mapping[int, Frame], indices: Sequence[int], tier: Mapping[str, Any]) -> list[Frame]:
+    """按分档顺序给出分档帧：``tier["inputIndices"]`` 是主时间线里的位置，``indices`` 是每个位置的源帧号，
+    ``content`` 是每个源帧的主内容帧，（预乘）缩放到分档尺寸。"""
     size = (tier["width"], tier["height"])
-    cache: dict[int, np.ndarray] = {}
+    cache: dict[int, Frame] = {}
     frames = []
     for position in tier["inputIndices"]:
         index = indices[position]
@@ -1177,14 +1207,14 @@ def tier_frames(content: Mapping[int, np.ndarray], indices: Sequence[int], tier:
 # --------------------------------------------------------------------------- encoding
 
 class Transport(NamedTuple):
-    """What encode() writes: one frame per timeline entry plus the requested formats and tiers."""
+    """encode() 要写的东西：每个时间线项一帧，加上要的格式和分档。"""
     name: str
     timeline: Timeline
-    even: Mapping[int, np.ndarray]      # source index -> encodedSize RGBA (webm, atlas)
-    content: Mapping[int, np.ndarray]   # source index -> contentSize RGBA (packed, tiers)
+    even: Mapping[int, Frame]      # source index -> encodedSize RGBA (webm, atlas)
+    content: Mapping[int, Frame]   # source index -> contentSize RGBA (packed, tiers)
     loop: bool
     formats: frozenset[str]
-    tiers: tuple[dict, ...] = ()
+    tiers: tuple[dict[str, Any], ...] = ()
     crf_webm: int = 28
     crf_packed: int = 18
 
@@ -1195,11 +1225,11 @@ _MEDIA_KEYS = ("file", "bytes", "sha256", "mimeType", "codec", "profile", "alpha
 
 
 def _decoded_frame_count(path: Path, alpha: str) -> int:
-    return sum(1 for _ in forge_av.iter_rgba(path, alpha=alpha))
+    return sum(1 for _ in video.iter_rgba(path, alpha=alpha))
 
 
-def _encoded(result: Mapping, path: Path, alpha: str, expected: int, **extra: Any) -> dict:
-    """Manifest record of an encoded file after a complete decode (truncation check)."""
+def _encoded(result: Mapping[str, Any], path: Path, alpha: str, expected: int, **extra: Any) -> dict[str, Any]:
+    """完整解码一遍之后的编码文件记录（查截断）。"""
     decoded = _decoded_frame_count(path, alpha)
     if decoded != expected:
         raise QualityGateError(f"{path.name} decodes to {decoded} frames, expected {expected}")
@@ -1209,18 +1239,13 @@ def _encoded(result: Mapping, path: Path, alpha: str, expected: int, **extra: An
     return record
 
 
-def _no_progress(*_args: Any, **_kwargs: Any) -> None:
-    """The progress reporter of library calls that pass none (core_files.Progress has the same signature)."""
+def encode(transport: Transport, stage: Path, progress: ProgressFn = _no_progress) -> dict[str, Any]:
+    """把要的视频格式编码进 ``stage``，返回它们的清单记录。
 
-
-def encode(transport: Transport, stage: Path, progress: Any = _no_progress) -> dict:
-    """Encode the requested video transports into ``stage`` and return their manifest records.
-
-    package() always calls it (a PNG-only package gets ``{}``). Loops get one closed GOP per
-    loop (keyint = frame count) so the wrap is a keyframe boundary; rates are exact rationals.
-    Every file is decoded completely afterwards.
+    打包总会调它（只要 PNG 的包得到 ``{}``）。循环每圈一个封闭 GOP（keyint = 帧数），回卷处就是关键帧；
+    帧率是精确有理数。每个文件之后都完整解码一遍。
     """
-    files: dict[str, Any] = {}
+    media: dict[str, Any] = {}
     timeline, name = transport.timeline, transport.name
     count, fps = len(timeline.indices), rational(timeline.rate)
     keyint = count if transport.loop else None
@@ -1229,33 +1254,33 @@ def encode(transport: Transport, stage: Path, progress: Any = _no_progress) -> d
     if "webm" in transport.formats:
         progress("encode", done, total, "webm (VP9 alpha)")
         path = stage / f"{name}.webm"
-        result = forge_av.encode_vp9_alpha([transport.even[i] for i in timeline.indices], path, fps,
-                                           crf=transport.crf_webm, keyint=keyint)
-        files["webm"] = _encoded(result, path, "on", count, requiresAlphaPlaybackVerification=True)
+        result = video.encode_vp9_alpha([transport.even[i] for i in timeline.indices], path, fps,
+                                        crf=transport.crf_webm, keyint=keyint)
+        media["webm"] = _encoded(result, path, "on", count, requiresAlphaPlaybackVerification=True)
         done += 1
     if "packed" in transport.formats:
         progress("encode", done, total, "packed-alpha mp4")
         path = stage / f"{name}-packed.mp4"
-        result = forge_av.encode_packed_alpha([transport.content[i] for i in timeline.indices], path, fps,
-                                              crf=transport.crf_packed, keyint=keyint)
-        files["packedAlpha"] = _encoded(result, path, "off", count, closedGop=True)
+        result = video.encode_packed_alpha([transport.content[i] for i in timeline.indices], path, fps,
+                                           crf=transport.crf_packed, keyint=keyint)
+        media["packedAlpha"] = _encoded(result, path, "off", count, closedGop=True)
         done += 1
     records = []
     for tier in transport.tiers:
         progress("encode", done, total, f"tier {tier.get('tier')}")
         frames = tier_frames(transport.content, timeline.indices, tier)
         path = stage / tier["file"]
-        result = forge_av.encode_packed_alpha(frames, path, tier["fps"], crf=transport.crf_packed,
-                                              keyint=len(frames) if transport.loop else None,
-                                              max_fps=Fraction(tier["maxFps"]))
+        result = video.encode_packed_alpha(frames, path, tier["fps"], crf=transport.crf_packed,
+                                           keyint=len(frames) if transport.loop else None,
+                                           max_fps=Fraction(tier["maxFps"]))
         planned = {k: v for k, v in tier.items() if k not in ("file", "fps", "frameCount", "durationMs")}
         records.append({**planned, **_encoded(result, path, "off", len(frames), closedGop=True)})
         done += 1
     if records:
-        files["mobilePackedAlpha"] = records
+        media["mobilePackedAlpha"] = records
     if total:
         progress("encode", done, total, "encoded and fully decoded")
-    return files
+    return media
 
 
 # --------------------------------------------------------------------------- package
@@ -1263,19 +1288,19 @@ def encode(transport: Transport, stage: Path, progress: Any = _no_progress) -> d
 class _Clip(NamedTuple):
     timeline: Timeline
     loop_policy: str
-    events: list[dict]
+    events: list[dict[str, Any]]
     impact_ms: int | None
     hold_ms: int | None
-    extras: dict
-    selection: dict | None
+    extras: dict[str, int | float]
+    selection: dict[str, Any] | None
     pingpong_baked: bool
     capped: bool
     input_rate: Fraction
     terminal: bool
-    tick_expansion: dict | None = None
+    tick_expansion: dict[str, Any] | None = None
 
 
-def _tick_rates(selection: Mapping | None) -> list[Fraction]:
+def _tick_rates(selection: Mapping[str, Any] | None) -> list[Fraction]:
     """Rates whose ticks may hold uneven durations: the selection's tick grid (retime --ticks), its source
     fps (gait_loop's held frames), then the 60 Hz forge tick grid (D11)."""
     rates = []
@@ -1284,16 +1309,18 @@ def _tick_rates(selection: Mapping | None) -> list[Fraction]:
             rates.append(Fraction(selection["tickHz"]))
         if selection.get("fps"):
             rates.append(Fraction(selection["fps"]))
-    return rates + [Fraction(DEFAULT_TICK_HZ)]
+    return [*rates, Fraction(DEFAULT_TICK_HZ)]
 
 
 def _clip(opts: PackageOptions, paths: Sequence[Path], frame_hash: _FrameHashes) -> _Clip:
-    """Timeline, loop policy and timing metadata from --fps or --selection."""
+    """时间线、循环方式和计时信息：来自 fps 或挑帧结果。"""
     selection = None
+    events: list[dict[str, Any]]
+    extras: dict[str, int | float]
     if opts.selection is not None:
         selection = load_selection(opts.selection, len(paths), frame_hash, opts.fps)
-        timeline = selection["timeline"]
-        policy = selection["loopPolicy"] or opts.loop_policy or ("cycle" if opts.loop else "oneshot")
+        timeline: Timeline = selection["timeline"]
+        policy: str = selection["loopPolicy"] or opts.loop_policy or ("cycle" if opts.loop else "oneshot")
         if opts.loop_policy and opts.loop_policy != policy:
             raise ValueError(f"--loop-policy {opts.loop_policy} conflicts with the selection loopPolicy {policy}")
         events, impact, hold = selection["events"], selection["impactMs"], selection["holdMs"]
@@ -1329,7 +1356,7 @@ def _clip(opts: PackageOptions, paths: Sequence[Path], frame_hash: _FrameHashes)
         timeline, expansion = expanded
     input_rate = timeline.rate
     timeline, _ = cap_timeline(timeline, MAX_FPS)
-    return _Clip(timeline, policy, events, impact, hold, extras, selection and selection["summary"], baked,
+    return _Clip(timeline, policy, events, impact, hold, extras, selection["summary"] if selection else None, baked,
                  timeline.rate != input_rate, input_rate, terminal, expansion)
 
 
@@ -1340,58 +1367,56 @@ def _load_unique(paths: Sequence[Path], indices: Iterable[int]) -> dict[int, Ima
         with Image.open(paths[index]) as image:
             pixels += image.size[0] * image.size[1]
     if pixels > DECODED_PIXEL_BUDGET:
-        raise ValueError("decoded frame budget exceeds 128 million pixels; trim the clip or extract at lower fps/resolution")
+        raise ValueError("decoded frame budget exceeds 128 million pixels; trim the clip or extract at lower "
+                         "fps/resolution")
     return {index: raster.load_rgba(paths[index])[0] for index in unique}
 
 
 def _geometry_inputs(opts: PackageOptions, frame_size: tuple[int, int],
-                     registration: Mapping | None) -> tuple[tuple, tuple]:
-    size = opts.source_size or tuple((registration or {}).get("sourceSize") or frame_size)
-    anchor = opts.source_anchor or tuple((registration or {}).get("sourceAnchor") or (size[0] / 2, size[1]))
+                     registration: Mapping[str, Any] | None) -> tuple[tuple[int, int], tuple[float, float]]:
+    block = registration or {}
+    size: Sequence[float] = opts.source_size or tuple(block.get("sourceSize") or frame_size)
+    anchor: Sequence[float] = opts.source_anchor or tuple(block.get("sourceAnchor") or (size[0] / 2, size[1]))
     if registration:
         for key, flag, given in (("sourceSize", "--source-size", opts.source_size),
                                  ("sourceAnchor", "--source-anchor", opts.source_anchor)):
             if given is not None and key in registration and \
-                    any(abs(a - b) > 1e-6 for a, b in zip(given, registration[key])):
+                    any(abs(a - b) > 1e-6 for a, b in zip(given, registration[key], strict=False)):
                 raise ValueError(f"{flag} {list(given)} conflicts with the registration {key} {registration[key]}")
-    return tuple(int(v) for v in size), tuple(float(v) for v in anchor)
+    return (int(size[0]), int(size[1])), (float(anchor[0]), float(anchor[1]))
 
 
-def _qa_status(checks: Sequence[Mapping]) -> str:
-    graded = [c["status"] for c in checks if c["status"] != "skipped"]
+def _qa_status(checks: Sequence[Mapping[str, Any]]) -> str:
+    graded = [str(c["status"]) for c in checks if c["status"] != "skipped"]
     return max(graded, key=QA_SEVERITY.__getitem__) if graded else "needs-visual-review"
 
 
-def _atlas(prepared: Sequence[Image.Image], stage: Path, name: str) -> tuple[list[dict], tuple[int, int]]:
-    """PNG fallback pages below 4096 px per side (2.0 layout: up to 8 columns, row-major)."""
+def _atlas(prepared: Sequence[Image.Image], stage: Path, name: str) -> tuple[list[dict[str, Any]], tuple[int, int]]:
+    """PNG 兜底图集，每页每边小于 4096 像素（2.0 版式：最多 8 列，按行排）。"""
     width, height = prepared[0].size
-    cols = min(8, max(1, 4096//width))
-    rows = max(1, 4096//height)
-    page_frames = cols*rows
-    pages = []
+    cols = min(8, max(1, 4096 // width))
+    rows = max(1, 4096 // height)
+    page_frames = cols * rows
+    pages: list[dict[str, Any]] = []
     for start in range(0, len(prepared), page_frames):
-        chunk = prepared[start:start+page_frames]
+        chunk = prepared[start:start + page_frames]
         actual_cols = min(cols, len(chunk))
-        sheet = Image.new("RGBA", (width*actual_cols, height*math.ceil(len(chunk)/actual_cols)))
+        sheet = Image.new("RGBA", (width * actual_cols, height * math.ceil(len(chunk) / actual_cols)))
         for i, im in enumerate(chunk):
-            sheet.paste(im, ((i % actual_cols)*width, (i//actual_cols)*height))
+            sheet.paste(im, ((i % actual_cols) * width, (i // actual_cols) * height))
         path = stage / f"{name}-atlas-{len(pages):02d}.png"
         raster.save_png(sheet, path)
         pages.append({**digest(path), "firstFrame": start, "frameCount": len(chunk), "columns": actual_cols})
     return pages, (width, height)
 
 
-def package(args: argparse.Namespace, progress: Any = None) -> dict:
-    """Package frames into a new output directory and return its animation.json 3.0 manifest.
+class _Package(NamedTuple):
+    """_build 的结果：写好的 animation.json 和 provenance.json 的内容。"""
+    manifest: dict[str, Any]
+    provenance: dict[str, Any]
 
-    ``args`` is the ``package`` namespace of this CLI or of video2dsprite.py, whose cfed170
-    namespace lacks the 3.0 options (they take their defaults). Strict QA (key residue, stale
-    selection or review, decode checks) raises before anything is published. ``progress``
-    (a core_files.Progress; default ``args.progress``, else none) hears the stages: load,
-    residue, encode, publish.
-    """
-    progress = progress or getattr(args, "progress", None) or _no_progress
-    opts = PackageOptions.from_args(args)
+
+def _build(opts: PackageOptions, progress: ProgressFn) -> _Package:
     source, output = opts.clean_dir, opts.out_dir
     paths = list_frames(source)
     progress("load", 0, len(paths), "frames, selection, registration and review")
@@ -1402,7 +1427,7 @@ def package(args: argparse.Namespace, progress: Any = None) -> dict:
     if os.path.lexists(output):
         raise ValueError("out-dir already exists; use a fresh destination to preserve accepted assets")
     if opts.video_formats or opts.tiers:
-        caps = capabilities()
+        caps = doctor()
         for fmt in sorted(opts.video_formats | ({"packed"} if opts.tiers else set())):
             if not caps.get(fmt):
                 raise PackageError(f"{fmt} needs ffmpeg with {'libx264' if fmt == 'packed' else 'libvpx-vp9'}; "
@@ -1413,15 +1438,15 @@ def package(args: argparse.Namespace, progress: Any = None) -> dict:
     registration = load_registration(opts.registration, opts.action_padding) if opts.registration else None
     sequence_hashes = [frame_hash(i) for i in timeline.indices]
     input_digest = frames_digest(sequence_hashes)
-    review = None
+    review_block = None
     if opts.review is not None:
         bindings = {"inputDigest": input_digest}
-        if opts.selection is not None:
+        if clip.selection is not None:
             bindings = {"selection": clip.selection["sha256"], **bindings}
         if clip.tick_expansion is not None:  # a review of the authored (unexpanded) frame list still binds
             authored = [frame_hash(i) for i in clip.tick_expansion["authoredSourceIndices"]]
             bindings["authoredDigest"] = frames_digest(authored)
-        review = load_review(opts.review, bindings)
+        review_block = load_review(opts.review, bindings)
     key, key_source, key_document = resolve_key(opts.key, opts.pipeline_meta, clean_dir=source,
                                                 registration=opts.registration)
 
@@ -1435,45 +1460,43 @@ def package(args: argparse.Namespace, progress: Any = None) -> dict:
     diagnostics = analyze(sequence, float(timeline.rate), clip.loop_policy != "oneshot", key=key)
     residue = diagnostics.get("keyResidue")
     checks = residue_checks(residue, opts.allow_key_residue)
-    failed = [c for c in checks if c["status"] == "fail"]
-    if failed:
+    if residue is not None and any(c["status"] == "fail" for c in checks):
         frames_hit = sorted(set(residue["framesWithOpaqueKey"]) | set(residue["framesOverRingSpill"]))
         raise QualityGateError(
             f"key residue: {residue['opaqueKeyPx']} opaque key px, outer-ring spill "
             f"{residue['maxOuterRingSpillFraction']:.1%} (limit {RESIDUE_LIMITS['outerRingSpillFraction']:.0%}) "
             f"in clip frames {frames_hit[:12]}{' ...' if len(frames_hit) > 12 else ''}; re-key the frames "
-            "(video2dsprite clean with the soft matte) or pass --allow-key-residue to ship them with a recorded override")
+            "(video2dsprite clean with the soft matte) or pass --allow-key-residue to ship them with a recorded "
+            "override")
 
     loop = clip.loop_policy != "oneshot"
     first_position: dict[int, int] = {}
     for position, index in enumerate(timeline.indices):
         first_position.setdefault(index, position)
-    even = {i: np.asarray(prepared[p]) for i, p in first_position.items()}
+    even: dict[int, Frame] = {i: np.asarray(prepared[p]) for i, p in first_position.items()}
     cw, ch = geometry["contentSize"]
-    content = {i: np.ascontiguousarray(frame[:ch, :cw]) for i, frame in even.items()}
+    content: dict[int, Frame] = {i: np.ascontiguousarray(frame[:ch, :cw]) for i, frame in even.items()}
     tiers = [plan_tier(spec, geometry, timeline, opts.name, resampler=opts.resampler) for spec in opts.tiers]
     seam = raster.seam_report([even[i] for i in timeline.indices]) if loop and len(timeline.indices) > 1 else None
-    checks += _clip_checks(diagnostics, seam, clip, registration, review)
+    checks += _clip_checks(diagnostics, seam, clip, registration, review_block)
 
     with core_files.staged_output(output) as stage:
         poster = stage / f"{opts.name}-poster.png"
         raster.save_png(prepared[0], poster)
         pages, cell = _atlas(prepared, stage, opts.name)
-        transport = Transport(opts.name, timeline, even, content, loop, opts.video_formats, tiers,
+        transport = Transport(opts.name, timeline, even, content, loop, opts.video_formats, tuple(tiers),
                               opts.crf_webm, opts.crf_packed)
-        files = encode(transport, stage, progress)
+        media = encode(transport, stage, progress)
+        encoded = [r for r in [media.get("webm"), media.get("packedAlpha"), *media.get("mobilePackedAlpha", [])] if r]
         checks += [{"id": f"full_decode_{record['file']}", "status": "pass", "value": record["frameCount"],
-                    "threshold": record["frameCount"]}
-                   for record in [files.get("webm"), files.get("packedAlpha"), *files.get("mobilePackedAlpha", [])]
-                   if record]
+                    "threshold": record["frameCount"]} for record in encoded]
         input_refs = [_input_ref(paths[i], "frame") for i in sorted(images)]
         documents = [(opts.selection, "selection"), (opts.registration, "registration"), (opts.review, "review"),
                      (opts.pipeline_meta, "pipelineMeta"),
                      (key_document if key_source == "matte-report" else None, "matteReport")]
         input_refs += [_input_ref(p, role) for p, role in documents if p is not None]
         output_refs = [_file_ref(poster)] + [_file_ref(stage / page["file"]) for page in pages]
-        output_refs += [_file_ref(stage / r["file"]) for r in
-                        [files.get("webm"), files.get("packedAlpha"), *files.get("mobilePackedAlpha", [])] if r]
+        output_refs += [_file_ref(stage / r["file"]) for r in encoded]
         qa = {
             "status": _qa_status(checks),
             "method": ("engine_export package: forge_matte.matte_qa key-residue gate on every packaged source frame "
@@ -1491,30 +1514,59 @@ def package(args: argparse.Namespace, progress: Any = None) -> dict:
         }
         if seam is not None:
             qa["seamReport"] = _rounded(seam)
-        manifest = _manifest(opts, clip, geometry, registration, review, qa, pages, cell, poster, files,
+        manifest = _manifest(opts, clip, geometry, registration, review_block, qa, pages, cell, poster, media,
                              [paths[i] for i in sorted(images)], [frame_hash(i) for i in sorted(images)])
-        provenance = _provenance(opts, clip, registration, review, input_refs, input_digest, key, key_source,
-                                 files, output)
+        provenance = _provenance(opts, clip, registration, review_block, input_refs, input_digest, key, key_source,
+                                 media, output)
         core_files.write_json(stage / PROVENANCE_FILE, provenance)
         core_files.write_json(stage / QA_FILE, qa)
         core_files.write_json(stage / MANIFEST_FILE, manifest)
         progress("publish", None, None, f"animation.json, QA {qa['status']}, review {manifest['reviewStatus']}")
-    return manifest
+    return _Package(manifest, provenance)
 
 
-def _file_ref(path: Path) -> dict:
-    """fileRef of a packaged file, relative to the package folder it sits in (core_files.file_ref, D30)."""
+def build_package(options: PackageOptions, progress: ProgressFn | None = None) -> dict[str, Any]:
+    """把帧打成一个新的包目录，返回写下的 animation.json 3.0 内容。
+
+    严格的质检（背景色残留、挑帧结果或审阅过期、解码检查）在发布之前就抛异常，目标目录不会出现。
+    ``progress`` 依次听到 load、residue、encode、publish 几个阶段。
+    """
+    return _build(options, progress or _no_progress).manifest
+
+
+def package(options: PackageOptions, progress: ProgressFn | None = None) -> dict[str, Any]:
+    """打包并返回摘要（上游 ``package`` 命令打印的那一行，D20）：包目录、animation.json 的路径、QA 和
+    审阅状态、帧数、帧率、时长、背景色来源、inputDigest。打包本身同 ``build_package``。"""
+    report = progress or _no_progress
+    built = _build(options, report)
+    manifest = built.manifest
+    output = options.out_dir.resolve()
+    summary: dict[str, Any] = {
+        "output": str(output), "metadata": str(output / MANIFEST_FILE), "manifest": str(output / MANIFEST_FILE),
+        "qa": str(output / QA_FILE), "provenance": str(output / PROVENANCE_FILE),
+        "status": manifest["qa"]["status"], "reviewStatus": manifest["reviewStatus"],
+        "frameCount": manifest["frameCount"], "fps": manifest["fpsRational"],
+        "durationMs": sum(manifest["durationsMs"]), "keySource": manifest["qa"]["keySource"],
+        "inputDigest": built.provenance["inputDigest"]}
+    if "tickExpansion" in manifest:
+        summary["tickExpansion"] = manifest["tickExpansion"]["rate"]
+    report("done", None, None, f"package QA {summary['status']}, review {summary['reviewStatus']}")
+    return summary
+
+
+def _file_ref(path: Path) -> dict[str, Any]:
+    """打包文件的 fileRef，相对于它所在的包目录（core_files.file_ref, D30）。"""
     return core_files.file_ref(path, path.parent)
 
 
-def _rounded(report: Mapping) -> dict:
+def _rounded(report: Mapping[str, Any]) -> dict[str, Any]:
     return {k: round(v, 6) if isinstance(v, float) else v for k, v in report.items()}
 
 
-def _clip_checks(diagnostics: Mapping, seam: Mapping | None, clip: _Clip, registration: Mapping | None,
-                 review: Mapping | None) -> list[dict]:
-    """Diagnostic, binding and review checks of the package QA (the residue gate comes first)."""
-    checks = [
+def _clip_checks(diagnostics: Mapping[str, Any], seam: Mapping[str, Any] | None, clip: _Clip,
+                 registration: Mapping[str, Any] | None, review: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """包 QA 里的诊断、绑定和审阅项（残留门槛的项排在前面）。"""
+    checks: list[dict[str, Any]] = [
         {"id": "blank_frames", "status": "warn" if diagnostics["blankFrames"] else "pass",
          "value": diagnostics["blankFrames"], "threshold": []},
         {"id": "edge_touch_frames", "status": "warn" if diagnostics["edgeTouchFrames"] else "pass",
@@ -1545,9 +1597,10 @@ def _clip_checks(diagnostics: Mapping, seam: Mapping | None, clip: _Clip, regist
     return checks
 
 
-def _manifest(opts: PackageOptions, clip: _Clip, geometry: Mapping, registration: Mapping | None,
-              review: Mapping | None, qa: Mapping, pages: list, cell: tuple, poster: Path, files: Mapping,
-              inputs: Sequence[Path], input_hashes: Sequence[str]) -> dict:
+def _manifest(opts: PackageOptions, clip: _Clip, geometry: Mapping[str, Any], registration: Mapping[str, Any] | None,
+              review: Mapping[str, Any] | None, qa: Mapping[str, Any], pages: list[dict[str, Any]],
+              cell: tuple[int, int], poster: Path, media: Mapping[str, Any], inputs: Sequence[Path],
+              input_hashes: Sequence[str]) -> dict[str, Any]:
     timeline = clip.timeline
     events = [{**event, "frame": timeline.frame_at(event["atMs"])} for event in clip.events]
     legacy_mode = geometry["registration"]
@@ -1565,9 +1618,10 @@ def _manifest(opts: PackageOptions, clip: _Clip, geometry: Mapping, registration
         "hitEvents": [event for event in events if event["name"] == "hit"],
         "poster": digest(poster),
         "fallback": {"type": "png-atlas", "cellSize": list(cell), "pages": pages},
-        **{key: files[key] for key in ("webm", "packedAlpha") if key in files},
+        **{key: media[key] for key in ("webm", "packedAlpha") if key in media},
         "qa": qa,
-        "inputFrames": [{"file": p.name, "bytes": p.stat().st_size, "sha256": h} for p, h in zip(inputs, input_hashes)],
+        "inputFrames": [{"file": p.name, "bytes": p.stat().st_size, "sha256": h}
+                        for p, h in zip(inputs, input_hashes, strict=True)],
         "runtimeNotes": list(RUNTIME_NOTES),
         "sourceIndices": list(timeline.indices),
         "durationsMs": list(timeline.durations),
@@ -1580,8 +1634,8 @@ def _manifest(opts: PackageOptions, clip: _Clip, geometry: Mapping, registration
                 "pixelArt": opts.pixel_art, "bodyHeightPx": opts.body_height_px, "shadow": opts.shadow,
                 "budgetClass": opts.budget_class}
     manifest.update({k: v for k, v in optional.items() if v is not None})
-    if "mobilePackedAlpha" in files:
-        manifest["mobilePackedAlpha"] = files["mobilePackedAlpha"]
+    if "mobilePackedAlpha" in media:
+        manifest["mobilePackedAlpha"] = media["mobilePackedAlpha"]
     if clip.pingpong_baked:
         manifest["pingpongBaked"] = True
     if clip.tick_expansion is not None:
@@ -1593,9 +1647,10 @@ def _manifest(opts: PackageOptions, clip: _Clip, geometry: Mapping, registration
     return manifest
 
 
-def _provenance(opts: PackageOptions, clip: _Clip, registration: Mapping | None, review: Mapping | None,
-                input_refs: list, input_digest: str, key: Any, key_source: str, files: Mapping,
-                output: Path) -> dict:
+def _provenance(opts: PackageOptions, clip: _Clip, registration: Mapping[str, Any] | None,
+                review: Mapping[str, Any] | None, input_refs: list[dict[str, Any]], input_digest: str,
+                key: tuple[int, int, int] | None, key_source: str, media: Mapping[str, Any],
+                output: Path) -> dict[str, Any]:
     params = {
         "name": opts.name, "formats": sorted(opts.formats), "maxSide": opts.max_side, "cropUnion": opts.crop_union,
         "fps": rational(opts.fps) if opts.fps else None, "loopPolicy": clip.loop_policy,
@@ -1611,14 +1666,14 @@ def _provenance(opts: PackageOptions, clip: _Clip, registration: Mapping | None,
     record: dict[str, Any] = {
         "schema": PROVENANCE_SCHEMA, "tool": TOOL_NAME, "version": TOOL_VERSION, "params": params,
         "inputs": input_refs, "inputDigest": input_digest,
-        "libraries": {"forge_core": raster.UPSTREAM_CORE_API, "forge_matte": forge_matte.FORGE_MATTE_API_VERSION,
-                      "forge_av": forge_av.FORGE_AV_API_VERSION},
+        "libraries": {"forge_core": raster.UPSTREAM_CORE_API, "forge_matte": matte.FORGE_MATTE_API_VERSION,
+                      "forge_av": video.FORGE_AV_API_VERSION},
     }
     directory = relative_dir(opts.clean_dir, output)
     if directory is not None:
         record["inputDirectory"] = directory
-    if files:
-        info = forge_av.ffmpeg_info()
+    if media:
+        info = video.ffmpeg_info()
         record["renderer"] = {"name": "ffmpeg", "version": info["version"] or "unknown"}
     if clip.selection:
         record["selection"] = clip.selection
@@ -1631,28 +1686,31 @@ def _provenance(opts: PackageOptions, clip: _Clip, registration: Mapping | None,
 
 # --------------------------------------------------------------------------- verify
 
-def evaluate_transport(reference: Sequence[np.ndarray], decoded: Iterable[np.ndarray], *, loop: bool,
-                       label: str = "media") -> dict:
-    """Compare decoded RGBA frames with their lossless reference, frame by frame.
+def evaluate_transport(reference: Sequence[Frame], decoded: Iterable[npt.ArrayLike], *, loop: bool,
+                       label: str = "media") -> dict[str, Any]:
+    """逐帧比较解码出的 RGBA 和无损参考。
 
-    Per frame: alpha mean/p99/max error, the decoded alpha median where the reference is
-    transparent (0) or opaque (255), and straight RGB error where the reference alpha > 16
-    (and on the 32..223 translucent edge). Over the clip: dynamic alpha (reference alpha that moves
-    must still move) and, for loops, the decoded seam (raster.transition_mae last -> first)
-    against the 95th-percentile adjacent step, allowing ``SEAM_TOLERANCE`` over
-    max(1, reference ratio) so only a seam the codec added fails. Returns metrics and checks.
+    每帧：透明度的平均/p99/最大误差，参考透明（0）或不透明（255）处解码透明度的中位数，参考透明度 > 16
+    处（和 32..223 的半透明边上）直通 RGB 的误差。整段：动态透明度（参考里在动的透明度解码后也要动），
+    循环时还有解码后的接缝（raster.transition_mae 末帧 -> 首帧）对比相邻步的 95 分位，允许到
+    ``SEAM_TOLERANCE`` 乘 max(1, 参考的比值)，所以只有编解码新加的接缝才不通过。返回指标和检查项。
     """
     limits = VERIFY_LIMITS
-    stats = []
-    ref_motion, dec_motion, ref_steps, dec_steps = [], [], [], []
-    first = previous = mismatch = None
+    stats: list[dict[str, Any]] = []
+    ref_motion: list[float] = []
+    dec_motion: list[float] = []
+    ref_steps: list[float] = []
+    dec_steps: list[float] = []
+    first: tuple[Frame, Frame] | None = None
+    previous: tuple[Frame, Frame] | None = None
+    mismatch: list[int] | None = None
     count = 0
-    for index, frame in enumerate(decoded):
+    for index, item in enumerate(decoded):
         count += 1
         if index >= len(reference) or mismatch is not None:
             continue
         ref = reference[index]
-        frame = np.asarray(frame)
+        frame: Frame = np.asarray(item)
         if frame.shape != ref.shape:
             mismatch = [int(frame.shape[1]), int(frame.shape[0])]
             continue
@@ -1678,8 +1736,8 @@ def evaluate_transport(reference: Sequence[np.ndarray], decoded: Iterable[np.nda
             first = (ref, frame)
         previous = (ref, frame)
     expected = len(reference)
-    checks = [{"id": f"{label}.frame_count", "status": "pass" if count == expected else "fail",
-               "value": count, "threshold": expected}]
+    checks: list[dict[str, Any]] = [{"id": f"{label}.frame_count", "status": "pass" if count == expected else "fail",
+                                     "value": count, "threshold": expected}]
     if mismatch is not None:
         size = [int(reference[0].shape[1]), int(reference[0].shape[0])]
         checks.append({"id": f"{label}.frame_size", "status": "fail", "value": mismatch, "threshold": size})
@@ -1687,17 +1745,18 @@ def evaluate_transport(reference: Sequence[np.ndarray], decoded: Iterable[np.nda
     if not stats:
         return {"metrics": {"frames": count}, "checks": checks}
 
-    def worst(key: str, pick=max):
+    def worst(key: str, pick: Callable[[list[Any]], Any] = max) -> Any:
         values = [s[key] for s in stats if s[key] is not None]
         return pick(values) if values else None
 
-    metrics = {"frames": count, "alphaMAE": worst("alphaMAE"), "alphaMAEMean": float(np.mean([s["alphaMAE"] for s in stats])),
-               "alphaP99": worst("alphaP99"), "alphaMax": worst("alphaMax"),
-               "transparentMedianMax": worst("transparentMedian"), "opaqueMedianMin": worst("opaqueMedian", min),
-               "rgbMAE": worst("rgbMAE"), "edgeRgbMAE": worst("edgeRgbMAE"),
-               "sourceAlphaMotionMax": max(ref_motion, default=0.0), "decodedAlphaMotionMax": max(dec_motion, default=0.0)}
+    metrics: dict[str, Any] = {
+        "frames": count, "alphaMAE": worst("alphaMAE"), "alphaMAEMean": float(np.mean([s["alphaMAE"] for s in stats])),
+        "alphaP99": worst("alphaP99"), "alphaMax": worst("alphaMax"),
+        "transparentMedianMax": worst("transparentMedian"), "opaqueMedianMin": worst("opaqueMedian", min),
+        "rgbMAE": worst("rgbMAE"), "edgeRgbMAE": worst("edgeRgbMAE"),
+        "sourceAlphaMotionMax": max(ref_motion, default=0.0), "decodedAlphaMotionMax": max(dec_motion, default=0.0)}
 
-    def gate(name: str, value: Any, threshold: float, ok: bool) -> dict:
+    def gate(name: str, value: Any, threshold: float, ok: bool) -> dict[str, Any]:
         return {"id": f"{label}.{name}", "status": "skipped" if value is None else ("pass" if ok else "fail"),
                 "value": None if value is None else round(float(value), 6), "threshold": threshold}
 
@@ -1706,7 +1765,8 @@ def evaluate_transport(reference: Sequence[np.ndarray], decoded: Iterable[np.nda
         {"id": f"{label}.alpha_p99", "status": "pass", "value": metrics["alphaP99"], "threshold": None},
         {"id": f"{label}.alpha_max", "status": "pass", "value": metrics["alphaMax"], "threshold": None},
         gate("transparent_median", metrics["transparentMedianMax"], limits["transparentMedian"],
-             metrics["transparentMedianMax"] is not None and metrics["transparentMedianMax"] <= limits["transparentMedian"]),
+             metrics["transparentMedianMax"] is not None
+             and metrics["transparentMedianMax"] <= limits["transparentMedian"]),
         gate("opaque_median", metrics["opaqueMedianMin"], limits["opaqueMedian"],
              metrics["opaqueMedianMin"] is not None and metrics["opaqueMedianMin"] >= limits["opaqueMedian"]),
         gate("rgb_mae", metrics["rgbMAE"], limits["rgbMAE"],
@@ -1718,7 +1778,7 @@ def evaluate_transport(reference: Sequence[np.ndarray], decoded: Iterable[np.nda
                    "value": {"source": round(metrics["sourceAlphaMotionMax"], 6),
                              "decoded": round(metrics["decodedAlphaMotionMax"], 6)},
                    "threshold": {"source": limits["sourceAlphaMotion"], "decoded": limits["decodedAlphaMotion"]}})
-    if loop and ref_steps and first is not None and count == expected:
+    if loop and ref_steps and first is not None and previous is not None and count == expected:
         ref_ratio = _seam_ratio(raster.transition_mae(previous[0], first[0]), ref_steps)
         dec_ratio = _seam_ratio(raster.transition_mae(previous[1], first[1]), dec_steps)
         limit = limits["seamTolerance"] * max(1.0, ref_ratio)
@@ -1734,15 +1794,15 @@ def _seam_ratio(seam: float, steps: Sequence[float]) -> float:
     return seam / max(float(np.percentile(steps, 95)), 1e-6)
 
 
-def atlas_frames(package_dir: Path, manifest: Mapping) -> list[np.ndarray]:
-    """The packaged frames (encodedSize RGBA) sliced from the PNG atlas pages, in clip order."""
+def atlas_frames(package_dir: Path, manifest: Mapping[str, Any]) -> list[Frame]:
+    """从 PNG 图集页切出打包的帧（encodedSize 的 RGBA），按片中顺序。"""
     fallback = manifest.get("fallback") or {}
     cell_w, cell_h = fallback.get("cellSize") or (0, 0)
-    frames: list[np.ndarray] = []
+    frames: list[Frame] = []
     for page in sorted(fallback.get("pages") or [], key=lambda p: p.get("firstFrame", 0)):
         if page.get("firstFrame") != len(frames):
             raise ValueError("atlas pages must cover the frames contiguously from frame 0")
-        sheet = np.asarray(raster.load_rgba(package_dir / page["file"])[0])
+        sheet: Frame = np.asarray(raster.load_rgba(package_dir / page["file"])[0])
         columns = page["columns"]
         for k in range(page["frameCount"]):
             row, col = divmod(k, columns)
@@ -1755,33 +1815,33 @@ def atlas_frames(package_dir: Path, manifest: Mapping) -> list[np.ndarray]:
     return frames
 
 
-def package_media(manifest: Mapping) -> list[tuple[str, dict]]:
-    """Every packaged file record with its role: poster, atlas pages, webm, packed and tiers."""
-    records = [("poster", manifest.get("poster"))]
+def package_media(manifest: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """包里每个文件的记录和角色：poster、atlas 页、webm、packed 和分档。"""
+    records: list[tuple[str, Any]] = [("poster", manifest.get("poster"))]
     records += [("atlas", page) for page in (manifest.get("fallback") or {}).get("pages") or []]
     records += [(key, manifest.get(key)) for key in ("webm", "packedAlpha") if manifest.get(key)]
     records += [(f"tier:{tier.get('tier')}", tier) for tier in manifest.get("mobilePackedAlpha") or []]
     return [(role, record) for role, record in records if isinstance(record, dict)]
 
 
-def manifest_fps(manifest: Mapping) -> Fraction:
-    """Exact transport rate of a manifest: ``fpsRational`` (3.0) or ``fps``."""
+def manifest_fps(manifest: Mapping[str, Any]) -> Fraction:
+    """清单的精确传输帧率：``fpsRational``（3.0）或 ``fps``。"""
     return parse_rate(manifest.get("fpsRational") or manifest.get("fps"), "manifest fps")
 
 
 def _container_checks(path: Path, label: str, *, codec: str, size: Sequence[int], frames: int,
-                      duration_ms: float, alpha_tag: bool) -> list[dict]:
-    info = forge_av.probe(path)
-    measured = forge_av.duration_ms(path)
-    packets = forge_av.packet_count(path)
-    checks = [
+                      duration_ms: float, alpha_tag: bool) -> list[dict[str, Any]]:
+    info = video.probe(path)
+    measured = video.duration_ms(path)
+    packets = video.packet_count(path)
+    checks: list[dict[str, Any]] = [
         {"id": f"{label}.codec", "status": "pass" if info["codec"] == codec else "fail", "value": info["codec"],
          "threshold": codec},
         {"id": f"{label}.dimensions", "value": [info["width"], info["height"]], "threshold": list(size),
          "status": "pass" if [info["width"], info["height"]] == list(size) else "fail"},
         {"id": f"{label}.packets", "status": "pass" if packets == frames else "fail", "value": packets,
          "threshold": frames},
-        {"id": f"{label}.timestamps_increasing", "status": "pass" if forge_av.timestamps_increasing(path) else "fail",
+        {"id": f"{label}.timestamps_increasing", "status": "pass" if video.timestamps_increasing(path) else "fail",
          "value": None, "threshold": None},
         {"id": f"{label}.duration_ms", "value": round(measured, 3), "threshold": round(duration_ms, 3),
          "status": "pass" if abs(measured - duration_ms) <= VERIFY_LIMITS["durationToleranceMs"] else "fail"},
@@ -1790,26 +1850,27 @@ def _container_checks(path: Path, label: str, *, codec: str, size: Sequence[int]
         checks.append({"id": f"{label}.vp9_alpha_mode", "status": "pass" if info["vp9_alpha"] else "fail",
                        "value": info["alpha_mode"], "threshold": True})
     else:
-        moov = forge_av.moov_before_mdat(path)
+        moov = video.moov_before_mdat(path)
         checks.append({"id": f"{label}.moov_before_mdat", "status": "pass" if moov else "fail", "value": moov,
                        "threshold": True})
     return checks
 
 
-def verify_package(package_dir: Path, progress: Any = _no_progress) -> dict:
-    """Decode every encoded transport of a package fully and judge it against the atlas.
+def verify_package(package_dir: Path, progress: ProgressFn = _no_progress) -> dict[str, Any]:
+    """把包里每个编码传输完整解码，和图集对比，返回报告（不写盘）。
 
-    Returns a qaEnvelope (``video2dsprite.verify.v1``) bound by sha256 to animation.json, the
-    atlas and poster (inputs) and the encoded files (outputs). Gate failures give status fail;
-    unusable packages raise ValueError. ``progress`` hears one ``decode`` stage per transport.
+    返回 qaEnvelope（``video2dsprite.verify.v1``），按 sha256 绑定 animation.json、图集和封面（inputs）与
+    编码文件（outputs）。门槛不通过时 status 是 fail；包本身不可用时抛 ValueError。``progress`` 每个传输
+    听到一次 ``decode`` 阶段。
     """
     manifest_path = package_dir / MANIFEST_FILE
     manifest = _read_object(manifest_path, "animation.json")
     if manifest.get("schemaVersion") not in ("2.0", "3.0"):
         raise ValueError("verify reads animation.json schemaVersion 3.0 (or 2.0)")
     media = package_media(manifest)
-    checks, stale = [], []
-    for role, record in media:
+    checks: list[dict[str, Any]] = []
+    stale = []
+    for _, record in media:
         path = package_dir / str(record.get("file", ""))
         if not path.is_file() or core_files.sha256_file(path) != record.get("sha256"):
             stale.append(record.get("file"))
@@ -1828,9 +1889,10 @@ def verify_package(package_dir: Path, progress: Any = _no_progress) -> dict:
         for number, (role, record) in enumerate(encoded):
             progress("decode", number, len(encoded), f"{role} {record['file']}")
             path = package_dir / record["file"]
+            decoded: Iterator[Frame]
             if role == "webm":
                 frames_ref, frame_count, expected_ms = reference, count, duration
-                decoded = forge_av.iter_rgba(path, alpha="auto")  # an opaque stream must fail, not raise
+                decoded = video.iter_rgba(path, alpha="auto")  # an opaque stream must fail, not raise
                 container = _container_checks(path, "webm", codec="vp9", size=manifest["encodedSize"],
                                               frames=frame_count, duration_ms=expected_ms, alpha_tag=True)
             else:
@@ -1845,8 +1907,8 @@ def verify_package(package_dir: Path, progress: Any = _no_progress) -> dict:
                     frames_ref = tier_frames(content, range(count), record)
                     frame_count = len(frames_ref)
                     expected_ms = float(Fraction(frame_count) / parse_rate(record["fps"], "tier fps") * 1000)
-                decoded = (forge_av.unpack_packed_alpha(frame, geometry)
-                           for frame in forge_av.iter_rgba(path, alpha="off"))
+                decoded = (video.unpack_packed_alpha(frame, geometry)
+                           for frame in video.iter_rgba(path, alpha="off"))
                 container = _container_checks(path, role, codec="h264",
                                               size=[2 * geometry["halfWidth"], geometry["halfHeight"]],
                                               frames=frame_count, duration_ms=expected_ms, alpha_tag=False)
@@ -1874,6 +1936,37 @@ def verify_package(package_dir: Path, progress: Any = _no_progress) -> dict:
     }
 
 
+def verify(package_dir: str | os.PathLike[str], *, report: str | os.PathLike[str] | None = None,
+           progress: ProgressFn | None = None) -> dict[str, Any]:
+    """解码校验一个包，全部门槛通过才写报告（默认 ``<包>/verify-qa.json``），返回摘要（D26）。
+
+    报告文件已存在时抛 ValueError；有门槛不通过时抛 QualityGateError、什么也不写，所以发布出去的报告
+    从不会是 fail。摘要：``output``/``metadata``/``report``（报告路径）、``manifest``、``status``、
+    ``checks``（检查项个数）、``transports``（排好序的传输名）。
+    """
+    folder = Path(package_dir)
+    report_path = Path(report) if report else folder / VERIFY_FILE
+    hear = progress or _no_progress
+    if os.path.lexists(report_path):
+        raise ValueError(f"report already exists: {report_path.name}; verify writes a new file")
+    result = verify_package(folder, hear)
+    failed = [c for c in result["checks"] if c["status"] == "fail"]
+    if failed:
+        details = "; ".join(f"{c['id']} {c['value']} (limit {c['threshold']})" for c in failed[:8])
+        raise QualityGateError(f"verify failed {len(failed)} check(s): {details}; nothing was written")
+    stage = report_path.with_name(f".{report_path.name}.{os.getpid()}.tmp")
+    try:
+        core_files.write_json(stage, result)
+        core_files.publish_file_no_replace(stage, report_path)
+    finally:
+        stage.unlink(missing_ok=True)
+    written = str(report_path.resolve())
+    hear("done", None, None, f"verify {result['status']}")
+    return {"output": written, "metadata": written, "report": written,
+            "manifest": str((folder / MANIFEST_FILE).resolve()), "status": result["status"],
+            "checks": len(result["checks"]), "transports": sorted(result["transports"])}
+
+
 # --------------------------------------------------------------------------- review (in place)
 
 REVIEW_NOTE = ("review verdict recorded in place by engine_export.py review: animation.json reviewStatus, the "
@@ -1882,11 +1975,11 @@ REVIEW_NOTE = ("review verdict recorded in place by engine_export.py review: ani
 
 
 def _replace_json(path: Path, data: Any) -> None:
-    """Rewrite one package document atomically (staged beside it, then core_files.replace_file)."""
+    """原子地改写包里的一个文档（先写在旁边，再 core_files.replace_file）。"""
     core_files.write_json(path, data, no_clobber=False)
 
 
-def _verify_describes_media(package_dir: Path, report: Mapping) -> bool:
+def _verify_describes_media(package_dir: Path, report: Mapping[str, Any]) -> bool:
     """True when every file a verify report judged besides animation.json (poster, atlas, encoded files) still
     has the sha256 the report recorded, so its decode results describe the package's media as they are."""
     refs = [item for item in list(report.get("inputs") or []) + list(report.get("outputs") or [])
@@ -1901,12 +1994,10 @@ def _verify_describes_media(package_dir: Path, report: Mapping) -> bool:
 
 
 def _rebind_verify(package_dir: Path, manifest_path: Path, previous_sha: str | None) -> tuple[str | None, bool]:
-    """Bind verify-qa.json to the current animation.json after review rewrote the manifest.
+    """审阅改写清单后，把 verify-qa.json 绑定到现在的 animation.json。
 
-    The report is re-bound when it was bound to ``previous_sha`` (the manifest this review replaced) or,
-    when that is unknown (a retry after an interrupted review), when every media file it judged is
-    unchanged. Returns (report path or None, whether it was rewritten); a report about other media
-    is left alone (None).
+    报告原来绑定的是 ``previous_sha``（这次审阅替换掉的清单），或者不知道（中断后重试）而它判过的每个
+    媒体文件都没变时才重新绑定。返回（报告路径或 None，是否改写了）；描述别的媒体的报告不动（None）。
     """
     verify_path = package_dir / VERIFY_FILE
     if not verify_path.is_file():
@@ -1921,257 +2012,90 @@ def _rebind_verify(package_dir: Path, manifest_path: Path, previous_sha: str | N
     report = dict(report)
     report["inputs"] = [new_ref if item.get("path") == MANIFEST_FILE else item for item in report.get("inputs", [])]
     report["manifestSha256"] = new_ref["sha256"]
-    report["manifestUpdates"] = list(report.get("manifestUpdates") or []) + [
-        {"at": core_files.utc_timestamp(), "previousSha256": bound, "sha256": new_ref["sha256"],
-         "reason": REVIEW_NOTE}]
+    report["manifestUpdates"] = [*(report.get("manifestUpdates") or []),
+                                 {"at": core_files.utc_timestamp(), "previousSha256": bound,
+                                  "sha256": new_ref["sha256"], "reason": REVIEW_NOTE}]
     _replace_json(verify_path, report)
     return str(verify_path.resolve()), True
 
 
-def record_review(package_dir: Path, verdict_path: Path) -> dict:
-    """Record a review_verdict.v1 in an existing package without re-encoding anything.
+def review(package_dir: str | os.PathLike[str], verdict: str | os.PathLike[str]) -> dict[str, Any]:
+    """在已有的包里记一条 review_verdict.v1，不重新编码，返回摘要。
 
-    The verdict must bind to what the package holds: its ``reviewedSha256`` is the
-    package's inputDigest (provenance.json) or the sha256 of the selection it was cut
-    by; ``fail_regenerate`` and stale verdicts are refused as in ``package --review``.
-    Every media file (poster, atlas, webm, packed, tiers) must still match its manifest
-    sha256. provenance.json, animation-qa.json and animation.json (reviewStatus, qa) are
-    rewritten in that order; a verify-qa.json is then re-bound to the new animation.json
-    (its decode results are about the unchanged media files) and says so in
-    manifestUpdates. Recording the same verdict again rewrites nothing, except a
-    verify-qa.json still bound to an older manifest (a review interrupted after
-    animation.json), so a retry always converges. Returns the summary line.
+    结论必须绑定到包里的东西：``reviewedSha256`` 是包的 inputDigest（provenance.json）或切它用的挑帧结果的
+    sha256；``fail_regenerate`` 和过期的结论照打包时一样拒绝。每个媒体文件（封面、图集、webm、packed、
+    分档）必须和清单的 sha256 一致。依次改写 provenance.json、animation-qa.json 和 animation.json
+    （reviewStatus、qa）；之后把 verify-qa.json 重新绑定到新的 animation.json（它的解码结果描述的是没变的
+    媒体文件），并在 manifestUpdates 里记一笔。同一结论再记一次什么也不改，除非 verify-qa.json 还绑着旧
+    清单（审阅在写完 animation.json 后中断了），所以重试总会收敛。摘要：``output``、``metadata``/
+    ``manifest``、``reviewStatus``、``boundTo``、``status``、``changed``，有报告时加 ``verify``。
     """
-    package_dir = Path(package_dir)
-    manifest_path = package_dir / MANIFEST_FILE
+    folder = Path(package_dir)
+    verdict_path = Path(verdict)
+    manifest_path = folder / MANIFEST_FILE
     manifest = _read_object(manifest_path, "animation.json")
     if manifest.get("schemaVersion") != SCHEMA_VERSION:
         raise ValueError(f"review records a verdict in an animation.json {SCHEMA_VERSION} package; repackage this one")
-    provenance = _read_object(package_dir / PROVENANCE_FILE, "provenance.json")
-    qa_file = package_dir / QA_FILE
+    provenance = _read_object(folder / PROVENANCE_FILE, "provenance.json")
+    qa_file = folder / QA_FILE
     qa_doc = _read_object(qa_file, "animation-qa.json") if qa_file.is_file() else None
     stale = [record.get("file") for _, record in package_media(manifest)
-             if not (package_dir / str(record.get("file", ""))).is_file()
-             or core_files.sha256_file(package_dir / str(record["file"])) != record.get("sha256")]
+             if not (folder / str(record.get("file", ""))).is_file()
+             or core_files.sha256_file(folder / str(record["file"])) != record.get("sha256")]
     if stale:
         raise ValueError(f"the package changed since it was made ({', '.join(map(str, stale[:6]))}); repackage it")
     digest_value = provenance.get("inputDigest")
     if not isinstance(digest_value, str) or not _SHA256.fullmatch(digest_value):
         raise ValueError("provenance.json has no inputDigest to bind a review to")
     bindings = {"inputDigest": digest_value}
-    selection = provenance.get("selection") if isinstance(provenance.get("selection"), dict) else None
+    selection = provenance["selection"] if isinstance(provenance.get("selection"), dict) else None
     if selection and isinstance(selection.get("sha256"), str):
         bindings = {"selection": selection["sha256"], **bindings}
-    review = load_review(Path(verdict_path), bindings)
-    previous = provenance.get("review") if isinstance(provenance.get("review"), dict) else None
-    summary = {"output": str(package_dir.resolve()), "metadata": str(manifest_path.resolve()),
-               "manifest": str(manifest_path.resolve()), "reviewStatus": review["status"],
-               "boundTo": review["boundTo"]}
-    if previous and previous.get("sha256") == review["sha256"] and manifest.get("reviewStatus") == review["status"]:
+    verdict_block = load_review(verdict_path, bindings)
+    previous = provenance["review"] if isinstance(provenance.get("review"), dict) else None
+    summary: dict[str, Any] = {"output": str(folder.resolve()), "metadata": str(manifest_path.resolve()),
+                               "manifest": str(manifest_path.resolve()), "reviewStatus": verdict_block["status"],
+                               "boundTo": verdict_block["boundTo"]}
+    if previous and previous.get("sha256") == verdict_block["sha256"] \
+            and manifest.get("reviewStatus") == verdict_block["status"]:
         # provenance.json and animation-qa.json are written before animation.json, so only verify-qa.json can lag
-        verify, rebound = _rebind_verify(package_dir, manifest_path, None)
-        if verify:
-            summary["verify"] = verify
+        verify_report, rebound = _rebind_verify(folder, manifest_path, None)
+        if verify_report:
+            summary["verify"] = verify_report
         return {**summary, "status": manifest["qa"]["status"], "changed": rebound}
-    ref = _input_ref(Path(verdict_path), "review")
+    ref = _input_ref(verdict_path, "review")
     history = [item for item in provenance.get("reviewHistory") or [] if isinstance(item, dict)]
     # every verdict this package recorded, including one an interrupted review wrote into provenance.json only
     verdicts = {item.get("sha256") for item in history} | ({previous.get("sha256")} if previous else set())
     verdicts.discard(None)
     qa = dict(manifest["qa"])
     checks = [dict(check) for check in qa.get("checks", []) if check.get("id") != "review_verdict"]
-    checks.append({"id": "review_verdict", "status": "pass" if review["status"] == "accepted" else "warn",
-                   "value": review["status"], "threshold": "accepted"})
+    checks.append({"id": "review_verdict", "status": "pass" if verdict_block["status"] == "accepted" else "warn",
+                   "value": verdict_block["status"], "threshold": "accepted"})
     qa["checks"] = checks
     qa["status"] = _qa_status(checks)
     qa["inputs"] = [item for item in qa.get("inputs", []) if item.get("sha256") not in verdicts
                     and item.get("sha256") != ref["sha256"]] + [{k: v for k, v in ref.items() if k != "role"}]
     provenance = dict(provenance)
     provenance["inputs"] = [item for item in provenance.get("inputs", []) if item.get("role") != "review"] + [ref]
-    provenance["review"] = dict(review)
+    provenance["review"] = dict(verdict_block)
     last = history[-1] if history else {}
-    if not (last.get("sha256") == review["sha256"] and last.get("status") == review["status"]
+    if not (last.get("sha256") == verdict_block["sha256"] and last.get("status") == verdict_block["status"]
             and last.get("previousStatus") == manifest.get("reviewStatus")):   # not the retry of an interrupted review
-        history.append({"at": core_files.utc_timestamp(), "tool": f"{TOOL_NAME} review", "status": review["status"],
-                        "sha256": review["sha256"], "previousStatus": manifest.get("reviewStatus")})
+        history.append({"at": core_files.utc_timestamp(), "tool": f"{TOOL_NAME} review",
+                        "status": verdict_block["status"], "sha256": verdict_block["sha256"],
+                        "previousStatus": manifest.get("reviewStatus")})
     provenance["reviewHistory"] = history
     old_manifest_sha = core_files.sha256_file(manifest_path)
     manifest = dict(manifest)
-    manifest["reviewStatus"] = review["status"]
+    manifest["reviewStatus"] = verdict_block["status"]
     manifest["qa"] = qa
     # animation.json is written last: until it says the new reviewStatus, a retry redoes every step
-    _replace_json(package_dir / PROVENANCE_FILE, provenance)
+    _replace_json(folder / PROVENANCE_FILE, provenance)
     if qa_doc is not None:
         _replace_json(qa_file, qa)
     _replace_json(manifest_path, manifest)
-    verify, _ = _rebind_verify(package_dir, manifest_path, old_manifest_sha)
-    if verify:
-        summary["verify"] = verify
+    verify_report, _ = _rebind_verify(folder, manifest_path, old_manifest_sha)
+    if verify_report:
+        summary["verify"] = verify_report
     return {**summary, "status": qa["status"], "changed": True}
-
-
-# --------------------------------------------------------------------------- CLI
-
-def add_package_arguments(parser: argparse.ArgumentParser) -> None:
-    """The ``package`` options; dest names match the cfed170 namespace of video2dsprite.py package."""
-    parser.add_argument("--clean-dir", required=True, help="RGBA PNG frames sorted by name (clean_*.png first)")
-    parser.add_argument("--output-dir", "--out-dir", dest="out_dir", required=True,
-                        help="new package directory; must not exist")
-    parser.add_argument("--name", default="clip", help="file stem: letters, digits, - and _ (default clip)")
-    parser.add_argument("--fps", help="constant playback rate, e.g. 12 or 30000/1001; optional with --selection")
-    parser.add_argument("--selection", help="forge-frame-selection v1/v2 JSON: frames, durations, events, loop policy")
-    parser.add_argument("--registration",
-                        help="register_clip registration.json (best: it records the padding apply used) or the "
-                             "registration_job.v1; also supplies the key for --key auto")
-    parser.add_argument("--action-padding", metavar="L,T,R,B",
-                        help="with a --registration job: the padding register_clip apply --action-padding used")
-    parser.add_argument("--review", help="review_verdict.v1 JSON bound to the selection file or the input digest")
-    parser.add_argument("--pipeline-meta", help="video2dsprite pipeline-meta.json; supplies the matte key")
-    parser.add_argument("--source-size", help="original art geometry W,H; defaults to the registration or input frames")
-    parser.add_argument("--source-anchor", help="original art anchor X,Y; defaults to the registration or bottom-center")
-    parser.add_argument("--max-side", type=int, default=384, help="encoding cap in px, never upscales (default 384)")
-    parser.add_argument("--crop-union", action="store_true", help="one shared alpha envelope for all frames")
-    parser.add_argument("--formats", default="png", help="png,webm,packed; the PNG fallback is always written")
-    parser.add_argument("--tiers", help="mobile packed tiers: actor, prop, fx or name:EDGE@FPS, comma separated")
-    parser.add_argument("--budget-class", help="runtime budget class, e.g. actor, prop, fx (default: the one tier)")
-    parser.add_argument("--loop", action="store_true", help="loop the clip (cycle policy); seam still needs review")
-    parser.add_argument("--loop-policy", choices=LOOP_POLICIES, help="cycle, pingpong (baked into one cycle) or oneshot")
-    parser.add_argument("--key", default="auto",
-                        help="residue-gate key: auto (clean-dir matte-report.json, then the registration keyColor, "
-                             "then --pipeline-meta, else magenta), magenta, green, blue, #rrggbb or none")
-    parser.add_argument("--allow-key-residue", action="store_true",
-                        help="ship frames that fail the key-residue gate; recorded in QA (legacy behaviour)")
-    parser.add_argument("--pixel-art", action="store_true", help="nearest sampling and whole-factor reductions only")
-    parser.add_argument("--sampling", choices=("nearest", "linear"), help="runtime texture sampling hint")
-    parser.add_argument("--resampler", choices=raster.RESAMPLERS, help="resize filter (default lanczos)")
-    parser.add_argument("--body-height-px", type=float, help="visible body height in source px")
-    parser.add_argument("--shadow", help="ground shadow ellipse RX,RY[,OPACITY] in source px")
-    parser.add_argument("--display-scale", type=float, help="runtime draw scale of source units")
-    parser.add_argument("--cadence-ms", type=float, help="gait cycle length at the reference speed")
-    parser.add_argument("--stride-world-units", type=float, help="world distance per gait cycle")
-    parser.add_argument("--speed-ref", type=float, help="reference speed in world units per second")
-    parser.add_argument("--cycles", type=float, help="gait cycles in one loop")
-    parser.add_argument("--terminal", action="store_true", help="the clip ends its state and holds the last frame")
-    parser.add_argument("--art-source", choices=ART_SOURCES, default="video", help="where the art came from")
-    parser.add_argument("--placeholder", action="store_true", help="stand-in art, to be replaced")
-    parser.add_argument("--crf-webm", type=int, default=28, help="VP9 quality, lower is better (default 28)")
-    parser.add_argument("--crf-packed", type=int, default=18, help="H.264 quality, lower is better (default 18)")
-
-
-def add_progress_argument(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--progress-file", help=f"append one JSON line per stage to this file for a host (default: "
-                                                f"${core_files.PROGRESS_ENV}, else none); stdout is unchanged")
-
-
-def add_verify_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--package", required=True, help="package directory holding animation.json")
-    parser.add_argument("--report", help=f"report path; must not exist (default <package>/{VERIFY_FILE})")
-
-
-def _progress(args: argparse.Namespace) -> Any:
-    return getattr(args, "progress", None) or _no_progress
-
-
-def cmd_package(args: argparse.Namespace) -> int:
-    """``package``: one ASCII JSON line with the output folder and the metadata (animation.json) path (D20)."""
-    manifest = package(args)
-    output = Path(args.out_dir).resolve()
-    provenance = core_files.read_json(output / PROVENANCE_FILE)
-    summary = {"output": str(output), "metadata": str(output / MANIFEST_FILE), "manifest": str(output / MANIFEST_FILE),
-               "qa": str(output / QA_FILE), "provenance": str(output / PROVENANCE_FILE),
-               "status": manifest["qa"]["status"], "reviewStatus": manifest["reviewStatus"],
-               "frameCount": manifest["frameCount"], "fps": manifest["fpsRational"],
-               "durationMs": sum(manifest["durationsMs"]), "keySource": manifest["qa"]["keySource"],
-               "inputDigest": provenance["inputDigest"]}
-    if "tickExpansion" in manifest:
-        summary["tickExpansion"] = manifest["tickExpansion"]["rate"]
-    _progress(args)("done", None, None, f"package QA {summary['status']}, review {summary['reviewStatus']}")
-    print(json.dumps(summary, ensure_ascii=True))
-    return 0
-
-
-def cmd_verify(args: argparse.Namespace) -> int:
-    """``verify``: writes the report only when every gate passes, so a published report never says fail (D26)."""
-    package_dir = Path(args.package)
-    report_path = Path(args.report) if args.report else package_dir / VERIFY_FILE
-    if os.path.lexists(report_path):
-        raise ValueError(f"report already exists: {report_path.name}; verify writes a new file")
-    report = verify_package(package_dir, _progress(args))
-    failed = [c for c in report["checks"] if c["status"] == "fail"]
-    if failed:
-        details = "; ".join(f"{c['id']} {c['value']} (limit {c['threshold']})" for c in failed[:8])
-        raise QualityGateError(f"verify failed {len(failed)} check(s): {details}; nothing was written")
-    stage = report_path.with_name(f".{report_path.name}.{os.getpid()}.tmp")
-    try:
-        core_files.write_json(stage, report)
-        core_files.publish_file_no_replace(stage, report_path)
-    finally:
-        stage.unlink(missing_ok=True)
-    written = str(report_path.resolve())
-    _progress(args)("done", None, None, f"verify {report['status']}")
-    print(json.dumps({"output": written, "metadata": written, "report": written,
-                      "manifest": str((package_dir / MANIFEST_FILE).resolve()), "status": report["status"],
-                      "checks": len(report["checks"]), "transports": sorted(report["transports"])}, ensure_ascii=True))
-    return 0
-
-
-def cmd_review(args: argparse.Namespace) -> int:
-    """``review``: record a review verdict in an existing package (no re-encode); one JSON line."""
-    print(json.dumps(record_review(Path(args.package), Path(args.review)), ensure_ascii=True))
-    return 0
-
-
-def cmd_doctor(args: argparse.Namespace) -> int:
-    print(json.dumps(capabilities(), ensure_ascii=True))
-    return 0
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="engine_export.py", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="command", required=True)
-    pk = sub.add_parser("package", help="write a new animation package (animation.json 3.0)",
-                        description="Package clean RGBA frames: PNG poster and atlas, optional WebM, packed MP4 and "
-                                    "mobile tiers, animation.json 3.0, animation-qa.json and provenance.json.")
-    add_package_arguments(pk)
-    add_progress_argument(pk)
-    pk.set_defaults(func=cmd_package)
-    vf = sub.add_parser("verify", help="decode every encoded file and compare it with the atlas",
-                        description="Decode the WebM, packed MP4 and tier files completely, compare them with the "
-                                    f"PNG atlas and write {VERIFY_FILE}; nothing is written when a gate fails.")
-    add_verify_arguments(vf)
-    add_progress_argument(vf)
-    vf.set_defaults(func=cmd_verify)
-    rv = sub.add_parser("review", help="record a review verdict in an existing package (no re-encode)",
-                        description="Record a review_verdict.v1 bound to the package's inputDigest or selection: "
-                                    "animation.json reviewStatus, the QA review check, animation-qa.json and "
-                                    f"provenance.json are rewritten together and {VERIFY_FILE} is re-bound; the "
-                                    "media files must be unchanged. fail_regenerate and stale verdicts are refused.")
-    rv.add_argument("--package", required=True, help="package directory holding animation.json")
-    rv.add_argument("--review", required=True, help="review_verdict.v1 JSON (status accepted or accept_with_mask)")
-    rv.set_defaults(func=cmd_review)
-    dr = sub.add_parser("doctor", help="print functional ffmpeg capabilities as JSON")
-    dr.set_defaults(func=cmd_doctor)
-    return parser
-
-
-def _run(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    args.progress = core_files.Progress("engine_export", getattr(args, "progress_file", None)) \
-        if args.command in ("package", "verify") else None
-    try:
-        return int(args.func(args))
-    except BaseException as error:
-        if args.progress is not None:
-            args.progress("error", None, None, str(error) or type(error).__name__)
-        raise
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Usage errors exit 2 (argparse), refused inputs and failed gates print ``error: ...`` and exit 1, and
-    anything unexpected prints ``error: internal error (...)`` and exits 1 (D26, D27; _cli_legacy.run_cli)."""
-    return _cli_legacy.run_cli(_run, argv, expected=CLI_ERRORS)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

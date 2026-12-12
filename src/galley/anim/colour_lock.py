@@ -1,50 +1,44 @@
-#!/usr/bin/env python3
-"""Colour lock: keep every design colour of a generated clip on the master still's colours (OKLab).
+"""颜色锁定：把视频每一帧里的设计颜色锁回原画的颜色（OKLab），压住帧间的颜色漂移。
 
-Image-to-video models drift colours from frame to frame: leather boots turn olive in one frame and
-maroon in the next, a moving hand picks up a pink tint from the key. The lock works on finished
-(or registered) straight-alpha RGBA frames and changes chroma (OKLab a, b) only, never lightness,
-so the HD shading is kept and nothing is posterised:
+图生视频模型会让颜色一帧一帧地漂：皮靴这一帧发橄榄绿、下一帧发酱红，动着的手染上背景色的粉。锁定作用在
+后期（或对位）之后的直通透明度 RGBA 帧上，只改色度（OKLab 的 a、b），不改亮度，所以 HD 的明暗保留、
+不会出现色阶断层：
 
-  1. Master colours by height: the master's solid interior is cut into five overlapping height
-     bands (feet to head) and each band gets its own OKLab k-means colours, so a boot pixel can
-     only match boot-height colours and a hand only colours found at hand height.
-  2. Matching: every visible pixel of a frame takes the nearest master colour of its own band and
-     the neighbouring bands; it is locked fully within 0.6 x MATCH of it, not at all beyond MATCH.
-     Its offset is its chroma minus that colour's chroma.
-  3. Local lock: each pixel's offset is averaged over the pixels matched to the same master colour
-     within 3% of the body height (normalized box filter) and that local drift is removed: a
-     whole boot that turned maroon comes back while the other boot, the leggings next to it and
-     the fine texture stay as they are.
-  4. Snap: pixels still within SNAP of their master colour are pulled part of the way to its
-     chroma (soft, at most SNAP_STRENGTH); farther pixels are left alone. The lock never adds
-     more than max(0.02, half the pixel's own chroma), so a grey never turns brown.
-  5. Temporal smoothing: a pixel whose source colour and opacity barely changed since the last
-     frame keeps half of the last output's chroma (no shimmer on still parts; moving parts are
-     never blended, so there is no ghosting). Cycles are warmed up from the last frame.
+1. 按高度分的原画颜色：原画的实心内部从脚到头切成五个互相重叠的高度带，每个带单独做 OKLab k-means，
+   这样靴子的像素只能匹配到靴子高度的颜色，手只能匹配到手那个高度的颜色。
+2. 匹配：每个可见像素取自己所在带和相邻带里最近的原画颜色；距离在 0.6 x MATCH 以内完全锁定，超过
+   MATCH 不锁。它的偏移是它的色度减去那个颜色的色度。
+3. 局部锁定：每个像素的偏移在身高 3% 的范围内、对匹配到同一原画颜色的像素求平均（归一化的盒式滤波），
+   再把这个局部漂移减掉：整只变成酱红的靴子回来了，另一只靴子、旁边的裤腿和细纹理不动。
+4. 吸附：仍在 SNAP 以内的像素向原画颜色的色度拉一部分（软的，最多 SNAP_STRENGTH）；更远的不动。锁定
+   增加的色度不超过 max(0.02, 像素自身色度的一半)，灰色不会被染成棕色。
+5. 时间平滑：源颜色和不透明度比上一帧几乎没变的像素，保留上一帧输出色度的一半（静止部分不闪；动着的
+   部分从不混合，所以没有拖影）。循环动作从最后一帧预热。
 
-measure() gives the before/after numbers: hue flips per frame pair (pixels of similar lightness
-whose chroma jumps by more than 0.03) and the per-region spread of the mean chroma across frames.
+``measure`` 给出锁定前后的数字：每对相邻帧的色相跳变数（亮度相近、色度跳了 0.03 以上的像素），以及
+每个颜色区域的平均色度在整段里的离散程度。``measure_folders`` 是对帧目录的同一个量法（上游命令行的
+``measure``）。``foreign_drift`` 是质检的颜色关卡。后期（``finish.run.finish_clip`` 的 ``colour_lock``）
+调 ``master_colours`` 和 ``lock_frames``。
 
-  python colour_lock.py measure --frames DIR [DIR ...] --master master.png [--loop]
-
-Library: master_colours(), lock_frames(), measure(). finish_frames.py --colour-lock calls it.
+上游：video2dsprite/scripts/colour_lock.py（agent-sprite-forge 0.7.0）。
 """
 from __future__ import annotations
 
-import argparse
-import json
-import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
-_HERE = Path(__file__).resolve().parent
-from galley.anim import _cli_legacy
 from galley.image import raster
 from galley.image.pixel import palette as fp
+
+type U8 = NDArray[np.uint8]
+type F64 = NDArray[np.float64]
+type I64 = NDArray[np.int64]
+type Mask = NDArray[np.bool_]
 
 TOOL_NAME = "colour_lock"
 TOOL_VERSION = raster.UPSTREAM_VERSION
@@ -77,12 +71,12 @@ METHOD = ("colour_lock v2: master colours = OKLab k-means, 12 per height band (5
 
 
 class ColourLockError(ValueError):
-    """A user-facing refusal."""
+    """输入不能用（原画不透明、帧尺寸不一致等）。"""
 
 
 # --------------------------------------------------------------------------- body bands
 
-def _rgba(image: Any) -> np.ndarray:
+def _rgba(image: Any) -> U8:
     if isinstance(image, (str, Path)):
         return np.asarray(raster.load_rgba(Path(image))[0], np.uint8)
     array = np.asarray(image)
@@ -93,8 +87,8 @@ def _rgba(image: Any) -> np.ndarray:
     return array.astype(np.uint8)
 
 
-def body_rows(alpha: np.ndarray) -> tuple[float, float] | None:
-    """(top, feet) rows of the solid body (alpha >= 128; rows with at least 2 px), or None when empty."""
+def body_rows(alpha: NDArray[Any]) -> tuple[float, float] | None:
+    """实心身体（透明度 >= 128，一行至少 2 像素）的（头顶行, 脚底行），空图返回 None。"""
     solid = np.asarray(alpha) >= 128
     counts = solid.sum(axis=1)
     rows = np.flatnonzero(counts >= 2)
@@ -105,32 +99,33 @@ def body_rows(alpha: np.ndarray) -> tuple[float, float] | None:
     return float(rows[0]), float(rows[-1] + 1)
 
 
-def height_map(shape: tuple[int, int], rows: tuple[float, float]) -> np.ndarray:
-    """Per pixel row: 0 at the feet line, 1 at the top of the body (clipped to -0.2..1.2)."""
+def height_map(shape: tuple[int, int], rows: tuple[float, float]) -> F64:
+    """每个像素的相对高度：脚底线是 0，头顶是 1（截到 -0.2..1.2）。"""
     top, feet = rows
     span = max(1.0, feet - top)
     y = np.arange(shape[0], dtype=np.float64) + 0.5
     return np.broadcast_to(np.clip((feet - y) / span, -0.2, 1.2)[:, None], shape)
 
 
-def _band_of(height: np.ndarray) -> np.ndarray:
+def _band_of(height: F64) -> I64:
     return np.clip(np.floor(height * BANDS), 0, BANDS - 1).astype(np.int64)
 
 
 @dataclass(frozen=True)
 class MasterColours:
-    """The master's design colours: OKLab centres and the height band each was learned in."""
+    """原画的设计颜色：OKLab 中心，以及每个颜色是在哪个高度带学到的。"""
 
-    lab: np.ndarray         # (K, 3)
-    band: np.ndarray        # (K,)
+    lab: F64         # (K, 3)
+    band: I64        # (K,)
 
     def __len__(self) -> int:
         return len(self.lab)
 
 
 def master_colours(master: Any, *, per_band: int = BAND_COLOURS, seed: int = 0) -> MasterColours:
-    """Learn the master's colours per height band from its solid interior (alpha >= 250, one px in from the
-    edge, so edge mixes with the backdrop do not count). An opaque master is refused: key it first."""
+    """按高度带从原画的实心内部（透明度 >= 250，再往里缩 1 像素，和背景混色的边不算）学颜色。
+
+    ``master`` 是 RGBA 数组或图片路径。完全不透明的原画（没抠图）、空图、实心像素太少时抛 ColourLockError。"""
     pixels = _rgba(master)
     alpha = pixels[..., 3]
     if (alpha == 255).all():
@@ -176,8 +171,7 @@ def _as_master(value: Any) -> MasterColours:
     return MasterColours(np.repeat(lab, BANDS, axis=0), np.tile(np.arange(BANDS), len(lab)))
 
 
-def _assign(lab: np.ndarray, band: np.ndarray, master: MasterColours, l_weight: float = L_WEIGHT
-            ) -> tuple[np.ndarray, np.ndarray]:
+def _assign(lab: F64, band: I64, master: MasterColours, l_weight: float = L_WEIGHT) -> tuple[I64, F64]:
     """Nearest master colour among the pixel's band and the neighbouring bands (lightness weighted)."""
     weights = np.array([l_weight, 1.0, 1.0])
     best = np.zeros(len(lab), np.int64)
@@ -195,7 +189,7 @@ def _assign(lab: np.ndarray, band: np.ndarray, master: MasterColours, l_weight: 
     return best, np.sqrt(best_d)
 
 
-def _box(values: np.ndarray, radius: int) -> np.ndarray:
+def _box(values: F64, radius: int) -> F64:
     """Separable box sum over (2r+1)^2 windows with zero padding (numpy only)."""
     if radius <= 0:
         return values
@@ -215,8 +209,8 @@ def _box(values: np.ndarray, radius: int) -> np.ndarray:
 REGION_PRIOR = 2.0          # px of zero offset mixed into every local average (few matched px: little change)
 
 
-def _region_offsets(shape: tuple[int, int], visible: np.ndarray, index: np.ndarray, membership: np.ndarray,
-                    offset: np.ndarray, radius: int) -> np.ndarray:
+def _region_offsets(shape: tuple[int, int], visible: Mask, index: I64, membership: F64,
+                    offset: F64, radius: int) -> F64:
     """The local mean chroma offset of every visible pixel among the pixels matched to the same master
     colour within ``radius`` px (normalized box filter per colour, so a boot's drift is averaged over that
     boot only, never with the neighbouring bracer or leggings)."""
@@ -239,7 +233,7 @@ def _region_offsets(shape: tuple[int, int], visible: np.ndarray, index: np.ndarr
     return smooth
 
 
-def _lock_one(frame: np.ndarray, master: MasterColours, strength: float) -> tuple[np.ndarray, dict[str, Any]]:
+def _lock_one(frame: U8, master: MasterColours, strength: float) -> tuple[F64, dict[str, Any]]:
     """Local lock and snap of one frame; returns OKLab (H, W, 3) and the frame's numbers."""
     lab = fp.to_oklab(frame[..., :3]).astype(np.float64)
     alpha = frame[..., 3]
@@ -255,7 +249,7 @@ def _lock_one(frame: np.ndarray, master: MasterColours, strength: float) -> tupl
     membership = own * (alpha[visible] >= 128)                       # solid pixels measure the drift
     offset = points[:, 1:] - master.lab[index, 1:]
     smooth = _region_offsets(alpha.shape, visible, index, membership, offset,
-                             max(1, int(round(SMOOTH * (rows[1] - rows[0])))))
+                             max(1, round(SMOOTH * (rows[1] - rows[0]))))
     shifted = points.copy()
     shifted[:, 1:] -= strength * own[:, None] * smooth
     weights = np.array([L_WEIGHT, 1.0, 1.0])
@@ -274,12 +268,13 @@ def _lock_one(frame: np.ndarray, master: MasterColours, strength: float) -> tupl
     return lab, stats
 
 
-def lock_frames(frames: Sequence[np.ndarray], master: Any, *, strength: float = 1.0, loop: bool = False,
-                temporal: bool = True) -> tuple[list[np.ndarray], dict[str, Any]]:
-    """Lock straight-alpha RGBA frames (one canvas) to the master colours; alpha and lightness never change.
+def lock_frames(frames: Sequence[U8], master: Any, *, strength: float = 1.0, loop: bool = False,
+                temporal: bool = True) -> tuple[list[U8], dict[str, Any]]:
+    """把直通透明度的 RGBA 帧（同一画布）锁到原画颜色上；透明度和亮度从不改变。
 
-    ``master`` is master_colours() (or plain OKLab centres). ``loop``: a cycle, so frame 0's temporal
-    smoothing is seeded from the last frame."""
+    ``master`` 是 ``master_colours`` 的结果（或一组 OKLab 中心）。``strength`` 0..1。``loop`` 表示循环动作，
+    第 0 帧的时间平滑从最后一帧预热。返回锁定后的帧和统计（``frames``、``meanShift``、``maxShift``、
+    ``temporalHeldPx`` 等）。"""
     master = _as_master(master)
     if not frames:
         return [], {"frames": 0}
@@ -311,12 +306,12 @@ def lock_frames(frames: Sequence[np.ndarray], master: Any, *, strength: float = 
                     held += int(still.sum())
             previous = (index, locked[index])
     out = []
-    for frame, lab in zip(frames, locked):
+    for frame, lab in zip(frames, locked, strict=True):
         result = np.array(frame, np.uint8, copy=True)
         visible = result[..., 3] > 0
         result[..., :3][visible] = fp.from_oklab(lab[visible])
         out.append(result)
-    stats = {"frames": len(frames), "masterColours": int(len(master)), "strength": float(strength),
+    stats = {"frames": len(frames), "masterColours": len(master), "strength": float(strength),
              "meanShift": round(float(np.mean([item["meanShift"] for item in per_frame])), 5),
              "maxShift": round(float(max(item["maxShift"] for item in per_frame)), 5),
              "temporalHeldPx": held, "temporal": bool(temporal)}
@@ -325,21 +320,19 @@ def lock_frames(frames: Sequence[np.ndarray], master: Any, *, strength: float = 
 
 # --------------------------------------------------------------------------- measurement
 
-def measure(frames: Sequence[np.ndarray], master: Any, *, loop: bool = False,
+def measure(frames: Sequence[U8], master: Any, *, loop: bool = False,
             min_share: float = 0.005) -> dict[str, Any]:
-    """Colour flicker of RGBA frames against the master colours.
+    """RGBA 帧对原画颜色的颜色闪烁。
 
-    ``hueFlipsPerPair``: pixels solid (alpha >= 128) in both frames of a consecutive pair whose OKLab
-    lightness moved less than FLIP_L while their chroma (a, b) moved more than FLIP_AB.
-    ``regionSpread``: per master colour region (pixels matched to it within MEASURE_MATCH) holding at least
-    ``min_share`` of the solid pixels in at least half the frames, the RMS distance of the region's
-    per-frame mean chroma from its mean over the clip; the mean, the worst value and the worst regions
-    are reported. ``foreignShare``: mean share of solid pixels farther than 2 x MEASURE_MATCH from every master
-    colour of their band (bleed, tints and colours the design does not have)."""
+    ``hueFlipsPerPair``：相邻两帧里都实心（透明度 >= 128）、OKLab 亮度变化小于 FLIP_L 而色度（a, b）变化
+    大于 FLIP_AB 的像素数，按帧对平均。``regionSpread*``：每个原画颜色区域（在 MEASURE_MATCH 以内匹配到它的
+    像素），在至少一半的帧里占实心像素 ``min_share`` 以上的，算它每帧平均色度到整段平均值的均方根距离；
+    给出平均、最大和最差的几个区域。``foreignShare``：离所在带的每个原画颜色都超过 2 x MEASURE_MATCH 的
+    实心像素的平均占比（渗色、染色、设计里没有的颜色）。"""
     master = _as_master(master)
     labs, solids, regions = [], [], []
-    for frame in frames:
-        frame = np.asarray(frame)
+    for item in frames:
+        frame = np.asarray(item)
         lab = fp.to_oklab(frame[..., :3]).astype(np.float64)
         solid = frame[..., 3] >= 128
         index = np.full(solid.shape, -1, np.int64)
@@ -365,7 +358,7 @@ def measure(frames: Sequence[np.ndarray], master: Any, *, loop: bool = False,
     means = np.full((len(frames), k, 2), np.nan)
     shares = np.zeros((len(frames), k))
     foreign = []
-    for f, ((index, distance), lab, solid) in enumerate(zip(regions, labs, solids)):
+    for f, ((index, distance), lab, solid) in enumerate(zip(regions, labs, solids, strict=True)):
         total = max(1, int(solid.sum()))
         member = solid & (distance < MEASURE_MATCH)
         foreign.append(float((solid & (distance >= 2 * MEASURE_MATCH)).sum()) / total)
@@ -398,14 +391,13 @@ FOREIGN_ALPHA = 160         # foreign_drift(): solid pixels (alpha >= 160) only;
 DRIFT_MIN_SHARE = 0.02      # foreign_drift(): regions under 2% of the solid pixels do not count for the drift
 
 
-def foreign_drift(frame: np.ndarray, master: Any) -> dict[str, float]:
-    """Colour bleed and drift of one RGBA frame against the master colours (the QC colour gate).
+def foreign_drift(frame: U8, master: Any) -> dict[str, float]:
+    """一帧 RGBA 对原画颜色的渗色和漂移（质检的颜色关卡）。
 
-    ``foreign``: share of solid pixels whose hue no master colour at that height has: chroma above
-    FOREIGN_CHROMA and at least FOREIGN_AB in (a, b) from every master colour of the pixel's band and the
-    neighbouring bands (purple or green bleed on boots, a pink hand, a cyan blade); lightness is ignored, so
-    shading never counts. ``drift``: the largest mean chroma offset of a master colour region holding at least
-    DRIFT_MIN_SHARE of the solid pixels (a whole part shifted, which lock_frames undoes)."""
+    ``foreign``：色相在那个高度上没有任何原画颜色有的实心像素占比：色度大于 FOREIGN_CHROMA，且在（a, b）上
+    离所在带和相邻带的每个原画颜色都至少 FOREIGN_AB（靴子上渗的紫或绿、发粉的手、发青的刀刃）；不看亮度，
+    所以明暗不算。``drift``：占实心像素 DRIFT_MIN_SHARE 以上的原画颜色区域里，最大的平均色度偏移（一整块
+    部件偏了色，这是 ``lock_frames`` 能纠正的）。"""
     master = _as_master(master)
     frame = np.asarray(frame)
     solid = frame[..., 3] >= FOREIGN_ALPHA
@@ -437,9 +429,13 @@ def foreign_drift(frame: np.ndarray, master: Any) -> dict[str, float]:
     return {"foreign": round(foreign, 5), "drift": round(drift, 5)}
 
 
-# --------------------------------------------------------------------------- CLI
 
-def _frames_of(folder: Path) -> list[np.ndarray]:
+
+# --------------------------------------------------------------------------- frame folders
+
+def load_frames(folder: Path) -> list[U8]:
+    """一个帧目录（后期或对位的输出目录取它的 frames/）里的 PNG，按文件名排序，读成 RGBA 数组。"""
+    folder = Path(folder)
     if (folder / "frames").is_dir():
         folder = folder / "frames"
     files = sorted(path for path in folder.glob("*.png") if path.is_file())
@@ -448,35 +444,15 @@ def _frames_of(folder: Path) -> list[np.ndarray]:
     return [np.asarray(raster.load_rgba(path)[0], np.uint8) for path in files]
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="colour_lock.py", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="command", required=True)
-    measure_parser = sub.add_parser("measure", help="colour flicker of frame folders against the master colours",
-                                    description="Hue flips per frame pair and per-region chroma spread of each "
-                                                "frame folder against the master's colours.")
-    measure_parser.add_argument("--frames", nargs="+", required=True, help="frame folders (finish or register output)")
-    measure_parser.add_argument("--master", required=True, help="the keyed master still (RGBA PNG)")
-    measure_parser.add_argument("--loop", action="store_true", help="count the last-to-first pair (a cycle)")
-    return parser
+def measure_folders(frames: Sequence[Path], master: Path, *, loop: bool = False) -> dict[str, Any]:
+    """几个帧目录各自对原画颜色的颜色闪烁（上游命令行的 ``measure``）。
 
-
-def _run(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    master = master_colours(Path(args.master))
-    result = {"tool": {"name": TOOL_NAME, "version": TOOL_VERSION}, "master": Path(args.master).name,
-              "masterColours": int(len(master)), "sets": []}
-    for folder in args.frames:
-        result["sets"].append({"frames": Path(folder).name, **measure(_frames_of(Path(folder)), master,
-                                                                         loop=args.loop)})
-    print(json.dumps(result, ensure_ascii=True))
-    return 0
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Usage errors exit 2; refused input exits 1 with error: ... (_cli_legacy.run_cli)."""
-    return _cli_legacy.run_cli(_run, argv)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    ``master`` 是抠好的原画（RGBA PNG）。返回 ``{"tool", "master", "masterColours", "sets"}``，``sets`` 里每个
+    目录一项：目录名加上 ``measure`` 的结果。``loop`` 时把最后一帧到第一帧也算一对。"""
+    colours = master_colours(Path(master))
+    result: dict[str, Any] = {"tool": {"name": TOOL_NAME, "version": TOOL_VERSION}, "master": Path(master).name,
+                              "masterColours": len(colours), "sets": []}
+    for folder in frames:
+        result["sets"].append({"frames": Path(folder).name, **measure(load_frames(Path(folder)), colours,
+                                                                      loop=loop)})
+    return result

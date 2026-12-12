@@ -16,7 +16,9 @@ import pytest
 from numpy.typing import NDArray
 from PIL import Image
 
-from galley.anim.finish import frames as ff
+from galley.anim.finish import common as fc
+from galley.anim.finish import hibit as fhb
+from galley.anim.finish.run import finish_clip
 from galley.image.pixel import hibit as fh
 from galley.image.pixel import palette as fp
 
@@ -184,10 +186,10 @@ def test_pixelize_rgba_outline_modes() -> None:
 # --------------------------------------------------------------------------- finish_clip hibit
 
 def test_hibit_finish_is_palette_exact_binary_with_an_image_outline(clip: Path, tmp_path: Path) -> None:
-    summary = ff.finish_clip(clip, tmp_path / "hibit", mode="hibit", target_height=40)
+    summary = finish_clip(clip, tmp_path / "hibit", mode="hibit", target_height=40)
     assert summary["mode"] == "hibit" and summary["qa"]["alphaBinary"] is True
-    pal = fp.read_palette(tmp_path / "hibit" / ff.PALETTE_FILE)
-    assert "outline" in pal.names and len(pal) <= ff.HIBIT_COLORS + 1
+    pal = fp.read_palette(tmp_path / "hibit" / fc.PALETTE_FILE)
+    assert "outline" in pal.names and len(pal) <= fhb.HIBIT_COLORS + 1
     outline = tuple(int(v) for v in pal.rgb[pal.names.index("outline")])
     assert outline != STUDIO_ORANGE and summary["qa"]["outlineColor"] == fh.hex_of(outline)
     allowed = {tuple(c) for c in pal.rgb.tolist()}
@@ -203,49 +205,49 @@ def test_hibit_finish_is_palette_exact_binary_with_an_image_outline(clip: Path, 
     eye_like = {c for frame in frames for c in colours_of(frame)
                 if c != outline and sum(abs(a - b) for a, b in zip(c, EYE, strict=True)) < 60}
     assert eye_like, "the 1-2 px dark eye must survive the majority vote and the lone-pixel cleanup"
-    document = json.loads((tmp_path / "hibit" / ff.FINISH_FILE).read_text(encoding="utf-8"))
-    assert document["hibit"]["supersample"] == 8 and document["hibit"]["coverage"] == ff.HIBIT_COVERAGE
+    document = json.loads((tmp_path / "hibit" / fc.FINISH_FILE).read_text(encoding="utf-8"))
+    assert document["hibit"]["supersample"] == 8 and document["hibit"]["coverage"] == fhb.HIBIT_COVERAGE
     assert document["engine"]["sampling"] == "nearest" and document["engine"]["pixelArt"] is True
     assert document["palette"]["outlineColor"] == fh.hex_of(outline)
     assert document["qa"]["method"].startswith("finish_frames hibit v1")
 
 
 def test_hibit_second_clip_reuses_the_palette_and_a_fixed_outline_colour(clip: Path, tmp_path: Path) -> None:
-    ff.finish_clip(clip, tmp_path / "first", mode="hibit", target_height=40)
-    first = fp.read_palette(tmp_path / "first" / ff.PALETTE_FILE)
-    again = ff.finish_clip(clip, tmp_path / "again", mode="hibit", target_height=40,
-                           palette=tmp_path / "first" / ff.PALETTE_FILE)
-    assert again["palette"].endswith(ff.PALETTE_FILE) and not (tmp_path / "again" / ff.PALETTE_FILE).exists()
+    finish_clip(clip, tmp_path / "first", mode="hibit", target_height=40)
+    first = fp.read_palette(tmp_path / "first" / fc.PALETTE_FILE)
+    again = finish_clip(clip, tmp_path / "again", mode="hibit", target_height=40,
+                        palette=tmp_path / "first" / fc.PALETTE_FILE)
+    assert again["palette"].endswith(fc.PALETTE_FILE) and not (tmp_path / "again" / fc.PALETTE_FILE).exists()
     assert again["qa"]["outlineColor"] == fh.hex_of(first.rgb[first.names.index("outline")])
-    fixed = ff.finish_clip(clip, tmp_path / "fixed", mode="hibit", target_height=40, outline="#123456", colors=8)
+    fixed = finish_clip(clip, tmp_path / "fixed", mode="hibit", target_height=40, outline="#123456", colors=8)
     assert fixed["qa"]["outlineColor"] == "#123456" and fixed["paletteColors"] <= 9
-    none = ff.finish_clip(clip, tmp_path / "none", mode="hibit", target_height=40, outline="none")
+    none = finish_clip(clip, tmp_path / "none", mode="hibit", target_height=40, outline="none")
     assert none["qa"]["outlinePx"] == 0
-    with pytest.raises(ff.FinishError, match="outline colour is"):
-        ff.finish_clip(clip, tmp_path / "clash", mode="hibit", target_height=40, outline="#123456",
-                       palette=tmp_path / "first" / ff.PALETTE_FILE)
+    with pytest.raises(fc.FinishError, match="outline colour is"):
+        finish_clip(clip, tmp_path / "clash", mode="hibit", target_height=40, outline="#123456",
+                    palette=tmp_path / "first" / fc.PALETTE_FILE)
 
 
 def test_hibit_refuses_pixel_options_and_hd_refuses_coverage(clip: Path, tmp_path: Path) -> None:
     options: list[dict[str, Any]] = [{"downscale": "box"}, {"contrast": 1.2}, {"shade_gap": 0.04},
                                         {"colour_lock": "rest"}, {"reserve": ["#ff0000"]}]
     for option in options:
-        with pytest.raises(ff.FinishError, match="pixel finish"):
-            ff.finish_clip(clip, tmp_path / "bad", mode="hibit", target_height=40, **option)
-    with pytest.raises(ff.FinishError, match="hibit outline"):
-        ff.finish_clip(clip, tmp_path / "bad", mode="hibit", target_height=40, outline="orange-ish")
-    with pytest.raises(ff.FinishError, match="coverage"):
-        ff.finish_clip(clip, tmp_path / "bad", mode="hibit", target_height=40, coverage=1.5)
-    with pytest.raises(ff.FinishError, match="pixel finish"):
-        ff.finish_clip(clip, tmp_path / "bad", target_height=40, coverage=0.5)
-    with pytest.raises(ff.FinishError, match="hibit finish"):
-        ff.finish_clip(clip, tmp_path / "bad", mode="pixel", target_height=40, coverage=0.5)
+        with pytest.raises(fc.FinishError, match="pixel finish"):
+            finish_clip(clip, tmp_path / "bad", mode="hibit", target_height=40, **option)
+    with pytest.raises(fc.FinishError, match="hibit outline"):
+        finish_clip(clip, tmp_path / "bad", mode="hibit", target_height=40, outline="orange-ish")
+    with pytest.raises(fc.FinishError, match="coverage"):
+        finish_clip(clip, tmp_path / "bad", mode="hibit", target_height=40, coverage=1.5)
+    with pytest.raises(fc.FinishError, match="pixel finish"):
+        finish_clip(clip, tmp_path / "bad", target_height=40, coverage=0.5)
+    with pytest.raises(fc.FinishError, match="hibit finish"):
+        finish_clip(clip, tmp_path / "bad", mode="pixel", target_height=40, coverage=0.5)
     assert not (tmp_path / "bad").exists()
 
 
 def test_hibit_indexed_sheet_with_coverage(clip: Path, tmp_path: Path) -> None:
     """上游经命令行跑的那条（``hibit --outline auto --coverage 0.5 --indexed-sheet``），改成直接调库函数。"""
-    summary = ff.finish_clip(clip, tmp_path / "sheet", mode="hibit", target_height=36, outline="auto",
-                             coverage=0.5, indexed_sheet=True)
+    summary = finish_clip(clip, tmp_path / "sheet", mode="hibit", target_height=36, outline="auto",
+                          coverage=0.5, indexed_sheet=True)
     assert summary["mode"] == "hibit" and summary["indexedSheet"]
-    assert (tmp_path / "sheet" / ff.SHEET_FILE).is_file()
+    assert (tmp_path / "sheet" / fc.SHEET_FILE).is_file()

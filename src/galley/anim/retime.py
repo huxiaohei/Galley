@@ -1,53 +1,50 @@
-#!/usr/bin/env python3
-"""Retime selected source frames into a playback timeline (forge-frame-selection/v2).
+"""调节奏：把选好的源帧排成一条播放时间线，写成 forge-frame-selection/v2 帧选择。
 
-Choose the played source frames with exactly one of:
-  --selection FILE     a v1/v2 frame selection (for example from gait_loop select)
-  --spans SPEC         comma list: a:b (end exclusive), a:b:step (negative step reverses),
-                       k (one frame) or k*n (frame k held n times)
-  --range A:B          [A, B) evenly sampled to --max-frames N (default: every frame)
-  --map S/P@MS/E       three-key time map: source position S at 0 ms, P at MS ms (the
-                       impact), E at the end; positions are 0-based frames, or seconds with
-                       an 's' suffix. Needs --duration; samples at --output-fps.
+用 `RetimeOptions` 选播放哪些源帧（四选一）：
+  selection   一份 v1/v2 帧选择（例如挑循环的结果）
+  spans       逗号分隔：a:b（不含 b）、a:b:step（step 为负时倒放）、k（一帧）、k*n（第 k 帧定格 n 次）
+  frame_range [A, B)，按 max_frames 均匀取样（默认全取）
+  time_map    三点时间映射 S/P@MS/E：源位置 S 在 0 毫秒、P 在 MS 毫秒（打击点）、E 在结尾；位置是从 0 数
+              的帧号，带 s 后缀时是秒。要配 duration，按 output_fps 取样。
 
-Timing (integer ms that sum exactly): source timing by default, or --duration MS,
---ticks N|t1,t2,... (60 Hz rows; writes in/hit/end events), or --stride and --speed for
-walks (cadence = 1000 x stride / speed per cycle). --impact-source and --hold-source put
-impactMs/holdMs on the output frame nearest that source frame. Walks never ping-pong and
-strikes never recover by playing frames backwards. A contact frame is suggested for gaits
-(widest ground contact) and actions (largest reach). Output stays
-'selected-needs-visual-review'.
+时长（整数毫秒，总和精确）：默认按源帧率；或 duration 毫秒；或 ticks（60 Hz 的行，写 in/hit/end 事件）；
+或 stride 和 speed 给走路定节奏（每个循环的时长 = 1000 x stride / speed）。impact_source、hold_source
+把 impactMs、holdMs 放在源帧最接近的输出帧上。走路从不往返，出招的收招从不倒放。步态（最宽的着地）
+和动作（伸得最远）会建议一个接触帧。结果的状态是 'selected-needs-visual-review'。
 
---auto-oneshot (with --range A:B and --duration MS) retimes a one-shot that the generator
-played in slow motion: the motion energy (mean premultiplied change between frames) finds
-the onset, the moving spans and the settle (the pose back near the first frame); static
-holds inside the action keep their first 2 frames and their last; then --key NAME=SRC@F[+HOLDms] pins
-source frame SRC to fraction F of the duration (hit=31@0.4+60: the strike lands at 40%
-and is held 60 ms, a hit-stop; takeoff=34@0.22 land=73@0.72 for jumps), the spans between
-keys are compressed evenly and sampled on the --output-fps grid (default the source fps;
-12.5 or 25/2 for 80 ms frames). Equal neighbours merge into one longer frame. Events: in,
-hit (a key named hit), custom:<key> for the other keys, --event-source NAME=SRC mapped
-through the same warp (cancel=80), and end.
+auto_oneshot（配 frame_range 和 duration）给生成器放成慢动作的单次动作重新定节奏：运动能量（相邻帧预乘
+画面的平均变化）找出起动、动的几段和收住（姿势回到接近第一帧）；动作中间静止的定格只留头 2 帧和最后
+一帧；再用 keys 的 NAME=SRC@F[+HOLDms] 把源帧 SRC 钉在总时长的 F 处（hit=31@0.4+60：打击落在 40%，
+定住 60 毫秒，也就是顿帧；跳跃用 takeoff=34@0.22 land=73@0.72），关键帧之间均匀压缩，按 output_fps 的
+网格取样（默认源帧率；12.5 或 25/2 是 80 毫秒一帧）。相邻相同的帧合成一个更长的帧。事件：in、hit（名叫
+hit 的关键帧）、其他关键帧的 custom:<名字>、event_sources 的 NAME=SRC 经同样的时间扭曲映射（cancel=80），
+以及 end。
+
+注意 ``fps`` 是这些帧的源帧率（视频是 30 就给 30）。
+
+上游：video2dsprite/scripts/retime.py（agent-sprite-forge 0.7.0）。
 """
 from __future__ import annotations
 
-import argparse
 import bisect
-import json
+import itertools
 import math
 import re
-import sys
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
-_HERE = Path(__file__).resolve().parent
-from galley.core import files
-from galley.anim import _cli_legacy
-from galley.image import raster
 from galley.anim import loop as gait_loop
+from galley.core import files
+from galley.image import raster
+
+type Json = dict[str, Any]
+type Array = npt.NDArray[Any]
 
 RETIME_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 GAIT_KINDS = ("gait", "walk", "run")
@@ -60,7 +57,8 @@ EVENT_NAMES = ("in", "tell", "hit", "active_end", "cancel", "chain", "impact", "
 TICK_HZ = 60
 _MAP = re.compile(r"^\s*([0-9.]+s?)\s*/\s*([0-9.]+s?)\s*@\s*([0-9]+)\s*/\s*([0-9.]+s?)\s*$")
 _EVENT = re.compile(r"^\s*([A-Za-z_]+|custom:\S+)\s*@\s*([0-9]+)(t?)\s*$")
-_KEY = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*([0-9]+)\s*@\s*([0-9]*\.?[0-9]+)\s*(?:\+\s*([0-9]+)\s*(?:ms)?)?\s*$")
+_KEY = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*([0-9]+)\s*@\s*([0-9]*\.?[0-9]+)"
+                  r"\s*(?:\+\s*([0-9]+)\s*(?:ms)?)?\s*$")
 _EVENT_SOURCE = re.compile(r"^\s*([A-Za-z_]+|custom:\S+)\s*=\s*([0-9]+)\s*$")
 AUTO_FLOOR = 0.15           # auto-oneshot: a step (mean |change| 0-255) below this is still, whatever the clip ...
 AUTO_ACTIVE = 0.20          # ... and below this share of the clip's 90th-percentile step
@@ -71,10 +69,10 @@ AUTO_HOLD_KEEP = 2          # source frames kept of every static hold inside the
 # --------------------------------------------------------------------------- frame choice
 
 def parse_spans(text: str, count: int) -> list[int]:
-    """Exact source indices from a spans string (see the module help)."""
+    """把 spans 字符串（a:b、a:b:step、k、k*n，逗号分隔）展开成精确的源帧号列表；越界或写法不对时抛 ValueError。"""
     indices: list[int] = []
-    for item in str(text).split(","):
-        item = item.strip()
+    for raw in str(text).split(","):
+        item = raw.strip()
         try:
             if not item:
                 raise ValueError
@@ -104,7 +102,7 @@ def parse_spans(text: str, count: int) -> list[int]:
 
 
 def sample_range(start: int, end: int, count: int | None) -> list[int]:
-    """[start, end) evenly sampled to ``count`` frames, first and last frame included."""
+    """[start, end) 均匀取样成 ``count`` 帧，首尾都包含；``count`` 为 None 或不少于帧数时全取。"""
     frames = end - start
     if count is None or count >= frames:
         return list(range(start, end))
@@ -123,13 +121,12 @@ def _map_position(token: str, fps: Fraction) -> Fraction:
         raise ValueError(f"--map key {token!r} must be a number of frames, or seconds with an s suffix") from None
 
 
-def three_key_map(text: str, duration: int, output_fps: Fraction, fps: Fraction, count: int) -> tuple[list[int], int, dict]:
-    """Source indices of a three-key time map and the output frame of the impact.
+def three_key_map(text: str, duration: int, output_fps: Fraction, fps: Fraction,
+                  count: int) -> tuple[list[int], int, Json]:
+    """三点时间映射的源帧号列表和打击点所在的输出帧。
 
-    Output frame k starts at frame_durations(duration, n) edge k; the impact frame is the
-    one whose start is nearest MS, and it shows the source position P. Positions between
-    the keys are linear in output frames, rounded half up to source frames.
-    """
+    输出第 k 帧从 frame_durations(duration, n) 的第 k 个边界开始；打击帧是开始时间最接近 MS 的那帧，
+    显示源位置 P。关键点之间按输出帧线性插值，一半往上进到源帧。"""
     match = _MAP.match(str(text))
     if not match:
         raise ValueError("--map must be START/PEAK@MS/END, e.g. 16/40@350/138 or 0.65s/1.65s@350/5.75s")
@@ -167,7 +164,7 @@ def scaled_edges(weights: Sequence[int], total: int) -> list[int]:
 
 
 def durations_from_edges(edges: Sequence[int], unit: str) -> list[int]:
-    durations = [b - a for a, b in zip(edges, edges[1:])]
+    durations = [b - a for a, b in itertools.pairwise(edges)]
     if any(d < 1 for d in durations):
         raise ValueError(f"{len(durations)} frames cannot each get at least one {unit} from that total")
     return durations
@@ -177,7 +174,7 @@ def tick_durations(ticks: Sequence[int], hz: int) -> tuple[list[int], list[int]]
     """Integer ms per frame from per-frame ticks on the ``hz`` grid, and the tick edges."""
     edges = np.concatenate([[0], np.cumsum(ticks)]).astype(int).tolist()
     ms = [(2 * t * 1000 + hz) // (2 * hz) for t in edges]
-    return [b - a for a, b in zip(ms, ms[1:])], edges
+    return [b - a for a, b in itertools.pairwise(ms)], edges
 
 
 def parse_ticks(text: str, frames: int, weights: Sequence[int]) -> list[int]:
@@ -197,7 +194,7 @@ def parse_ticks(text: str, frames: int, weights: Sequence[int]) -> list[int]:
 
 
 def frame_starts(durations: Sequence[int]) -> list[int]:
-    return np.concatenate([[0], np.cumsum(durations)]).astype(int).tolist()
+    return [0, *itertools.accumulate(int(value) for value in durations)]
 
 
 def nearest_position(indices: Sequence[int], source: int, flag: str) -> int:
@@ -210,7 +207,7 @@ def nearest_position(indices: Sequence[int], source: int, flag: str) -> int:
 # --------------------------------------------------------------------------- policy rules
 
 def check_policy(kind: str, policy: str, indices: Sequence[int], impact: int | None) -> list[str]:
-    """Raise for the two loop rules; return the rules that were applied."""
+    """检查两条循环规则（走路不往返、只往前播；出招收招不倒放），违反时抛 ValueError，否则返回用到的规则。"""
     backwards = [p for p in range(len(indices) - 1) if indices[p + 1] < indices[p]]
     if kind in GAIT_KINDS:
         if policy == "pingpong":
@@ -237,7 +234,7 @@ def check_policy(kind: str, policy: str, indices: Sequence[int], impact: int | N
 
 # --------------------------------------------------------------------------- events and contact
 
-def parse_event(text: str, tick_mode: bool) -> dict:
+def parse_event(text: str, tick_mode: bool) -> Json:
     """NAME@MS, or NAME@Nt (ticks) in tick mode."""
     match = _EVENT.match(str(text))
     if not match:
@@ -252,7 +249,7 @@ def parse_event(text: str, tick_mode: bool) -> dict:
     return {"name": name, "atMs": value}
 
 
-def place_event(event: dict, starts: Sequence[int], tick_edges: Sequence[int] | None, hz: int) -> dict:
+def place_event(event: Json, starts: Sequence[int], tick_edges: Sequence[int] | None, hz: int) -> Json:
     """Resolve an event to atMs (snapped to the tick grid in tick mode), its tick and its frame."""
     total = starts[-1]
     if tick_edges is not None:
@@ -272,9 +269,9 @@ def _frame_at(edges: Sequence[int], value: int) -> int:
     return min(len(edges) - 2, bisect.bisect_right(edges, value) - 1)
 
 
-def suggest_contact(clip: gait_loop.Clip, kind: str, indices: Sequence[int], starts: Sequence[int]) -> dict | None:
-    """Gait: the widest ground contact (legs spread, the contact pose). Actions: the largest
-    reach beyond the first selected pose (the strike or recoil extreme). None otherwise."""
+def suggest_contact(clip: gait_loop.Clip, kind: str, indices: Sequence[int], starts: Sequence[int]) -> Json | None:
+    """建议的接触帧。步态：着地最宽（两腿张开的接触姿势）；动作：比第一帧伸得最远（出招或后仰的极点）。
+    其余种类返回 None。"""
     if kind in AMBIENT_KINDS or kind == "fx":
         return None
     distinct = list(dict.fromkeys(indices))
@@ -310,9 +307,8 @@ def suggest_contact(clip: gait_loop.Clip, kind: str, indices: Sequence[int], sta
 # --------------------------------------------------------------------------- automatic one-shot retiming
 
 def tick_grid(rate: Fraction) -> tuple[int, int]:
-    """(tick Hz, ticks per frame) of an output frame rate: the 60 Hz grid when a frame is a whole number
-    of 60 Hz ticks (12, 15, 20, 30, 60 fps), else the rate's own fraction (24 fps: 24 Hz x 1; 12.5 fps:
-    25 Hz x 2, which is exactly 80 ms)."""
+    """输出帧率对应的（tick 频率, 每帧几个 tick）：一帧正好是整数个 60 Hz tick 时（12、15、20、30、60 fps）用
+    60 Hz，否则用帧率自己的分数（24 fps：24 Hz x 1；12.5 fps：25 Hz x 2，正好 80 毫秒）。"""
     rate = Fraction(rate)
     if rate <= 0:
         raise ValueError("the output frame rate must be positive")
@@ -322,8 +318,8 @@ def tick_grid(rate: Fraction) -> tuple[int, int]:
     return int(rate.numerator), int(rate.denominator)
 
 
-def parse_key(text: str) -> dict:
-    """NAME=SRC@FRACTION[+HOLDms] -> {name, source, at, holdMs}."""
+def parse_key(text: str) -> Json:
+    """解析关键帧 ``NAME=SRC@FRACTION[+HOLDms]`` -> {name, source, at, holdMs}；比例必须在 0 和 1 之间（不含）。"""
     match = _KEY.match(str(text))
     if not match:
         raise ValueError(f"--key must be NAME=SOURCE@FRACTION[+HOLDms], such as hit=31@0.4+60; got {text!r}")
@@ -344,10 +340,9 @@ def parse_event_source(text: str) -> tuple[str, int]:
     return name, int(match.group(2))
 
 
-def motion_profile(clip: gait_loop.Clip, start: int, end: int) -> dict:
-    """Motion energy of [start, end): ``steps[i]`` is the mean absolute change (0-255, premultiplied RGBA on
-    the clip's reduced copies, cropped to the frames' union) into frame start+i (steps[0] = 0), ``pose[i]``
-    the same against frame ``start``."""
+def motion_profile(clip: gait_loop.Clip, start: int, end: int) -> Json:
+    """[start, end) 的运动能量：``steps[i]`` 是进入第 start+i 帧时的平均绝对变化（0-255，在缩小的预乘 RGBA
+    副本上、裁到这些帧的并集，steps[0] = 0），``pose[i]`` 是同样的量但和第 start 帧比。"""
     if clip.reduced is None:
         raise ValueError("motion_profile needs load_clip(..., keep_reduced=True)")
     f = clip.reduction
@@ -366,14 +361,12 @@ def motion_profile(clip: gait_loop.Clip, start: int, end: int) -> dict:
     return {"steps": steps, "pose": pose}
 
 
-def detect_phases(steps: np.ndarray, pose: np.ndarray) -> dict:
-    """Onset, settle and static holds (all relative to the range start) from the motion energy.
+def detect_phases(steps: Array, pose: Array) -> Json:
+    """从运动能量找起动、收住和静止的定格（都相对区间开头）。
 
-    A frame moves when the mean of its step and its neighbours' is at least max(AUTO_FLOOR, AUTO_ACTIVE x
-    the 90th-percentile step). The onset is the first moving frame; the settle is the later of the last
-    moving frame and the first frame from which the pose stays within AUTO_SETTLE of its largest excursion
-    (back at rest). Holds are the runs of still frames between the onset and the settle (a held strike or
-    hunch: the generator's slow drift and its duplicated frames stay under the moving threshold)."""
+    某帧"在动"：它和左右邻居的平均步长不低于 max(AUTO_FLOOR, AUTO_ACTIVE x 第 90 百分位步长)。起动是第一个在动的帧；
+    收住是"最后一个在动的帧"和"姿势从此一直在最大偏离的 AUTO_SETTLE 以内（回到静止）的第一帧"里较晚的那个。
+    定格是起动到收住之间连续不动的段（定住的出招或蓄力：生成器的缓慢漂移和重复帧都低于"在动"的门槛）。"""
     count = len(steps)
     padded = np.concatenate([[steps[min(1, count - 1)]], steps, [steps[-1]]])
     smooth = (padded[:-2] + padded[1:-1] + padded[2:]) / 3.0
@@ -405,12 +398,12 @@ def detect_phases(steps: np.ndarray, pose: np.ndarray) -> dict:
     return {"onset": onset, "settle": settle, "holds": holds, "active": round(active, 4), "moving": True}
 
 
-def auto_oneshot(steps: np.ndarray, pose: np.ndarray, start: int, *, duration_ms: int, rate: Fraction,
-                 keys: Sequence[dict] = (), event_sources: Sequence[tuple[str, int]] = ()) -> dict:
-    """The played source frames, ticks and events of an automatically retimed one-shot.
+def auto_oneshot(steps: Array, pose: Array, start: int, *, duration_ms: int, rate: Fraction,
+                 keys: Sequence[Json] = (), event_sources: Sequence[tuple[str, int]] = ()) -> Json:
+    """自动调节奏的单次动作：播放的源帧、每帧 tick 数和事件。
 
-    ``steps``/``pose`` cover source frames start, start+1, ...; ``keys`` hold absolute source frames.
-    The output starts on the frame before the onset (the rest pose) and ends on the settle frame."""
+    ``steps``/``pose`` 覆盖源帧 start、start+1……；``keys`` 里是绝对源帧号。输出从起动前一帧（静止姿势）开始，
+    到收住那帧结束。"""
     phases = detect_phases(steps, pose)
     first = max(0, phases["onset"] - 1)
     last = phases["settle"]
@@ -429,7 +422,7 @@ def auto_oneshot(steps: np.ndarray, pose: np.ndarray, start: int, *, duration_ms
         kept.append(i)
     hz, per = tick_grid(rate)
     frame_ms = Fraction(1000, 1) / Fraction(rate)
-    frames = max(2, int(round(Fraction(duration_ms) / frame_ms)))
+    frames = max(2, round(Fraction(duration_ms) / frame_ms))
     # keys: (output frame, kept position, hold frames, name); the first and the last frame are implicit keys
     pins = [(0, 0, 0, "start")]
     for key in sorted(keys, key=lambda item: item["source"]):
@@ -438,18 +431,18 @@ def auto_oneshot(steps: np.ndarray, pose: np.ndarray, start: int, *, duration_ms
             raise ValueError(f"--key {key['name']}={key['source']} lies outside the motion "
                              f"{start + first}-{start + last}; check the source frame")
         position = kept.index(local) if local in kept else min(range(len(kept)), key=lambda p: abs(kept[p] - local))
-        frame = int(round(key["at"] * frames))
+        frame = round(key["at"] * frames)
         frame = min(max(frame, pins[-1][0] + pins[-1][2] + 1), frames - 2)
         if position <= pins[-1][1]:
             raise ValueError(f"--key {key['name']} does not come after the previous key in the source")
-        hold = int(round(Fraction(int(key.get("holdMs", 0))) / frame_ms))
+        hold = round(Fraction(int(key.get("holdMs", 0))) / frame_ms)
         pins.append((frame, position, hold, key["name"]))
     pins.append((frames - 1, len(kept) - 1, 0, "end"))
-    for a, b in zip(pins, pins[1:]):
+    for a, b in itertools.pairwise(pins):
         if b[0] <= a[0] + a[2] - 1 or b[1] < a[1]:
             raise ValueError(f"the keys {a[3]} and {b[3]} leave no frames between them; lengthen --duration")
     positions = []
-    for (frame_a, pos_a, hold_a, _), (frame_b, pos_b, _, _) in zip(pins, pins[1:]):
+    for (frame_a, pos_a, hold_a, _), (frame_b, pos_b, _, _) in itertools.pairwise(pins):
         base = frame_a + max(0, hold_a - 1)   # the last output frame that shows the key itself
         for k in range(frame_a, frame_b):
             if k <= base:
@@ -458,7 +451,8 @@ def auto_oneshot(steps: np.ndarray, pose: np.ndarray, start: int, *, duration_ms
                 share = Fraction(k - base, frame_b - base)
                 positions.append(min(pos_b, gait_loop.round_half_up(pos_a + (pos_b - pos_a) * share)))
     positions.append(len(kept) - 1)
-    indices, ticks = [], []
+    indices: list[int] = []
+    ticks: list[int] = []
     for position in positions:   # equal neighbours merge into one longer frame
         source = start + kept[position]
         if indices and indices[-1] == source:
@@ -493,145 +487,206 @@ def auto_oneshot(steps: np.ndarray, pose: np.ndarray, start: int, *, duration_ms
             "info": info}
 
 
+# --------------------------------------------------------------------------- options
+
+@dataclass(frozen=True)
+class RetimeOptions:
+    """一次调节奏的全部选项（见模块说明）。
+
+    选帧四选一：``selection``、``spans``、``frame_range``、``time_map``。时长最多选一种：``duration``、
+    ``ticks``（总 tick 数，或每帧一个 tick 数的列表/逗号串）、``stride`` + ``speed``。
+    ``auto_oneshot`` 时必须给 ``frame_range`` 和 ``duration``，打击点用 ``keys``。
+    """
+
+    kind: str | None = None                    # 动作种类（KINDS），默认取选择文件里的
+    selection: Path | None = None
+    spans: str | None = None
+    frame_range: tuple[int, int] | None = None
+    time_map: str | None = None                # START/PEAK@MS/END
+    max_frames: int | None = None              # frame_range 均匀取样到几帧
+    duration: int | None = None                # 总时长，毫秒
+    output_fps: Any = None                     # time_map 和 auto_oneshot 的输出帧率，默认源帧率
+    ticks: str | int | Sequence[int] | None = None
+    tick_hz: int = TICK_HZ
+    stride: float | None = None                # 走路：每个循环走多少世界单位
+    speed: float | None = None                 # 走路：这个节奏下每秒走多少世界单位
+    cycles: int | None = None                  # 选择里有几个步态循环，默认取选择文件里的，否则 1
+    impact_source: int | None = None           # 打击点的源帧 -> impactMs
+    hold_source: int | None = None             # 定住姿势的源帧 -> holdMs
+    events: Sequence[str] = field(default_factory=tuple)         # NAME@MS，ticks 模式下也可 NAME@Nt
+    policy: str | None = None                  # cycle / pingpong / oneshot，默认走路、待机 cycle，其余 oneshot
+    auto_oneshot: bool = False
+    keys: Sequence[str] = field(default_factory=tuple)           # auto_oneshot：NAME=SRC@F[+HOLDms]
+    event_sources: Sequence[str] = field(default_factory=tuple)  # auto_oneshot：NAME=SRC
+
+    @property
+    def ticks_text(self) -> str | None:
+        """``ticks`` 统一成逗号串（空的当作没给）。"""
+        if self.ticks is None or isinstance(self.ticks, str):
+            return self.ticks or None
+        if isinstance(self.ticks, int):
+            return str(self.ticks)
+        return ",".join(str(int(value)) for value in self.ticks) or None
+
+
+def _check_choice(opts: RetimeOptions) -> None:
+    given = [name for name, value in (("selection", opts.selection), ("spans", opts.spans),
+                                      ("frame_range", opts.frame_range), ("time_map", opts.time_map))
+             if value is not None]
+    if len(given) != 1:
+        raise ValueError("choose the played frames with exactly one of selection, spans, frame_range or time_map"
+                         + (f" (got {', '.join(given)})" if given else ""))
+    if opts.kind is not None and opts.kind not in KINDS:
+        raise ValueError(f"kind must be one of {', '.join(KINDS)}")
+    if opts.policy is not None and opts.policy not in gait_loop.LOOP_POLICIES:
+        raise ValueError(f"policy must be one of {', '.join(gait_loop.LOOP_POLICIES)}")
+
+
+def _frame_range(opts: RetimeOptions, count: int) -> tuple[int, int]:
+    if opts.frame_range is None:
+        raise ValueError("a frame range is required")
+    start, end = (int(value) for value in opts.frame_range)
+    if not 0 <= start < end:
+        raise ValueError(f"the frame range needs 0 <= start < endExclusive, got {start}:{end}")
+    if end > count:
+        raise ValueError(f"--range ends after the last of {count} frames")
+    return start, end
+
+
 # --------------------------------------------------------------------------- command
 
-def choose_frames(args: argparse.Namespace, clip: gait_loop.Clip, fps: Fraction) -> dict:
-    """The played source frames from exactly one of --selection, --spans, --range or --map."""
+def _choose_frames(opts: RetimeOptions, frames_dir: Path, clip: gait_loop.Clip, fps: Fraction) -> Json:
+    """The played source frames from exactly one of selection, spans, frame_range or time_map."""
     count = clip.count
-    chosen = {"selection": None, "weights": None, "impact": None, "map": None}
-    if args.selection:
-        selection = gait_loop.read_selection(args.selection)
-        gait_loop.verify_selection(selection, args.selection, args.frames_dir, clip)
+    chosen: Json = {"selection": None, "weights": None, "impact": None, "map": None}
+    if opts.selection is not None:
+        selection = gait_loop.read_selection(opts.selection)
+        gait_loop.verify_selection(selection, opts.selection, frames_dir, clip)
         chosen.update(selection=selection, indices=list(selection["indices"]), weights=list(selection["durations"]),
-                      source=f"selection {Path(args.selection).name}")
-    elif args.spans:
-        chosen.update(indices=parse_spans(args.spans, count), source=f"spans {args.spans}")
-    elif args.range:
-        start, end = gait_loop.parse_interval(args.range)
-        if end > count:
-            raise ValueError(f"--range ends after the last of {count} frames")
-        indices = sample_range(start, end, args.max_frames)
+                      source=f"selection {Path(opts.selection).name}")
+    elif opts.spans is not None:
+        chosen.update(indices=parse_spans(opts.spans, count), source=f"spans {opts.spans}")
+    elif opts.frame_range is not None:
+        start, end = _frame_range(opts, count)
+        indices = sample_range(start, end, opts.max_frames)
         chosen.update(indices=indices, source=f"range {start}:{end}"
-                      + (f" sampled to {len(indices)}" if args.max_frames else ""))
+                      + (f" sampled to {len(indices)}" if opts.max_frames else ""))
     else:
-        if args.duration is None:
+        if opts.duration is None:
             raise ValueError("--map needs --duration (ms)")
-        if args.impact_source is not None:
+        if opts.impact_source is not None:
             raise ValueError("--map already places the impact at its PEAK; drop --impact-source")
-        if args.ticks or args.stride is not None or args.speed is not None:
+        if opts.ticks_text or opts.stride is not None or opts.speed is not None:
             raise ValueError("--map times its frames with --duration; drop --ticks/--stride/--speed")
-        output_fps = gait_loop.parse_fps(args.output_fps) if args.output_fps else fps
-        indices, impact, info = three_key_map(args.map, args.duration, output_fps, fps, count)
-        chosen.update(indices=indices, impact=impact, map=info, source=f"three-key map {args.map} over "
-                      f"{args.duration} ms at {gait_loop.fps_text(output_fps)} fps")
-    if args.max_frames is not None and not args.range:
+        output_fps = gait_loop.parse_fps(opts.output_fps) if opts.output_fps else fps
+        indices, impact, info = three_key_map(str(opts.time_map), opts.duration, output_fps, fps, count)
+        chosen.update(indices=indices, impact=impact, map=info, source=f"three-key map {opts.time_map} over "
+                      f"{opts.duration} ms at {gait_loop.fps_text(output_fps)} fps")
+    if opts.max_frames is not None and opts.frame_range is None:
         raise ValueError("--max-frames applies to --range")
     return chosen
 
 
-def timing(args: argparse.Namespace, kind: str, chosen: dict, fps: Fraction) -> dict:
-    """Integer durations from one of --ticks, --stride/--speed or --duration; else the
+def _timing(opts: RetimeOptions, kind: str, chosen: Json, fps: Fraction) -> Json:
+    """Integer durations from one of ticks, stride/speed or duration; else the
     selection's durations or source timing. Uneven input durations keep their proportions."""
     n = len(chosen["indices"])
     base = chosen["weights"] or [1] * n
-    flags = [flag for flag, value in (("--duration", args.duration if chosen["map"] is None else None),
-                                      ("--ticks", args.ticks),
-                                      ("--stride/--speed", args.stride is not None or args.speed is not None))
+    ticks_text = opts.ticks_text
+    flags = [flag for flag, value in (("--duration", opts.duration if chosen["map"] is None else None),
+                                      ("--ticks", ticks_text),
+                                      ("--stride/--speed", opts.stride is not None or opts.speed is not None))
              if value]
     if len(flags) > 1:
         raise ValueError(f"choose one timing: {', '.join(flags)}")
-    result = {"ticks": None, "tick_edges": None, "cadence": None}
-    if args.ticks:
-        result["ticks"] = parse_ticks(args.ticks, n, base)
-        result["durations"], result["tick_edges"] = tick_durations(result["ticks"], args.tick_hz)
-    elif args.stride is not None or args.speed is not None:
+    result: Json = {"ticks": None, "tick_edges": None, "cadence": None}
+    if ticks_text:
+        result["ticks"] = parse_ticks(ticks_text, n, base)
+        result["durations"], result["tick_edges"] = tick_durations(result["ticks"], opts.tick_hz)
+    elif opts.stride is not None or opts.speed is not None:
         if kind not in GAIT_KINDS:
             raise ValueError("--stride/--speed set a walk cadence; use them with --kind walk, run or gait")
-        if (args.stride is None or args.speed is None or not (math.isfinite(args.stride) and math.isfinite(args.speed))
-                or args.stride <= 0 or args.speed <= 0):
+        if (opts.stride is None or opts.speed is None or not (math.isfinite(opts.stride) and math.isfinite(opts.speed))
+                or opts.stride <= 0 or opts.speed <= 0):
             raise ValueError("cadence needs both --stride and --speed as positive numbers (world units, units/s)")
         selection = chosen["selection"]
-        cycles = args.cycles or (selection["raw"].get("cycles") if selection else None) or 1
+        cycles = opts.cycles or (selection["raw"].get("cycles") if selection else None) or 1
         if type(cycles) is not int or cycles < 1:
             raise ValueError("the gait cycle count must be a whole number >= 1 (--cycles)")
-        exact = Fraction(str(args.stride)) * 1000 / Fraction(str(args.speed))
+        exact = Fraction(str(opts.stride)) * 1000 / Fraction(str(opts.speed))
         total = gait_loop.round_half_up(exact * cycles)
         result["durations"] = durations_from_edges(scaled_edges(base, total), "ms")
         cadence_ms = Fraction(total, cycles)
         result["cadence"] = {"cadenceMs": int(cadence_ms) if cadence_ms.denominator == 1 else float(cadence_ms),
-                             "strideWorldUnits": args.stride, "speedRef": args.speed, "cycles": cycles,
+                             "strideWorldUnits": opts.stride, "speedRef": opts.speed, "cycles": cycles,
                              "exactCadenceMs": float(exact)}
-    elif args.duration is not None:
-        if args.duration < n:
-            raise ValueError(f"--duration {args.duration} ms cannot give each of {n} frames 1 ms")
-        result["durations"] = durations_from_edges(scaled_edges(base, args.duration), "ms")
+    elif opts.duration is not None:
+        if opts.duration < n:
+            raise ValueError(f"--duration {opts.duration} ms cannot give each of {n} frames 1 ms")
+        result["durations"] = durations_from_edges(scaled_edges(base, opts.duration), "ms")
     else:
         result["durations"] = list(chosen["weights"]) if chosen["weights"] else gait_loop.source_durations(n, fps)
     result["starts"] = frame_starts(result["durations"])
     return result
 
 
-def build_events(args: argparse.Namespace, timeline: dict, impact: int | None, hold: int | None) -> list[dict]:
-    """hit (impact) and hold events; tick mode adds in and end (unless --event end@...);
-    plus every --event. Sorted by time."""
+def _build_events(opts: RetimeOptions, timeline: Json, impact: int | None, hold: int | None) -> list[Json]:
+    """hit (impact) and hold events; tick mode adds in and end (unless an end@... event is given);
+    plus every option event. Sorted by time."""
     edges, starts = timeline["tick_edges"], timeline["starts"]
-    events = []
+    events: list[Json] = []
     if edges is not None:
         events.append({"name": "in", "tick": 0})
     for name, position in (("hit", impact), ("hold", hold)):
         if position is not None:
             events.append({"name": name, "tick": edges[position]} if edges is not None
                           else {"name": name, "atMs": starts[position]})
-    custom = [parse_event(text, edges is not None) for text in args.event]
+    custom = [parse_event(text, edges is not None) for text in opts.events]
     if edges is not None and not any(event["name"] == "end" for event in custom):
         events.append({"name": "end", "tick": edges[-1]})
-    placed = [place_event(event, starts, edges, args.tick_hz) for event in events + custom]
+    placed = [place_event(event, starts, edges, opts.tick_hz) for event in events + custom]
     return sorted(placed, key=lambda event: (event["atMs"], event["name"]))
 
 
-def retime_auto(args: argparse.Namespace) -> dict:
-    """--auto-oneshot: motion-energy retiming of a one-shot (see the module help)."""
-    out = Path(args.output_dir)
-    fps = gait_loop.parse_fps(args.fps)
-    if not args.range:
+def _retime_auto(frames_dir: Path, out: Path, fps: Fraction, opts: RetimeOptions) -> Json:
+    """auto_oneshot: motion-energy retiming of a one-shot (see the module help)."""
+    if opts.frame_range is None:
         raise ValueError("--auto-oneshot needs --range A:B (the source frames of the one-shot)")
-    if args.duration is None or args.duration < 2:
+    if opts.duration is None or opts.duration < 2:
         raise ValueError("--auto-oneshot needs --duration MS, the game length of the one-shot")
-    if args.ticks or args.stride is not None or args.speed is not None or args.max_frames is not None:
+    if opts.ticks_text or opts.stride is not None or opts.speed is not None or opts.max_frames is not None:
         raise ValueError("--auto-oneshot times its frames itself: drop --ticks, --stride, --speed and --max-frames")
-    if args.impact_source is not None or args.hold_source is not None:
+    if opts.impact_source is not None or opts.hold_source is not None:
         raise ValueError("--auto-oneshot pins source frames with --key (hit=SRC@0.4+60), not --impact-source")
-    kind = args.kind or "other"
+    kind = opts.kind or "other"
     if kind in GAIT_KINDS or kind in AMBIENT_KINDS:
         raise ValueError(f"--auto-oneshot retimes one-shots; {kind} is a loop (use gait_loop select)")
-    if args.policy not in (None, "oneshot"):
+    if opts.policy not in (None, "oneshot"):
         raise ValueError("--auto-oneshot writes a oneshot policy")
-    clip = gait_loop.load_clip(Path(args.frames_dir), fps, 1, allow_blank=True, keep_reduced=True)
-    start, end = gait_loop.parse_interval(args.range)
-    if end > clip.count:
-        raise ValueError(f"--range ends after the last of {clip.count} frames")
+    clip = gait_loop.load_clip(Path(frames_dir), fps, 1, allow_blank=True, keep_reduced=True)
+    start, end = _frame_range(opts, clip.count)
     if end - start < 3:
         raise ValueError("--auto-oneshot needs at least 3 source frames")
-    rate = gait_loop.parse_fps(args.output_fps) if args.output_fps else fps
+    rate = gait_loop.parse_fps(opts.output_fps) if opts.output_fps else fps
     profile = motion_profile(clip, start, end)
-    keys = [parse_key(text) for text in args.key]
+    keys = [parse_key(text) for text in opts.keys]
     names = [key["name"] for key in keys]
     if len(set(names)) != len(names):
         raise ValueError("every --key needs its own name")
-    result = auto_oneshot(profile["steps"], profile["pose"], start, duration_ms=int(args.duration), rate=rate,
-                          keys=keys, event_sources=[parse_event_source(text) for text in args.event_source])
+    result = auto_oneshot(profile["steps"], profile["pose"], start, duration_ms=int(opts.duration), rate=rate,
+                          keys=keys, event_sources=[parse_event_source(text) for text in opts.event_sources])
     indices, ticks, hz = result["indices"], result["ticks"], result["hz"]
     durations, edges = tick_durations(ticks, hz)
     starts = frame_starts(durations)
     total = starts[-1]
     impact = None if result["impactTick"] is None else _frame_at(edges, result["impactTick"])
     rules = check_policy(kind, "oneshot", indices, impact)
-    custom = [parse_event(text, True) for text in args.event]
+    custom = [parse_event(text, True) for text in opts.events]
     events = sorted((place_event(event, starts, edges, hz) for event in result["events"] + custom),
                     key=lambda event: (event["atMs"], event["name"]))
     contact = suggest_contact(clip, kind, indices, starts)
     info = result["info"]
-    extra: dict[str, Any] = {"ticks": ticks, "tickHz": hz, "auto": info}
+    extra: Json = {"ticks": ticks, "tickHz": hz, "auto": info}
     if impact is not None:
         extra["impactMs"] = int(starts[impact])
     if contact:
@@ -649,7 +704,8 @@ def retime_auto(args: argparse.Namespace) -> dict:
         gait_loop.write_selection_files(stage, {"selection.json": document})
         rows = [{"frame": p, "sourceIndex": int(i), "startMs": int(starts[p]), "durationMs": int(durations[p]),
                  "ticks": int(ticks[p]), "startTick": int(edges[p])} for p, i in enumerate(indices)]
-        checks = [{"id": "durations-sum", "status": "pass", "value": total, "threshold": int(args.duration)},
+        checks: list[Json] = [
+                  {"id": "durations-sum", "status": "pass", "value": total, "threshold": int(opts.duration)},
                   {"id": "integer-durations", "status": "pass", "value": min(durations), "threshold": 1},
                   {"id": "policy-rules", "status": "pass", "value": rules or ["none for this kind"]},
                   {"id": "visual-review", "status": "needs-visual-review", "value": None}]
@@ -660,49 +716,58 @@ def retime_auto(args: argparse.Namespace) -> dict:
                              "fps": gait_loop.fps_text(fps)},
                   "kind": kind, "policy": "oneshot", "source": f"auto-oneshot range {start}:{end}", "map": None,
                   "cadence": None, "timeline": rows, "events": events, "suggestedContact": contact, "rules": rules,
-                  "auto": {**info, "durationMs": int(args.duration), "motionSteps": steps,
+                  "auto": {**info, "durationMs": int(opts.duration), "motionSteps": steps,
                            "pose": [round(float(value), 3) for value in profile["pose"]]},
                   "qa": gait_loop.qa_envelope("needs-visual-review", method, checks,
                                               gait_loop.frame_refs(clip, stage, sorted(set(indices))),
                                               [gait_loop.file_ref(stage / "selection.json", stage)],
                                               tool={"name": "retime", "version": RETIME_VERSION})}
         gait_loop.write_selection_files(stage, {"retime-report.json": report})
-    summary = {"output": str(out), "selection": str(out / "selection.json"), "metadata": str(out / "retime-report.json"),
-               "frames": len(indices), "durationMs": total, "policy": "oneshot",
-               "auto": {key: info[key] for key in ("onset", "settle", "first", "cutFrames", "sourceFrames")}}
+    summary: Json = {"output": str(out), "selection": str(out / "selection.json"),
+                     "metadata": str(out / "retime-report.json"), "frames": len(indices), "durationMs": total,
+                     "policy": "oneshot",
+                     "auto": {key: info[key] for key in ("onset", "settle", "first", "cutFrames", "sourceFrames")}}
     if impact is not None:
         summary["impactMs"] = int(starts[impact])
     return summary
 
 
-def retime(args: argparse.Namespace) -> dict:
-    if getattr(args, "auto_oneshot", False):
-        return retime_auto(args)
-    out = Path(args.output_dir)
-    fps = gait_loop.parse_fps(args.fps)
-    if args.tick_hz < 1:
+def retime(frames_dir: Path, output_dir: Path, *, fps: Any, options: RetimeOptions) -> Json:
+    """调节奏：按 ``options`` 选帧、定时长，把 selection.json 和 retime-report.json 写进新目录 ``output_dir``。
+
+    ``fps`` 是 ``frames_dir`` 里这些帧的源帧率（数字或 ``N/D``）。返回摘要（output、selection、metadata、
+    frames、durationMs、policy，有打击点时 impactMs，auto_oneshot 时还有 auto）。违反循环规则（走路往返、
+    收招倒放）、参数不对、帧被改过、输出目录已存在时抛 ValueError（或 FileExistsError），什么都不写。
+    """
+    opts = options
+    _check_choice(opts)
+    out = Path(output_dir)
+    rate = gait_loop.parse_fps(fps)
+    if opts.auto_oneshot:
+        return _retime_auto(Path(frames_dir), out, rate, opts)
+    if opts.tick_hz < 1:
         raise ValueError("--tick-hz must be at least 1")
-    if args.cycles is not None and args.cycles < 1:
+    if opts.cycles is not None and opts.cycles < 1:
         raise ValueError("--cycles must be at least 1")
-    clip = gait_loop.load_clip(Path(args.frames_dir), fps, 1, allow_blank=True)
-    chosen = choose_frames(args, clip, fps)
+    clip = gait_loop.load_clip(Path(frames_dir), rate, 1, allow_blank=True)
+    chosen = _choose_frames(opts, Path(frames_dir), clip, rate)
     selection, indices = chosen["selection"], chosen["indices"]
-    kind = args.kind or (selection["raw"].get("kind") if selection else None)
+    kind = opts.kind or (selection["raw"].get("kind") if selection else None)
     if kind not in KINDS:
         raise ValueError(f"--kind is required (one of {', '.join(KINDS)})")
-    timeline = timing(args, kind, chosen, fps)
+    timeline = _timing(opts, kind, chosen, rate)
     durations, starts, ticks = timeline["durations"], timeline["starts"], timeline["ticks"]
     total = starts[-1]
-    impact = (nearest_position(indices, args.impact_source, "--impact-source") if args.impact_source is not None
+    impact = (nearest_position(indices, opts.impact_source, "--impact-source") if opts.impact_source is not None
               else chosen["impact"])
-    hold = nearest_position(indices, args.hold_source, "--hold-source") if args.hold_source is not None else None
+    hold = nearest_position(indices, opts.hold_source, "--hold-source") if opts.hold_source is not None else None
     default_policy = "cycle" if kind in GAIT_KINDS or kind in AMBIENT_KINDS else "oneshot"
-    policy = args.policy or (selection["policy"] if selection and selection["policy"] else default_policy)
+    policy = opts.policy or (selection["policy"] if selection and selection["policy"] else default_policy)
     rules = check_policy(kind, policy, indices, impact)
-    events = build_events(args, timeline, impact, hold)
+    events = _build_events(opts, timeline, impact, hold)
     contact = suggest_contact(clip, kind, indices, starts)
 
-    extra: dict[str, Any] = {}
+    extra: Json = {}
     if impact is not None:
         extra["impactMs"] = int(starts[impact])
     if hold is not None:
@@ -712,11 +777,11 @@ def retime(args: argparse.Namespace) -> dict:
     elif selection and selection["raw"].get("cycles"):
         extra["cycles"] = selection["raw"]["cycles"]
     if ticks is not None:
-        extra.update({"ticks": ticks, "tickHz": args.tick_hz})
+        extra.update({"ticks": ticks, "tickHz": opts.tick_hz})
     if contact:
         extra["suggestedContact"] = contact
     method = f"retime: {chosen['source']}; {len(indices)} frames, {total} ms" + (
-        f" on {args.tick_hz} Hz ticks" if ticks is not None else "")
+        f" on {opts.tick_hz} Hz ticks" if ticks is not None else "")
     review = ("Check the retimed clip at speed: the impact and hold frames, the recovery and the contact frame are "
               "pixel suggestions, not approval.")
     with files.staged_output(out) as stage:
@@ -726,17 +791,17 @@ def retime(args: argparse.Namespace) -> dict:
         rows = [{"frame": p, "sourceIndex": int(i), "startMs": int(starts[p]), "durationMs": int(durations[p]),
                  **({"ticks": int(ticks[p]), "startTick": int(timeline["tick_edges"][p])} if ticks is not None else {})}
                 for p, i in enumerate(indices)]
-        checks = [{"id": "durations-sum", "status": "pass", "value": total, "threshold": total},
+        checks: list[Json] = [{"id": "durations-sum", "status": "pass", "value": total, "threshold": total},
                   {"id": "integer-durations", "status": "pass", "value": min(durations), "threshold": 1},
                   {"id": "policy-rules", "status": "pass", "value": rules or ["none for this kind"]},
                   {"id": "visual-review", "status": "needs-visual-review", "value": None}]
-        if args.impact_source is not None:
+        if opts.impact_source is not None and impact is not None:
             checks.insert(2, {"id": "impact-nearest-source", "status": "pass",
-                              "value": abs(indices[impact] - args.impact_source)})
+                              "value": abs(indices[impact] - opts.impact_source)})
         report = {"schema": "video2dsprite.retime_report.v1",
                   "tool": {"name": "retime", "version": RETIME_VERSION},
                   "frames": {"directory": gait_loop.directory_ref(clip.directory, stage), "count": clip.count,
-                             "fps": gait_loop.fps_text(fps)},
+                             "fps": gait_loop.fps_text(rate)},
                   "kind": kind, "policy": policy, "source": chosen["source"], "map": chosen["map"],
                   "cadence": timeline["cadence"], "timeline": rows, "events": events, "suggestedContact": contact,
                   "rules": rules,
@@ -745,61 +810,23 @@ def retime(args: argparse.Namespace) -> dict:
                                               [gait_loop.file_ref(stage / "selection.json", stage)],
                                               tool={"name": "retime", "version": RETIME_VERSION})}
         gait_loop.write_selection_files(stage, {"retime-report.json": report})
-    summary = {"output": str(out), "selection": str(out / "selection.json"), "metadata": str(out / "retime-report.json"),
-               "frames": len(indices), "durationMs": total, "policy": policy}
+    summary: Json = {"output": str(out), "selection": str(out / "selection.json"),
+                     "metadata": str(out / "retime-report.json"), "frames": len(indices), "durationMs": total,
+                     "policy": policy}
     if impact is not None:
         summary["impactMs"] = int(starts[impact])
     return summary
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--frames-dir", type=Path, required=True, help="RGBA PNG frames on one canvas")
-    parser.add_argument("--fps", required=True, help="source frame rate: a number or N/D (24, 24000/1001)")
-    parser.add_argument("--output-dir", type=Path, required=True, help="new directory; refused if it exists")
-    parser.add_argument("--kind", choices=KINDS,
-                        help="motion kind (default: the selection's kind): sets the default policy and the rules")
-    choice = parser.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--selection", type=Path, help="frame selection v1 or v2")
-    choice.add_argument("--spans", help="a:b, a:b:step, k, k*n items, comma separated (0-based, end exclusive)")
-    choice.add_argument("--range", help="0-based start:endExclusive, sampled with --max-frames")
-    choice.add_argument("--map", help="three-key time map START/PEAK@MS/END (frames, or seconds with s)")
-    parser.add_argument("--max-frames", type=int, help="--range: evenly sample this many frames")
-    parser.add_argument("--duration", type=int, help="total output duration in ms")
-    parser.add_argument("--output-fps", help="--map: output sample rate (default --fps)")
-    parser.add_argument("--ticks", help=f"total ticks, or one tick count per frame, at --tick-hz (default {TICK_HZ})")
-    parser.add_argument("--tick-hz", type=int, default=TICK_HZ, help=f"tick grid (default {TICK_HZ})")
-    parser.add_argument("--stride", type=float, help="walks: world units travelled per cycle")
-    parser.add_argument("--speed", type=float, help="walks: world units per second at this cadence")
-    parser.add_argument("--cycles", type=int, help="gait cycles in the selection (default: the selection's, else 1)")
-    parser.add_argument("--impact-source", type=int, help="source frame of the impact (hit) -> impactMs")
-    parser.add_argument("--hold-source", type=int, help="source frame of the held pose -> holdMs")
-    parser.add_argument("--event", action="append", default=[], metavar="NAME@MS",
-                        help="extra event at ms, or NAME@Nt in ticks (repeatable), e.g. cancel@12t")
-    parser.add_argument("--policy", choices=gait_loop.LOOP_POLICIES,
-                        help="cycle | pingpong | oneshot (default: cycle for walks and idles, oneshot otherwise)")
-    parser.add_argument("--auto-oneshot", action="store_true",
-                        help="retime a slow one-shot from its motion energy: needs --range and --duration (ms); "
-                             "cuts static holds, pins --key frames and samples on the --output-fps grid")
-    parser.add_argument("--key", action="append", default=[], metavar="NAME=SRC@F[+HOLDms]",
-                        help="--auto-oneshot: source frame SRC shows at fraction F of the duration and is held HOLD ms "
-                             "(hit=31@0.4+60, takeoff=34@0.22, land=73@0.72); repeatable")
-    parser.add_argument("--event-source", action="append", default=[], metavar="NAME=SRC",
-                        help="--auto-oneshot: an event at the first output frame that reaches source frame SRC "
-                             "(cancel=80); repeatable")
-    return parser
+def retime_oneshot(frames_dir: Path, output_dir: Path, *, fps: Any, frame_range: tuple[int, int], duration: int,
+                   keys: Sequence[str] = (), kind: str = "other", output_fps: Any = None,
+                   events: Sequence[str] = (), event_sources: Sequence[str] = ()) -> Json:
+    """单次动作的自动调节奏（上游的 --auto-oneshot）：把源帧 [start, end) 压到 ``duration`` 毫秒。
 
-
-def _run(argv: Sequence[str] | None = None) -> int:
-    print(json.dumps(retime(build_parser().parse_args(argv)), ensure_ascii=True))
-    return 0
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Usage errors exit 2; refused input and policy violations exit 1 with ``error: ...``; anything
-    unexpected prints ``error: internal error (...)`` (D26, D27; _cli_legacy.run_cli)."""
-    return _cli_legacy.run_cli(_run, argv)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    打击点等关键帧用 ``keys`` 显式给（``"hit=31@0.4+60"``：源帧 31 落在总时长的 40%，定住 60 毫秒）；
+    不给时只按运动能量自动找起动、收住并剪掉中间的定格。``fps`` 是源帧率，``output_fps`` 是输出网格
+    （默认源帧率）。等于 ``retime(..., options=RetimeOptions(auto_oneshot=True, ...))``。
+    """
+    return retime(frames_dir, output_dir, fps=fps, options=RetimeOptions(
+        kind=kind, frame_range=frame_range, duration=duration, output_fps=output_fps, auto_oneshot=True,
+        keys=tuple(keys), events=tuple(events), event_sources=tuple(event_sources)))

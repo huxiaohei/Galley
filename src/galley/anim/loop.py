@@ -1,39 +1,46 @@
-#!/usr/bin/env python3
-"""Choose a loop from keyed RGBA frames: gait cycles (walk, run), idle and hover loops.
+"""挑循环：从抠好的 RGBA 帧里选出一段能无缝循环播放的帧（走、跑的步态循环，待机、悬浮的环境循环）。
 
-  select          gait: harmonic least-squares period, half-period guard, per-frame
-                  alternation, unified seam score and confidence. idle/hover: pose +
-                  0.5 x velocity closure with non-maximum suppression and a pingpong
-                  fallback. Both: drift-aware usable range and near-duplicate holds.
-                  Writes selection.json (forge-frame-selection/v2), loop-report.json
-                  and review aids (3x loop GIF, seam close-up, onion skin, timeline).
-  measure-stride  stride per frame from ground-band matching against the root motion,
-                  and the most rest-like entry frame (stance-aligned silhouette XOR).
+- `select`：步态用谐波最小二乘求步幅周期、半周期防护（防止只循环一条腿）、逐帧左右腿交替检查、
+  统一的接缝分数和置信度；待机、悬浮用"姿势 + 0.5 x 速度"的闭合度加非极大抑制，找不到闭合窗口时
+  退回往返播放（pingpong）。两种都会找出不漂移的可用范围、去掉近乎重复的定格帧。写出
+  selection.json（forge-frame-selection/v2）、loop-report.json 和审阅用的辅助图
+  （循环播三遍的 GIF、接缝特写、洋葱皮、时间线）。
+- `measure_stride`：按地面带匹配量出每帧的步幅（扣掉根运动），再找出最像站立姿势的入场帧。
+- `loop_preview_gif`：按任意一份 v2 选择（挑循环、调节奏的结果都行）写循环播三遍的预览动图。
 
-Frame indices are 0-based positions in the lexically sorted *.png list (the order
-animation_review.py uses); every interval is [start, endExclusive). Inputs are never
-modified. Pixel evidence cannot certify foot contact, identity or art, so every
-selection stays 'selected-needs-visual-review'.
+帧号是按文件名排序后 `*.png` 列表里的位置（从 0 数，和 review 一致），区间都是 [start, endExclusive)。
+不改输入。像素证据证明不了脚的接触、身份一致和画得好不好，所以选择的状态一律是
+'selected-needs-visual-review'。
+
+注意 `fps` 是源视频的帧率（例如 30），不是想要的播放帧率；给错会找不到步幅周期。
+
+阈值都是上游拿实测片段和合成跑者调出来的，不要改；行内注释里的 D29、P0-4 之类是上游的决策和报告编号。
+
+上游：video2dsprite/scripts/gait_loop.py（agent-sprite-forge 0.7.0）。
 """
 from __future__ import annotations
 
-import argparse
-import json
+import importlib
+import itertools
 import math
 import os
-import sys
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 from PIL import Image, ImageDraw, ImageFont
 
-_HERE = Path(__file__).resolve().parent
 from galley.core import files as core_files
-from galley.anim import _cli_legacy
 from galley.image import raster
+
+type Json = dict[str, Any]
+type Array = npt.NDArray[Any]
+type Bools = npt.NDArray[np.bool_]
+type U8 = npt.NDArray[np.uint8]
 
 GAIT_LOOP_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 SELECTION_V1 = "forge-frame-selection/v1"
@@ -107,7 +114,7 @@ def _clamp(value: float) -> float:
 
 
 def parse_fps(text: Any) -> Fraction:
-    """Frame rate from a number or an exact ``N/D`` string (``24``, ``12.5``, ``24000/1001``)."""
+    """帧率：数字或精确的 ``N/D`` 字符串（``24``、``12.5``、``24000/1001``），范围 (0, 240]。"""
     if isinstance(text, bool):
         raise ValueError("fps must be a positive number or N/D, not a boolean")
     try:
@@ -132,12 +139,12 @@ def parse_fps(text: Any) -> Fraction:
 
 
 def fps_text(fps: Fraction) -> str:
-    """Exact rational fps as selections store it (common.schema fpsValue)."""
+    """选择文件里存的精确帧率写法 ``N/D``（common.schema 的 fpsValue）。"""
     return f"{fps.numerator}/{fps.denominator}"
 
 
 def parse_interval(text: str) -> tuple[int, int]:
-    """``start:endExclusive`` (0-based) to a pair of ints."""
+    """``start:endExclusive``（从 0 数）转成两个整数，要求 0 <= start < endExclusive。"""
     start, sep, end = str(text).partition(":")
     try:
         if not sep:
@@ -151,40 +158,40 @@ def parse_interval(text: str) -> tuple[int, int]:
 
 
 def source_durations(count: int, fps: Fraction) -> list[int]:
-    """Integer ms for ``count`` source frames at ``fps``; they sum to round(count * 1000 / fps)."""
+    """``fps`` 下 ``count`` 个源帧各自的整数毫秒时长，总和是 round(count * 1000 / fps)。"""
     return raster.frame_durations(round_half_up(Fraction(1000 * count) / fps), count)
 
 
 def kept_durations(start: int, end: int, kept: Sequence[int], fps: Fraction) -> list[int]:
-    """Durations of the kept frames of [start, end) when held duplicates are dropped.
+    """去掉定格重复帧后，[start, end) 里留下的帧各自的时长。
 
-    Each kept frame lasts until the next kept frame, so the window keeps its exact source
-    length; the edges are the raster.frame_durations edges of the whole window.
-    """
+    每个留下的帧一直显示到下一个留下的帧，所以整段的总时长和源片段一样；边界取整段按
+    raster.frame_durations 切出来的边界。"""
     length = end - start
     total = round_half_up(Fraction(1000 * length) / fps)
     if total < length:
         raise ValueError(f"{length} frames at {fps_text(fps)} fps need at least 1 ms each")
     edges = [(2 * k * total + length) // (2 * length) for k in range(length + 1)]
     positions = [index - start for index in kept] + [length]
-    return [edges[b] - edges[a] for a, b in zip(positions, positions[1:])]
+    return [edges[b] - edges[a] for a, b in itertools.pairwise(positions)]
 
 
 def _ranges(values: Iterable[int]) -> str:
     """``[3, 4, 5, 9]`` -> ``"3-5, 9"`` for messages."""
-    values = sorted(set(int(v) for v in values))
-    parts, start = [], None
-    for index, value in enumerate(values):
+    ordered = sorted({int(v) for v in values})
+    parts: list[str] = []
+    start: int | None = None
+    for index, value in enumerate(ordered):
         if start is None:
             start = value
-        if index + 1 == len(values) or values[index + 1] != value + 1:
+        if index + 1 == len(ordered) or ordered[index + 1] != value + 1:
             parts.append(str(start) if start == value else f"{start}-{value}")
             start = None
     return ", ".join(parts)
 
 
 def jsonable(value: Any, digits: int = 6) -> Any:
-    """numpy-free, NaN-free JSON values with floats rounded so reports are byte-stable."""
+    """转成不含 numpy、不含 NaN 的 JSON 值，浮点数按 ``digits`` 位取整，报告逐字节稳定。"""
     if isinstance(value, dict):
         return {str(k): jsonable(v, digits) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -204,23 +211,19 @@ def jsonable(value: Any, digits: int = 6) -> Any:
 
 
 def directory_ref(directory: Path, base: Path) -> str:
-    """Manifest-relative POSIX path of ``directory`` seen from ``base``, or only its name when there is
-    no relative route (another drive): manifests never store absolute paths (core_files.manifest_path, D30)."""
+    """``directory`` 相对 ``base`` 的 POSIX 路径；没有相对路线（另一个盘）时只留目录名。清单里从不存绝对路径（D30）。"""
     return core_files.manifest_path(directory, base)
 
 
-def file_ref(path: Path, base: Path, sha256: str | None = None) -> dict:
-    """common.schema fileRef {path, sha256, bytes}: manifest-relative path (the bare name off-drive)
-    (core_files.file_ref, D30)."""
+def file_ref(path: Path, base: Path, sha256: str | None = None) -> Json:
+    """common.schema 的 fileRef {path, sha256, bytes}，路径相对 ``base``（另一个盘时只留文件名，D30）。"""
     return core_files.file_ref(path, base, sha256=sha256)
 
 
 def resolve_directory(value: str, selection_path: Path, frames_dir: Path) -> bool:
-    """True when a selection's ``sourceDirectory`` names ``frames_dir``.
+    """选择文件的 ``sourceDirectory`` 指的是不是 ``frames_dir``。
 
-    v1 stores an absolute path; v2 a path relative to the selection file, or only the
-    directory name when the frames sat on another drive (the hashes are the binding).
-    """
+    v1 存绝对路径；v2 存相对选择文件的路径，帧在另一个盘时只存目录名（靠哈希绑定）。"""
     target = Path(frames_dir).resolve()
     candidate = Path(value)
     resolved = candidate if candidate.is_absolute() else Path(selection_path).resolve().parent / candidate
@@ -229,7 +232,7 @@ def resolve_directory(value: str, selection_path: Path, frames_dir: Path) -> boo
     return "/" not in value and "\\" not in value and value == target.name
 
 
-def write_selection_files(stage: Path, documents: dict[str, Any]) -> None:
+def write_selection_files(stage: Path, documents: Json) -> None:
     for name, document in documents.items():
         core_files.write_json(stage / name, jsonable(document))
 
@@ -237,7 +240,7 @@ def write_selection_files(stage: Path, documents: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- frames and features
 
 def frame_paths(directory: Path, minimum: int = 2) -> list[Path]:
-    """Sorted ``*.png`` files: the same list and order as animation_review.sources()."""
+    """目录里按文件名排序的 ``*.png``（和 review.sources 的顺序相同），至少 ``minimum`` 张、至多 MAX_FRAMES 张。"""
     directory = Path(directory)
     if not directory.is_dir():
         raise ValueError(f"frames directory not found: {directory}")
@@ -251,20 +254,18 @@ def frame_paths(directory: Path, minimum: int = 2) -> list[Path]:
 
 @dataclass
 class Clip:
-    """Per-frame hashes and body statistics (alpha > 32) of a frame directory.
+    """一个帧目录的每帧哈希和身体统计（透明度 > 32 的像素）。
 
-    ``reduced`` optionally keeps every frame premultiplied ('RGBa') and reduced by the
-    integer ``reduction`` factor, so the pose features need no second decode.
-    """
+    ``reduced`` 可选地保存每帧预乘透明度（'RGBa'）并按整数倍 ``reduction`` 缩小的副本，算姿势特征时不用再解码。"""
     directory: Path
     paths: list[Path]
     hashes: list[str]
     size: tuple[int, int]
     fps: Fraction
-    boxes: np.ndarray
-    cx: np.ndarray
-    ground: np.ndarray
-    area: np.ndarray
+    boxes: Array
+    cx: Array
+    ground: Array
+    area: Array
     reduced: list[Image.Image] | None = None
     reduction: int = 1
     names: list[str] = field(init=False)
@@ -277,11 +278,11 @@ class Clip:
         return len(self.paths)
 
     @property
-    def heights(self) -> np.ndarray:
+    def heights(self) -> Array:
         return self.boxes[:, 3] - self.boxes[:, 1]
 
-    def rgba(self, index: int) -> np.ndarray:
-        """Frame ``index`` as an RGBA array, refusing a file that changed since it was hashed."""
+    def rgba(self, index: int) -> Array:
+        """第 ``index`` 帧的 RGBA 数组；文件在哈希之后被改过时报错。"""
         image, info = raster.load_rgba(self.paths[index])
         if info["sha256"] != self.hashes[index]:
             raise ValueError(f"source frame {self.paths[index].name} changed during the run; nothing published")
@@ -299,17 +300,17 @@ def _reduction_factor(size: tuple[int, int], count: int) -> int:
 
 def load_clip(directory: Path, fps: Fraction, minimum: int = 2, *, allow_blank: bool = False,
               keep_reduced: bool = False) -> Clip:
-    """Load every frame once: hashes, one shared canvas and body statistics.
+    """每帧只读一次：哈希、统一的画布尺寸和身体统计。
 
-    A frame without pixels above alpha 32 is an error unless ``allow_blank`` (fading FX),
-    in which case its statistics are NaN. ``keep_reduced`` keeps premultiplied reduced
-    copies for extract_features().
-    """
+    没有透明度 > 32 像素的空帧会报错，除非 ``allow_blank``（会淡出的特效），这时它的统计是 NaN。
+    ``keep_reduced`` 保留缩小的预乘副本给 extract_features 用。"""
     paths = frame_paths(directory, minimum)
     n = len(paths)
     boxes = np.full((n, 4), np.nan)
     cx, ground, area = (np.full(n, np.nan) for _ in range(3))
-    hashes, size, factor = [], None, 1
+    hashes: list[str] = []
+    size: tuple[int, int] | None = None
+    factor = 1
     reduced: list[Image.Image] | None = [] if keep_reduced else None
     for index, path in enumerate(paths):
         image, info = raster.load_rgba(path)
@@ -332,43 +333,42 @@ def load_clip(directory: Path, fps: Fraction, minimum: int = 2, *, allow_blank: 
         cx[index] = xs.mean() + 0.5
         ground[index] = np.percentile(ys, 99.0) + 1.0  # robust ground line: bottom edge of the p99 row
         area[index] = len(xs)
+    if size is None:
+        raise ValueError(f"no PNG frames in {directory}")
     return Clip(Path(directory), paths, hashes, size, fps, boxes, cx, ground, area, reduced, factor)
 
 
-def linear_trend(values: np.ndarray) -> tuple[np.ndarray, float]:
+def linear_trend(values: Array) -> tuple[Array, float]:
     t = np.arange(len(values), dtype=float)
     coefficients = np.polyfit(t, values, 1)
     return np.polyval(coefficients, t), float(coefficients[0])
 
 
-def _crop(pixels: np.ndarray, box: Sequence[int]) -> np.ndarray:
+def _crop(pixels: Array, box: Sequence[int]) -> Array:
     """Crop with transparent padding outside the canvas."""
     x0, y0, x1, y1 = (int(v) for v in box)
     h, w = pixels.shape[:2]
-    out = np.zeros((y1 - y0, x1 - x0) + pixels.shape[2:], pixels.dtype)
+    out = np.zeros((y1 - y0, x1 - x0, *pixels.shape[2:]), pixels.dtype)
     sx0, sy0, sx1, sy1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
     if sx1 > sx0 and sy1 > sy0:
         out[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = pixels[sy0:sy1, sx0:sx1]
     return out
 
 
-def _gradient(planes: np.ndarray) -> np.ndarray:
+def _gradient(planes: Array) -> Array:
     luma = 0.299 * planes[..., 0] + 0.587 * planes[..., 1] + 0.114 * planes[..., 2]
     gy, gx = np.gradient(luma)
-    return np.hypot(gx, gy)
+    hypot: Array = np.hypot(gx, gy)
+    return hypot
 
 
-def extract_features(clip: Clip, kind: str, register: bool) -> dict:
-    """Premultiplied pose features on one union crop (drift-registered for gait).
+def extract_features(clip: Clip, kind: str, register: bool) -> Json:
+    """在同一个并集裁框上算预乘透明度的姿势特征（步态会先按漂移对位）。
 
-    gait: whole body (max side 96 px) + legs (lower 45 %, at most 160 px wide and never
-    upsampled) + legs luminance gradient, weighted 1:2:1, plus an alpha-only silhouette
-    row; idle/hover: whole body at max side 160 px + its gradient. Rows are scaled so that
-    their L1 distance is the weighted mean absolute difference; premultiplication keeps
-    invisible RGB out of every distance. Crops are box-filtered from the clip's reduced
-    premultiplied copies. ``steps255`` (for hold detection) compares unshifted crops: the
-    whole-pixel registration shift may step between two identical frames.
-    """
+    步态：全身（长边 96 px）+ 下半身腿部（下 45%，最宽 160 px，不放大）+ 腿部亮度梯度，权重 1:2:1，
+    另有一行只看透明度的剪影；待机、悬浮：全身（长边 160 px）+ 它的梯度。每行缩放到 L1 距离就是加权的
+    平均绝对差；预乘透明度让看不见的 RGB 不进距离。``steps255``（检测定格帧用）比较没平移的裁图：
+    整像素的对位平移可能在两张相同的帧之间跳一格。"""
     if clip.reduced is None:
         raise ValueError("extract_features needs load_clip(..., keep_reduced=True)")
     n, f = clip.count, clip.reduction
@@ -430,30 +430,28 @@ def extract_features(clip: Clip, kind: str, register: bool) -> dict:
             "reduction": f, "drift": {"cx_slope_px_per_frame": slope_x, "ground_slope_px_per_frame": slope_g}}
 
 
-def pairwise_l1(features: np.ndarray) -> np.ndarray:
-    """Symmetric matrix of summed absolute differences (scipy pdist, or a numpy fallback;
-    ``FORGE_CORE_NO_SCIPY=1`` forces the fallback as in forge_core)."""
+def pairwise_l1(features: Array) -> Array:
+    """两两的绝对差之和组成的对称矩阵（有 scipy 用 pdist，否则用 numpy；``FORGE_CORE_NO_SCIPY=1`` 强制用 numpy）。"""
     n = len(features)
     if os.environ.get("FORGE_CORE_NO_SCIPY", "") in ("", "0"):
         try:
-            from scipy.spatial.distance import pdist, squareform
+            distance = importlib.import_module("scipy.spatial.distance")
         except ImportError:
             pass
         else:
-            return squareform(pdist(features, "cityblock"))
+            square: Array = distance.squareform(distance.pdist(features, "cityblock"))
+            return square
     distances = np.zeros((n, n))
     for i in range(n - 1):
         distances[i, i + 1:] = np.abs(features[i + 1:] - features[i]).sum(axis=1)
     return distances + distances.T
 
 
-def detect_holds(steps255: np.ndarray, cap: float) -> np.ndarray:
-    """Frames that only repeat their predecessor (12 or 8 fps content inside a 24 fps clip).
+def detect_holds(steps255: Array, cap: float) -> Array:
+    """只是重复上一帧的定格帧（24 fps 片段里的 12 或 8 fps 内容）。
 
-    Frame i is a hold when its step from i-1 is at most ``cap`` (mean absolute 0-255
-    difference of the premultiplied pose crop), below 0.4 x the larger neighbouring step
-    and below 0.4 x the clip's 75th-percentile step. ``cap`` 0 disables the detection.
-    """
+    第 i 帧是定格帧的条件：它和 i-1 的差（预乘姿势裁图的 0-255 平均绝对差）不超过 ``cap``，小于两侧较大
+    那一步的 0.4 倍，也小于整段第 75 百分位步长的 0.4 倍。``cap`` 为 0 时不检测。"""
     n = len(steps255) + 1
     holds = np.zeros(n, bool)
     if cap <= 0 or len(steps255) < 2:
@@ -465,23 +463,21 @@ def detect_holds(steps255: np.ndarray, cap: float) -> np.ndarray:
     return holds
 
 
-def _moving_median(values: np.ndarray, window: int) -> np.ndarray:
+def _moving_median(values: Array, window: int) -> Array:
     window = max(1, int(window) | 1)
     if window == 1 or len(values) < 2:
         return values.astype(float)
     padded = np.pad(values.astype(float), window // 2, mode="edge")
-    return np.median(np.lib.stride_tricks.sliding_window_view(padded, window), axis=1)
+    median: Array = np.median(np.lib.stride_tricks.sliding_window_view(padded, window), axis=1)
+    return median
 
 
-def drift_range(clip: Clip, kind: str, reference: tuple[int, int], smooth: int, tolerance: float) -> dict:
-    """Drift-aware usable range: from the reference span until the body drifts.
+def drift_range(clip: Clip, kind: str, reference: tuple[int, int], smooth: int, tolerance: float) -> Json:
+    """会漂移时的可用范围：从参考区间开始，到身体漂走为止。
 
-    Scale is sqrt(area) relative to the reference span (a push-in grows it); idle also
-    tracks the ground line and centroid x, hover only the centroid x (its vertical bob is
-    motion, not drift). Signals are median-smoothed over ``smooth`` frames, and the range
-    ends at the first frame after the reference whose drift exceeds ``tolerance`` (a scale
-    fraction, or that fraction of the body height for positions).
-    """
+    尺度用 sqrt(面积) 相对参考区间（推镜头会变大）；待机还看地面线和重心 x，悬浮只看重心 x（上下浮动是
+    动作，不算漂移）。信号先按 ``smooth`` 帧做中值平滑，范围在参考区间之后第一个超过 ``tolerance``
+    （尺度的比例，位置则是身高的这个比例）的帧结束。"""
     n = clip.count
     r0 = max(0, min(n - 1, int(reference[0])))
     r1 = max(r0 + 1, min(n, int(reference[1])))
@@ -508,7 +504,7 @@ def drift_range(clip: Clip, kind: str, reference: tuple[int, int], smooth: int, 
             "maxDeviation": float(deviation.max()) * tolerance, "_deviation": deviation}
 
 
-def moving_steps(steps: np.ndarray, holds: np.ndarray) -> np.ndarray:
+def moving_steps(steps: Array, holds: Array) -> Array:
     """Steps that carry motion: not into a held duplicate and not exactly zero (a duplicate
     frame counts as no evidence even when hold detection is off)."""
     return steps[~holds & (steps > 1e-12)]
@@ -516,7 +512,7 @@ def moving_steps(steps: np.ndarray, holds: np.ndarray) -> np.ndarray:
 
 # --------------------------------------------------------------------------- gait period
 
-def lag_profile(D: np.ndarray, max_lag: int, rows: np.ndarray | None = None) -> np.ndarray:
+def lag_profile(D: Array, max_lag: int, rows: Array | None = None) -> Array:
     """P(L) = mean D[j, j + L] over rows j (all frames by default)."""
     n = len(D)
     profile = np.full(max_lag + 2, np.nan)
@@ -527,12 +523,12 @@ def lag_profile(D: np.ndarray, max_lag: int, rows: np.ndarray | None = None) -> 
     return profile
 
 
-def local_minima(P: np.ndarray, lo: int, hi: int) -> list[int]:
+def local_minima(P: Array, lo: int, hi: int) -> list[int]:
     return [L for L in range(max(2, lo), min(hi, len(P) - 2) + 1)
             if np.isfinite(P[L - 1]) and np.isfinite(P[L + 1]) and P[L] <= P[L - 1] and P[L] <= P[L + 1]]
 
 
-def parabola(P: np.ndarray, L: int) -> tuple[float, float]:
+def parabola(P: Array, L: int) -> tuple[float, float]:
     """Sub-frame vertex (lag, value) of the parabola through L-1, L, L+1."""
     a, b, c = P[L - 1], P[L], P[L + 1]
     den = a - 2 * b + c
@@ -542,7 +538,7 @@ def parabola(P: np.ndarray, L: int) -> tuple[float, float]:
     return float(L + d), float(b - 0.25 * (a - c) * d)
 
 
-def global_period(P: np.ndarray, lo: int, hi: int) -> dict:
+def global_period(P: Array, lo: int, hi: int) -> Json:
     """Repeat period T: the shortest deep minimum, refined by least squares over T, 2T, 3T."""
     mins = local_minima(P, lo, hi)
     if not mins:
@@ -559,7 +555,7 @@ def global_period(P: np.ndarray, lo: int, hi: int) -> dict:
     harmonics = [{"k": 1, "lag": L1, "lag_subframe": T1, "P": float(P[L1])}]
     for k in (2, 3):
         candidates = [L for L in local_minima(P, math.floor(k * T1 - 2), math.ceil(k * T1 + 2))
-                      if L + 1 < len(P) and np.isfinite(P[L + 1])]
+                      if len(P) > L + 1 and np.isfinite(P[L + 1])]
         if candidates:
             Lk = min(candidates, key=lambda L: P[L])
             if P[Lk] <= P[L1] * (1 + HARMONIC_TOL):
@@ -570,7 +566,7 @@ def global_period(P: np.ndarray, lo: int, hi: int) -> dict:
             "harmonics": harmonics, "T": float((ks * lags).sum() / (ks * ks).sum())}
 
 
-def _refine_minimum(profile: np.ndarray, lo: int, hi: int) -> np.ndarray:
+def _refine_minimum(profile: Array, lo: int, hi: int) -> Array:
     """Per row of a profile over lags lo-1..hi+1: the argmin lag in [lo, hi], parabola-refined;
     NaN when the minimum sits on the search edge."""
     best = np.argmin(profile[:, 1:-1], axis=1)
@@ -583,7 +579,7 @@ def _refine_minimum(profile: np.ndarray, lo: int, hi: int) -> np.ndarray:
     return np.where((lag > lo) & (lag < hi), lag + shift, np.nan)
 
 
-def local_period(D: np.ndarray, T: float, radius: int = CONTEXT_RADIUS, search: float = 4) -> tuple[np.ndarray, np.ndarray]:
+def local_period(D: Array, T: float, radius: int = CONTEXT_RADIUS, search: float = 4) -> tuple[Array, Array]:
     """Best lag near T per frame, averaged over frames t-radius..t+radius.
 
     Returns the local period (NaN where unmeasurable or where the best lag sits on the
@@ -611,7 +607,7 @@ def _stride_lags(T: float) -> tuple[range, range]:
     return same, half
 
 
-def paired_half_test(D: np.ndarray, T: float, frames: np.ndarray, eps: float) -> dict:
+def paired_half_test(D: Array, T: float, frames: Array, eps: float) -> Json:
     """Frames one step apart (T/2) against frames one stride apart (T), paired per frame."""
     n = len(D)
     same_l, half_l = _stride_lags(T)
@@ -621,12 +617,12 @@ def paired_half_test(D: np.ndarray, T: float, frames: np.ndarray, eps: float) ->
     same = np.min([D[frames, frames + L] for L in same_l], axis=0)
     mirror = np.min([D[frames, frames + L] for L in half_l], axis=0)
     ratio = (mirror + eps) / (same + eps)
-    return {"pairs": int(len(ratio)), "fraction_mirror_farther": float(np.mean(mirror > same)),
+    return {"pairs": len(ratio), "fraction_mirror_farther": float(np.mean(mirror > same)),
             "median_ratio": float(np.median(ratio)), "p10_ratio": float(np.percentile(ratio, 10)),
             "same_lags": [min(same_l), max(same_l)], "mirror_lags": [min(half_l), max(half_l)]}
 
 
-def per_frame_two_step(D: np.ndarray, T: float, eps: float) -> np.ndarray:
+def per_frame_two_step(D: Array, T: float, eps: float) -> Array:
     """mirror(t) / same(t) per frame with +-2 frames of context; NaN where the stride runs past the clip."""
     n = len(D)
     same_l, half_l = _stride_lags(T)
@@ -637,9 +633,10 @@ def per_frame_two_step(D: np.ndarray, T: float, eps: float) -> np.ndarray:
     t = np.arange(span)
     lo, hi = np.maximum(0, t - CONTEXT_RADIUS), np.minimum(span - 1, t + CONTEXT_RADIUS)
 
-    def context(lag: int) -> np.ndarray:
+    def context(lag: int) -> Array:
         cumulative = np.concatenate([[0.0], np.cumsum(np.diagonal(D, lag)[:span])])
-        return (cumulative[hi + 1] - cumulative[lo]) / (hi - lo + 1)
+        mean: Array = (cumulative[hi + 1] - cumulative[lo]) / (hi - lo + 1)
+        return mean
 
     mirror = np.min([context(L) for L in half_l], axis=0)
     same = np.min([context(L) for L in same_l], axis=0)
@@ -647,7 +644,7 @@ def per_frame_two_step(D: np.ndarray, T: float, eps: float) -> np.ndarray:
     return ratio
 
 
-def step_lags(D_sil: np.ndarray, T: float, search: int = 4) -> np.ndarray:
+def step_lags(D_sil: Array, T: float, search: int = 4) -> Array:
     """Per frame: sub-frame lag of the best silhouette match near T/2, the duration of the step
     that starts there (a mirrored pose repeats the silhouette, not the colours)."""
     n = len(D_sil)
@@ -662,8 +659,8 @@ def step_lags(D_sil: np.ndarray, T: float, search: int = 4) -> np.ndarray:
     return out
 
 
-def analyse_period(D: np.ndarray, D_sil: np.ndarray, lo: int, hi: int, fps: Fraction, state: str,
-                   step_eps: float) -> dict:
+def analyse_period(D: Array, D_sil: Array, lo: int, hi: int, fps: Fraction, state: str,
+                   step_eps: float) -> Json:
     """Stride period, half-period guard and per-frame usability of a gait clip."""
     n = len(D)
     rate = float(fps)
@@ -690,7 +687,7 @@ def analyse_period(D: np.ndarray, D_sil: np.ndarray, lo: int, hi: int, fps: Frac
     # A stride holds two mirrored steps, so the silhouette dips again near T/2. Without that
     # dip, T itself may be one step of a gait whose legs look alike.
     Q = lag_profile(D_sil, max_lag, rows if len(rows) >= 2 * hi else None)
-    half = [L for L in range(max(2, math.floor(T / 2 - 1.5)), math.ceil(T / 2 + 1.5) + 1) if L + 1 < len(Q)]
+    half = [L for L in range(max(2, math.floor(T / 2 - 1.5)), math.ceil(T / 2 + 1.5) + 1) if len(Q) > L + 1]
     hmin = min(half, key=lambda L: Q[L])
     is_min = bool(Q[hmin] <= Q[hmin - 1] and Q[hmin] <= Q[hmin + 1])
     peaks = (np.nanmax(Q[1:hmin + 1]), np.nanmax(Q[hmin:round_half_up(T) + 1]))
@@ -737,7 +734,7 @@ def analyse_period(D: np.ndarray, D_sil: np.ndarray, lo: int, hi: int, fps: Frac
     return {"status": "ok", **period, "T_frames": T, "T_seconds": T / rate, "S_frames": S, "S_seconds": S / rate,
             "T_from_whole_clip": global_period(P_all, lo, hi).get("T"),
             "steady_frames": [int(usable_rows.min()), int(usable_rows.max())] if len(usable_rows) else None,
-            "steady_count": int(len(usable_rows)),
+            "steady_count": len(usable_rows),
             "stride_two_step_test": {**stride_test, "distinct_steps": bool(distinct_at_S)},
             "half_period_test": t_full,
             "step_structure": {"silhouette_half_lag": hmin, "is_local_min": is_min,
@@ -754,31 +751,47 @@ def analyse_period(D: np.ndarray, D_sil: np.ndarray, lo: int, hi: int, fps: Frac
 
 @dataclass
 class Analysis:
-    """Everything select, classification and the review aids need."""
+    """挑循环、分类窗口、审阅图要用的全部分析结果。"""
     clip: Clip
     kind: str
     state: str | None
-    features: dict
-    D: np.ndarray
-    D_sil: np.ndarray | None
-    DV: np.ndarray | None
-    holds: np.ndarray
+    features: Json
+    D: Array
+    D_sil: Array | None
+    DV: Array | None
+    holds: Array
     step_median: float
     body_height: float
-    usable: dict
-    period: dict | None = None
+    usable: Json
+    period: Json | None = None
     unusable: list[int] = field(default_factory=list)
-    lengths: dict = field(default_factory=dict)
+    lengths: Json = field(default_factory=dict)
 
     @property
-    def steps(self) -> np.ndarray:
+    def steps(self) -> Array:
         return np.diagonal(self.D, 1)
+
+    @property
+    def gait(self) -> Json:
+        """步态的周期分析（只有 kind 为 gait 时才有）。"""
+        if self.period is None:
+            raise ValueError(f"a {self.kind} analysis has no gait period")
+        return self.period
+
+    @property
+    def velocity(self) -> Array:
+        """待机、悬浮的速度距离矩阵（步态没有）。"""
+        if self.DV is None:
+            raise ValueError("a gait analysis has no velocity distances")
+        return self.DV
 
 
 def analyse(frames_dir: Path, fps: Any, kind: str = "gait", state: str = "run", *,
             dedupe_cap: float = DEDUPE_CAP, drift_tolerance: float | None = None,
             min_seconds: float = 0.5, max_seconds: float = 4.0) -> Analysis:
-    """Analyse a frame directory; ValueError when no loop analysis is possible."""
+    """分析一个帧目录，挑循环、分类窗口和审阅图都用这份结果；无法做循环分析时抛 ValueError。
+
+    ``fps`` 是源帧率；步态至少 12 帧，待机、悬浮至少 8 帧。"""
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}")
     if kind == "gait" and state not in STATES:
@@ -813,6 +826,8 @@ def analyse(frames_dir: Path, fps: Any, kind: str = "gait", state: str = "run", 
         if hi < lo + 2:
             raise ValueError(f"{n} frames at {fps_text(rate)} fps are too few to find a {state} stride of "
                              f"{smin}-{smax} s; supply a longer clip")
+        if D_sil is None:
+            raise ValueError("gait features carry a silhouette row")
         period = analyse_period(D, D_sil, lo, hi, rate, state, RATIO_EPS * step_median)
         if period["status"] != "ok":
             raise ValueError(f"no gait period: {period['why']}")
@@ -841,7 +856,7 @@ def phase_tolerance(strides: int, stride_frames: float) -> float:
     return max(0.5 + 0.5 * strides, 0.07 * strides * stride_frames)
 
 
-def _window_drift(a: Analysis, s: int, e: int) -> dict:
+def _window_drift(a: Analysis, s: int, e: int) -> Json:
     clip = a.clip
     if e >= clip.count:
         return {"root_dx_px_per_loop": None, "ground_dy_px_per_loop": None, "root_drift_pct_body": None}
@@ -851,9 +866,9 @@ def _window_drift(a: Analysis, s: int, e: int) -> dict:
             "root_drift_pct_body": 100 * math.hypot(dx, dy) / a.body_height}
 
 
-def gait_window_metrics(a: Analysis, s: int, L: int) -> dict:
+def gait_window_metrics(a: Analysis, s: int, L: int) -> Json:
     """Seam, wrap, stride coverage, drift and step timing of the loop window [s, s + L)."""
-    D, per, clip = a.D, a.period, a.clip
+    D, per, clip = a.D, a.gait, a.clip
     n, e = len(D), s + L
     T, S = per["T_frames"], per["S_frames"]
     steps = a.steps
@@ -907,23 +922,25 @@ def gait_window_metrics(a: Analysis, s: int, L: int) -> dict:
         nearest = np.abs(np.argmin(block[rows], axis=1) - np.nonzero(rows)[0])
         metrics["nn_lag_median"] = float(np.median(nearest))
         metrics["duplicate_phase_fraction"] = (float(np.mean(np.abs(nearest - T_loc) <= 1.5))
-                                               if L >= T_loc - 1.5 else 0.0)
+                                               if T_loc - 1.5 <= L else 0.0)
     else:
         metrics["nn_lag_median"] = metrics["duplicate_phase_fraction"] = None
     metrics.update(_window_drift(a, s, e))
-    metrics["covers"] = ("one full stride (both steps)" if k_strides == 1 and abs(metrics["phase_error_frames_local"]) <= 1.0
+    one_stride = k_strides == 1 and abs(metrics["phase_error_frames_local"]) <= 1.0
+    metrics["covers"] = ("one full stride (both steps)" if one_stride
                          else "two strides (each phase twice)" if k_strides == 2 and abs(L - 2 * T_loc) <= 1.5
                          else f"{L / T_loc:.2f} strides (partial or irregular)")
     # Step durations: chain the per-frame step lag from the first frame through the window.
     h = per["_step_lags"]
     finite = h[np.isfinite(h)]
     fallback = float(np.median(finite)) if len(finite) else S / 2
-    chain, t = [], float(s)
-    while t < e - 0.5 and len(chain) < 2 * k_strides + 1:
-        j = round_half_up(t)
-        value = float(h[j]) if j < len(h) and np.isfinite(h[j]) else fallback
+    chain: list[float] = []
+    position = float(s)
+    while position < e - 0.5 and len(chain) < 2 * k_strides + 1:
+        at = round_half_up(position)
+        value = float(h[at]) if at < len(h) and np.isfinite(h[at]) else fallback
         chain.append(value)
-        t += value
+        position += value
     chain = chain[:2 * k_strides]
     metrics["step_durations_est"] = chain
     complete = len(chain) == 2 * k_strides
@@ -941,10 +958,10 @@ def gait_window_metrics(a: Analysis, s: int, L: int) -> dict:
     return metrics
 
 
-def classify_gait(a: Analysis, m: dict) -> dict:
+def classify_gait(a: Analysis, m: Json) -> Json:
     """valid-1-cycle, valid-2-cycle or rejected, with every reason and non-blocking notes."""
     s, e, L = m["start"], m["endExclusive"], m["frames"]
-    S = a.period["S_frames"]
+    S = a.gait["S_frames"]
     reasons, notes = [], []
     inside = [t for t in a.unusable if s <= t < e]
     if inside:
@@ -984,8 +1001,8 @@ def classify_gait(a: Analysis, m: dict) -> dict:
     return {"class": label, "reasons": reasons, "notes": notes}
 
 
-def _nms_by_start(rows: list[dict], keep: int) -> list[dict]:
-    picked = []
+def _nms_by_start(rows: list[Json], keep: int) -> list[Json]:
+    picked: list[Json] = []
     for row in rows:
         if all(abs(row["start"] - other["start"]) >= 3 for other in picked):
             picked.append(row)
@@ -994,16 +1011,16 @@ def _nms_by_start(rows: list[dict], keep: int) -> list[dict]:
     return picked
 
 
-def search_gait(a: Analysis) -> dict:
+def search_gait(a: Analysis) -> Json:
     """Best valid one-stride and two-stride windows (lowest unified seam score, starts 3+ apart)."""
-    n, S = len(a.D), a.period["S_frames"]
+    n, S = len(a.D), a.gait["S_frames"]
     lo = a.lengths["strideWindowFrames"][0]
     rS, r2S = round_half_up(S), round_half_up(2 * S)
-    lengths = {1: sorted({L for L in (rS - 1, rS, rS + 1) if L >= max(3, lo)}),
+    lengths = {1: sorted({L for L in (rS - 1, rS, rS + 1) if max(3, lo) <= L}),
                2: sorted({L for L in (r2S - 1, r2S, r2S + 1) if L >= 3})}
     bad = np.zeros(n + 2 * CONTEXT_RADIUS + 1, bool)
     bad[np.asarray(a.unusable, int) + CONTEXT_RADIUS] = True
-    found = {1: [], 2: []}
+    found: dict[int, list[Json]] = {1: [], 2: []}
     for k, options in lengths.items():
         for L in options:
             for s in range(0, min(n - L - CONTEXT_RADIUS, a.usable["endExclusive"] - L + 1)):
@@ -1013,15 +1030,15 @@ def search_gait(a: Analysis) -> dict:
                 verdict = classify_gait(a, metrics)
                 if verdict["class"] == f"valid-{k}-cycle":
                     found[k].append({**metrics, "classification": verdict})
-    for k in found:
-        found[k].sort(key=lambda row: (row["score"], row["start"], row["frames"]))
+    for k, rows in found.items():
+        rows.sort(key=lambda row: (row["score"], row["start"], row["frames"]))
         found[k] = _nms_by_start(found[k], TOP_WINDOWS)
     return {"oneCycle": found[1], "twoCycle": found[2]}
 
 
-def confidence_gait(a: Analysis, best: dict) -> dict:
+def confidence_gait(a: Analysis, best: Json) -> Json:
     """Weakest of periodicity, two-step evidence, seam, wrap, drift, smoothness and step timing."""
-    per = a.period
+    per = a.gait
     test = per["stride_two_step_test"]
     if test.get("distinct_steps"):
         two = _clamp((test["median_ratio"] - 1.0) / 0.5) * _clamp((test["fraction_mirror_farther"] - 0.5) / 0.4)
@@ -1035,7 +1052,8 @@ def confidence_gait(a: Analysis, best: dict) -> dict:
         "wrap_step": _clamp(1 - abs(math.log(max(1e-3, best["wrap_ratio"]))) / 0.7),
         "root_drift": _clamp(1 - (best["root_drift_pct_body"] or 0) / 3.0),
         "smoothness": _clamp((2.5 - smooth) / 1.0),
-        "step_timing": _clamp(1 - (best["step_asymmetry"] - 0.05) / 0.20) if best["step_asymmetry"] is not None else 0.5,
+        "step_timing": (_clamp(1 - (best["step_asymmetry"] - 0.05) / 0.20) if best["step_asymmetry"] is not None
+                        else 0.5),
     }
     review = [REVIEW_FIRST]
     if components["two_step_evidence"] < 0.5:
@@ -1052,7 +1070,7 @@ def confidence_gait(a: Analysis, best: dict) -> dict:
     return _confidence(components, review)
 
 
-def _confidence(components: dict, review: list[str]) -> dict:
+def _confidence(components: Json, review: list[str]) -> Json:
     overall = min(components.values())
     label = "high" if overall >= 0.7 else "medium" if overall >= 0.4 else "low"
     return {"components": components, "overall": overall, "label": label,
@@ -1062,13 +1080,13 @@ def _confidence(components: dict, review: list[str]) -> dict:
 
 # --------------------------------------------------------------------------- idle and hover windows
 
-def ambient_window_metrics(a: Analysis, s: int, L: int) -> dict:
+def ambient_window_metrics(a: Analysis, s: int, L: int) -> Json:
     """Closure (pose + 0.5 x velocity), amplitude and wrap of the loop window [s, s + L).
 
     The loop plays e-1 -> s where the source plays e-1 -> e, so a seamless loop needs
     F[s] = F[e] (pose) and F[s+1] - F[s] = F[e+1] - F[e] (velocity), in ordinary steps.
     """
-    D, DV, n, e = a.D, a.DV, len(a.D), s + L
+    D, DV, n, e = a.D, a.velocity, len(a.D), s + L
     step = a.step_median
     pose = float(D[s, e]) / step if e < n else None
     velocity = float(DV[s, e]) / step if e < n - 1 else None
@@ -1083,7 +1101,7 @@ def ambient_window_metrics(a: Analysis, s: int, L: int) -> dict:
     return metrics
 
 
-def classify_ambient(a: Analysis, m: dict) -> dict:
+def classify_ambient(a: Analysis, m: Json) -> Json:
     """valid-cycle or rejected for an idle/hover loop window."""
     reasons, notes = [], []
     if m["endExclusive"] > a.usable["endExclusive"]:
@@ -1106,15 +1124,15 @@ def classify_ambient(a: Analysis, m: dict) -> dict:
     return {"class": "rejected" if reasons else "valid-cycle", "reasons": reasons, "notes": notes}
 
 
-def _overlap(a: dict, b: dict) -> float:
+def _overlap(a: Json, b: Json) -> float:
     inter = max(0, min(a["endExclusive"], b["endExclusive"]) - max(a["start"], b["start"]))
     union = max(a["endExclusive"], b["endExclusive"]) - min(a["start"], b["start"])
-    return inter / union
+    return float(inter / union)
 
 
-def search_ambient(a: Analysis) -> list[dict]:
+def search_ambient(a: Analysis) -> list[Json]:
     """Closing idle/hover windows, best closure first, after non-maximum suppression (IoU > 0.5)."""
-    D, DV, n = a.D, a.DV, len(a.D)
+    D, DV, n = a.D, a.velocity, len(a.D)
     end = min(a.usable["endExclusive"], n)
     # amplitude[s, l] = max(D[s, s:s + l + 1]): running maximum along each row from the diagonal.
     shifted = np.zeros((n, n))
@@ -1131,8 +1149,8 @@ def search_ambient(a: Analysis) -> list[dict]:
         for s in starts[(closure <= CLOSURE_MAX_STEPS) & (amplitude >= AMPLITUDE_MIN_STEPS)]:
             rows.append((float(closure[s - starts[0]]), int(s), int(L)))
     rows.sort()
-    picked: list[dict] = []
-    for closure, s, L in rows:
+    picked: list[Json] = []
+    for _closure, s, L in rows:
         window = {"start": s, "endExclusive": s + L}
         if all(_overlap(window, other) <= 0.5 for other in picked):
             metrics = ambient_window_metrics(a, s, L)
@@ -1142,7 +1160,7 @@ def search_ambient(a: Analysis) -> list[dict]:
     return picked
 
 
-def pingpong_span(a: Analysis) -> dict:
+def pingpong_span(a: Analysis) -> Json:
     """The early calm span for a forward/reverse loop: from the usable start to the most
     extreme pose (largest distance from the first frame) within --max-seconds."""
     n = len(a.D)
@@ -1164,7 +1182,7 @@ def pingpong_span(a: Analysis) -> dict:
     return metrics
 
 
-def confidence_ambient(a: Analysis, best: dict, policy: str) -> dict:
+def confidence_ambient(a: Analysis, best: Json, policy: str) -> Json:
     review = [REVIEW_FIRST]
     if policy == "cycle":
         components = {"closure": _clamp((1.5 - best["closure_steps"]) / 1.0),
@@ -1183,12 +1201,12 @@ def confidence_ambient(a: Analysis, best: dict, policy: str) -> dict:
 # --------------------------------------------------------------------------- recommendation
 
 def kept_indices(a: Analysis, s: int, e: int) -> list[int]:
-    """Frames of [s, e) without held duplicates (the first frame is always kept)."""
+    """[s, e) 里去掉定格重复帧后的帧号（第一帧总是保留）。"""
     return [s] + [i for i in range(s + 1, e) if not a.holds[i]]
 
 
-def classify_window(a: Analysis, s: int, e: int) -> dict:
-    """Metrics plus classification for any caller-supplied window."""
+def classify_window(a: Analysis, s: int, e: int) -> Json:
+    """任意给定窗口 [s, e) 的指标和分类（valid-1-cycle、valid-2-cycle、valid-cycle 或 rejected 及原因）。"""
     if not 0 <= s < e <= len(a.D):
         raise ValueError(f"window {s}:{e} is outside the clip of {len(a.D)} frames")
     if a.kind == "gait":
@@ -1200,21 +1218,19 @@ def classify_window(a: Analysis, s: int, e: int) -> dict:
     return {**metrics, "classification": verdict}
 
 
-def recommend(a: Analysis, policy: str = "auto") -> dict:
-    """The loop to ship: the best valid window, or the pingpong span for idle/hover.
+def recommend(a: Analysis, policy: str = "auto") -> Json:
+    """要交付的循环：最好的有效窗口；待机、悬浮找不到闭合窗口时退回往返区间。
 
-    gait never pingpongs (a mirrored gait moonwalks). Raises ValueError, listing why, when
-    nothing qualifies.
-    """
+    步态从不往返（镜像的步态会倒滑）。什么都不合格时抛 ValueError 并说明原因。``policy`` 是 auto / cycle / pingpong。"""
     if a.kind == "gait":
         if policy == "pingpong":
             raise ValueError("walks never ping-pong: a mirrored gait moonwalks; gait loops are full cycles")
-        found = search_gait(a)
-        best = found["oneCycle"][0] if found["oneCycle"] else (found["twoCycle"][0] if found["twoCycle"] else None)
+        gait = search_gait(a)
+        best = gait["oneCycle"][0] if gait["oneCycle"] else (gait["twoCycle"][0] if gait["twoCycle"] else None)
         if best is None:
             raise ValueError("no loop window: every one- and two-stride window includes unusable frames, runs past "
                              "the drift-free range or fails the seam checks; review the clip manually")
-        return {"policy": "cycle", "window": best, "cycles": best["strides"], "candidates": found,
+        return {"policy": "cycle", "window": best, "cycles": best["strides"], "candidates": gait,
                 "confidence": confidence_gait(a, best)}
     found = search_ambient(a)
     if policy in ("auto", "cycle") and found:
@@ -1229,12 +1245,11 @@ def recommend(a: Analysis, policy: str = "auto") -> dict:
             "confidence": confidence_ambient(a, best, "pingpong")}
 
 
-def sequence_seam(clip: Clip, indices: Sequence[int]) -> dict | None:
-    """raster.seam_report of the played sequence on full-resolution source frames, inside
-    the union of their visible pixels (so the empty canvas does not dilute it)."""
+def sequence_seam(clip: Clip, indices: Sequence[int]) -> Json | None:
+    """按播放顺序在全分辨率源帧上算 raster.seam_report，只在这些帧可见像素的并集里量（空画布不稀释结果）。"""
     if len(indices) < 2:
         return None
-    cache: dict[int, np.ndarray] = {}
+    cache: dict[int, U8] = {}
     for index in indices:
         if index not in cache:
             cache[index] = clip.rgba(index)
@@ -1248,16 +1263,13 @@ def sequence_seam(clip: Clip, indices: Sequence[int]) -> dict | None:
 
 def build_selection(clip: Clip, out_dir: Path, indices: Sequence[int], durations: Sequence[int], *,
                     policy: str, method: str, review: str, kind: str | None = None,
-                    events: Sequence[dict] = (), extra: dict | None = None,
-                    window: tuple[int, int] | None = None) -> dict:
-    """A forge-frame-selection/v2 document for frames of ``clip`` (paths relative to ``out_dir``).
+                    events: Sequence[Json] = (), extra: Json | None = None,
+                    window: tuple[int, int] | None = None) -> Json:
+    """为 ``clip`` 的帧生成 forge-frame-selection/v2 文档（路径相对 ``out_dir``）。
 
-    sourceHashes and sourceFiles describe every source frame in [start, endExclusive), like
-    v1; sourceIndices are the played frames in order (repeats are holds), with one integer
-    duration each. ``window`` is the analysed range when it is wider than the played frames
-    (a loop whose last frames were held duplicates). fps is the source frame rate the
-    indices were sampled at.
-    """
+    sourceHashes 和 sourceFiles 描述 [start, endExclusive) 里的每个源帧（同 v1）；sourceIndices 是按播放顺序的
+    帧（重复即定格），每帧一个整数时长。``window`` 是比播放帧更宽的分析范围（最后几帧是定格重复时）。
+    fps 是帧号采样时的源帧率。"""
     if not indices or len(indices) != len(durations):
         raise ValueError("a selection needs one duration per selected frame")
     if policy not in LOOP_POLICIES:
@@ -1276,12 +1288,11 @@ def build_selection(clip: Clip, out_dir: Path, indices: Sequence[int], durations
     return document
 
 
-def read_selection(path: Path) -> dict:
-    """Read a forge-frame-selection v1 or v2 document and normalise it.
+def read_selection(path: Path) -> Json:
+    """读 forge-frame-selection v1 或 v2 文档并统一格式。
 
-    Returns the raw document under ``raw`` plus ``indices`` (played source frames),
-    ``durations`` (ms; from fps for v1), ``fps`` (Fraction or None) and ``policy``.
-    """
+    返回原文档 ``raw``，以及 ``indices``（播放的源帧）、``durations``（毫秒；v1 按 fps 算）、``fps``
+    （Fraction 或 None）和 ``policy``。格式不对时抛 ValueError。"""
     try:
         data = core_files.read_json(path, strict=True)  # UTF-8 with or without a BOM (D28)
     except ValueError as error:
@@ -1325,14 +1336,13 @@ def read_selection(path: Path) -> dict:
         raise ValueError(f"selection loopPolicy must be one of {', '.join(LOOP_POLICIES)}")
     if not isinstance(data.get("events"), list):
         raise ValueError("selection events must be a list")
-    rate = parse_fps(data["fps"]) if data.get("fps") is not None else None
+    declared = parse_fps(data["fps"]) if data.get("fps") is not None else None
     return {"raw": data, "schema": schema, "start": start, "endExclusive": end, "hashes": hashes, "files": files,
-            "indices": indices, "durations": durations, "fps": rate, "policy": policy}
+            "indices": indices, "durations": durations, "fps": declared, "policy": policy}
 
 
-def verify_selection(selection: dict, selection_path: Path, frames_dir: Path, clip: Clip | None = None) -> list[Path]:
-    """Check that a selection names ``frames_dir`` and that every frame it covers is unchanged
-    (against ``clip``'s hashes when the clip is already loaded)."""
+def verify_selection(selection: Json, selection_path: Path, frames_dir: Path, clip: Clip | None = None) -> list[Path]:
+    """核对选择指向的是 ``frames_dir``，并且它覆盖的每一帧都没变（已加载 ``clip`` 时用它的哈希）。返回帧路径列表。"""
     if not resolve_directory(selection["raw"]["sourceDirectory"], selection_path, frames_dir):
         raise ValueError("selection schema/source directory mismatch: it was made for another frames directory")
     paths = clip.paths if clip is not None else frame_paths(frames_dir, 1)
@@ -1353,7 +1363,7 @@ _BACKGROUND = (238, 232, 220)
 _PANEL = (24, 27, 32)
 
 
-def _font() -> ImageFont.ImageFont:
+def _font() -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
@@ -1366,13 +1376,13 @@ def _aid_box(clip: Clip, indices: Iterable[int]) -> tuple[int, int, int, int]:
     x1, y1 = boxes[:, 2].max(), boxes[:, 3].max()
     mx, my = 0.06 * (x1 - x0) + 2, 0.06 * (y1 - y0) + 2
     return (max(0, int(x0 - mx)), max(0, int(y0 - my)),
-            min(clip.size[0], int(math.ceil(x1 + mx))), min(clip.size[1], int(math.ceil(y1 + my))))
+            min(clip.size[0], math.ceil(x1 + mx)), min(clip.size[1], math.ceil(y1 + my)))
 
 
-def _tile(pixels: np.ndarray, box: Sequence[int], width: int) -> Image.Image:
+def _tile(pixels: Array, box: Sequence[int], width: int) -> Image.Image:
     """Frame crop composited on a light background and scaled to ``width`` (nearest when enlarged 2x+)."""
     crop = Image.fromarray(_crop(pixels, box))
-    base = Image.new("RGBA", crop.size, _BACKGROUND + (255,))
+    base = Image.new("RGBA", crop.size, (*_BACKGROUND, 255))
     base.alpha_composite(crop)
     height = max(1, round_half_up(crop.height * width / crop.width))
     method = Image.Resampling.NEAREST if width >= 2 * crop.width else Image.Resampling.LANCZOS
@@ -1383,11 +1393,12 @@ def _gif_delays(durations: Sequence[int]) -> list[int]:
     """GIF delays (10 ms units) whose running sum tracks the exact ms timeline; at least 20 ms."""
     cumulative = np.concatenate([[0], np.cumsum(durations)])
     ticks = [round_half_up(value / 10) for value in cumulative]
-    return [max(20, 10 * (b - a)) for a, b in zip(ticks, ticks[1:])]
+    return [max(20, 10 * (b - a)) for a, b in itertools.pairwise(ticks)]
 
 
 def aid_loop_gif(clip: Clip, indices: Sequence[int], durations: Sequence[int], label: str, out: Path,
-                 passes: int = 3) -> dict:
+                 passes: int = 3) -> Json:
+    """按 ``indices`` 的顺序、``durations`` 的时长把帧播 ``passes`` 遍写成 GIF（第一帧顶上有橙色条标出接缝）。"""
     box = _aid_box(clip, indices)
     width = 240 if len(indices) <= 32 else 160
     tiles = {i: _tile(clip.rgba(i), box, width) for i in sorted(set(indices))}
@@ -1410,8 +1421,8 @@ def aid_loop_gif(clip: Clip, indices: Sequence[int], durations: Sequence[int], l
     return {"frames": len(frames), "delays_ms_total": int(sum(delays)), "exact_ms_total": int(sum(durations)) * passes}
 
 
-def _heat(a: np.ndarray, b: np.ndarray, box: Sequence[int], size: tuple[int, int]) -> Image.Image:
-    def composite(pixels):
+def _heat(a: Array, b: Array, box: Sequence[int], size: tuple[int, int]) -> Image.Image:
+    def composite(pixels: Array) -> Array:
         rgba = _crop(pixels, box).astype(np.float32) / 255
         return rgba[..., :3] * rgba[..., 3:] + np.array(_BACKGROUND, np.float32) / 255 * (1 - rgba[..., 3:])
     diff = (np.abs(composite(a) - composite(b)).max(axis=-1) * 255).astype(np.uint8)
@@ -1434,7 +1445,8 @@ def aid_seam(clip: Clip, panels: Sequence[tuple[str, int]], successor: int | Non
     zoom = [_tile(pixels[i], lower, 2 * width) for _, i in panels[:2]]
     columns = len(tiles) + (1 if successor is not None else 0)
     zoom_top = 26 + th + 22 + 18
-    sheet = Image.new("RGB", (max(columns * width, 4 * width + 10), zoom_top + zoom[0].height + 10 + 16 * len(text) + 8),
+    sheet = Image.new("RGB", (max(columns * width, 4 * width + 10),
+                              zoom_top + zoom[0].height + 10 + 16 * len(text) + 8),
                       _PANEL)
     draw, font = ImageDraw.Draw(sheet), _font()
     draw.text((6, 6), title, fill=(255, 255, 255), font=font)
@@ -1446,7 +1458,7 @@ def aid_seam(clip: Clip, panels: Sequence[tuple[str, int]], successor: int | Non
         first = panels[1][1]
         sheet.paste(_heat(pixels[first], pixels[successor], box, (width, th)), (len(tiles) * width, 26))
         draw.text((len(tiles) * width + 4, 26 + th + 4), "|loop first - source next|", fill=(230, 230, 230), font=font)
-    for column, (image, (name, index)) in enumerate(zip(zoom, panels[:2])):
+    for column, (image, (name, index)) in enumerate(zip(zoom, panels[:2], strict=False)):
         sheet.paste(image, (column * (2 * width + 10), zoom_top))
         draw.text((column * (2 * width + 10) + 4, zoom_top - 16), f"lower body 2x: {name} {index}",
                   fill=(230, 230, 230), font=font)
@@ -1457,8 +1469,8 @@ def aid_seam(clip: Clip, panels: Sequence[tuple[str, int]], successor: int | Non
     raster.save_png(sheet, out)
 
 
-def _silhouette(pixels: np.ndarray, color: tuple[int, int, int]) -> Image.Image:
-    out = np.zeros(pixels.shape[:2] + (4,), np.uint8)
+def _silhouette(pixels: Array, color: tuple[int, int, int]) -> Image.Image:
+    out = np.zeros((*pixels.shape[:2], 4), np.uint8)
     out[..., :3] = color
     out[..., 3] = (pixels[..., 3].astype(np.float32) * 0.55).astype(np.uint8)
     return Image.fromarray(out)
@@ -1485,7 +1497,11 @@ def aid_onion(clip: Clip, pairs: Sequence[tuple[str, int, int]], title: str, out
     raster.save_png(sheet, out)
 
 
-def aid_timeline(a: Analysis, window: dict, out: Path) -> None:
+def _chart_y(value: float, lo: float, span: float, top: int, bottom: int) -> float:
+    return float(bottom - (value - lo) / span * (bottom - top))
+
+
+def aid_timeline(a: Analysis, window: Json, out: Path) -> None:
     """Per-frame chart: unusable frames, holds, the drift limit, the chosen window and the
     cadence evidence (gait: local period and two-step ratio; idle/hover: distance from the
     window start and the drift deviation)."""
@@ -1494,17 +1510,20 @@ def aid_timeline(a: Analysis, window: dict, out: Path) -> None:
     width, height, left = n * step_px + 80, 300, 60
     sheet = Image.new("RGB", (width, height), (250, 250, 248))
     draw, font = ImageDraw.Draw(sheet), _font()
-    x = lambda frame: left + frame * step_px  # noqa: E731
+
+    def x(frame: int) -> int:
+        return left + frame * step_px
+
     draw.rectangle((x(window["start"]), 20, x(window["endExclusive"]) - 1, 240), fill=(214, 238, 214))
     for frame in a.unusable:
         draw.rectangle((x(frame), 20, x(frame + 1) - 1, 240), fill=(244, 204, 204))
-    for frame in np.nonzero(a.holds)[0]:
-        draw.rectangle((x(int(frame)), 232, x(int(frame) + 1) - 1, 240), fill=(120, 120, 120))
+    for held in np.nonzero(a.holds)[0]:
+        draw.rectangle((x(int(held)), 232, x(int(held) + 1) - 1, 240), fill=(120, 120, 120))
     if a.usable["endExclusive"] < n:
         draw.line((x(a.usable["endExclusive"]), 16, x(a.usable["endExclusive"]), 244), fill=(230, 120, 0), width=2)
     if a.kind == "gait":
-        series = [("local period (frames)", a.period["_local_period"], (40, 80, 200), a.period["S_frames"]),
-                  ("two-step ratio", a.period["_two_step_ratio"], (180, 60, 160), LOCAL_TWO_STEP_MIN)]
+        series = [("local period (frames)", a.gait["_local_period"], (40, 80, 200), a.gait["S_frames"]),
+                  ("two-step ratio", a.gait["_two_step_ratio"], (180, 60, 160), LOCAL_TWO_STEP_MIN)]
     else:
         series = [("distance from window start (steps)", a.D[window["start"]] / a.step_median, (40, 80, 200), None),
                   ("drift / tolerance", a.usable["_deviation"], (180, 60, 160), 1.0)]
@@ -1517,13 +1536,13 @@ def aid_timeline(a: Analysis, window: dict, out: Path) -> None:
         lo_v = min(float(good.min()), reference if reference is not None else float(good.min()))
         hi_v = max(float(good.max()), reference if reference is not None else float(good.max()))
         span = hi_v - lo_v or 1.0
-        y = lambda v: bottom - (v - lo_v) / span * (bottom - top)  # noqa: E731
+        scale = (lo_v, span, top, bottom)
         if reference is not None:
-            draw.line((left, y(reference), x(n), y(reference)), fill=(150, 150, 150))
+            draw.line((left, _chart_y(reference, *scale), x(n), _chart_y(reference, *scale)), fill=(150, 150, 150))
         for i in range(n - 1):  # consecutive measured frames only: gaps stay gaps
             if i + 1 < len(finite) and math.isfinite(finite[i]) and math.isfinite(finite[i + 1]):
-                draw.line(((x(i) + step_px / 2, y(finite[i])), (x(i + 1) + step_px / 2, y(finite[i + 1]))),
-                          fill=color, width=2)
+                draw.line(((x(i) + step_px / 2, _chart_y(finite[i], *scale)),
+                           (x(i + 1) + step_px / 2, _chart_y(finite[i + 1], *scale))), fill=color, width=2)
         draw.text((left + 4, top - 10), f"{name}: {lo_v:.2f}..{hi_v:.2f}", fill=color, font=font)
     for frame in range(0, n + 1, 10):
         draw.line((x(frame), 244, x(frame), 250), fill=(60, 60, 60))
@@ -1534,8 +1553,8 @@ def aid_timeline(a: Analysis, window: dict, out: Path) -> None:
     raster.save_png(sheet, out)
 
 
-def write_aids(a: Analysis, rec: dict, indices: Sequence[int], durations: Sequence[int], directory: Path) -> dict:
-    """3x loop GIF, seam close-up, onion skin and timeline for the recommendation."""
+def write_aids(a: Analysis, rec: Json, indices: Sequence[int], durations: Sequence[int], directory: Path) -> Json:
+    """为推荐的循环写审阅辅助图：循环三遍的 GIF、接缝特写、洋葱皮和时间线。返回各文件的相对路径和 GIF 时长。"""
     directory.mkdir()
     w = rec["window"]
     s, e, n = w["start"], w["endExclusive"], a.clip.count
@@ -1567,7 +1586,7 @@ def write_aids(a: Analysis, rec: dict, indices: Sequence[int], durations: Sequen
 
 # --------------------------------------------------------------------------- stride and entry frame
 
-def _band_shift(a_band: np.ndarray, b_band: np.ndarray, max_shift: int) -> tuple[float, float] | None:
+def _band_shift(a_band: Array, b_band: Array, max_shift: int) -> tuple[float, float] | None:
     """Horizontal motion (px, positive = right) that best maps band A onto band B, and the
     mismatch relative to their mass; None when either band is empty."""
     mass = float(a_band.sum() + b_band.sum())
@@ -1590,19 +1609,15 @@ def _band_shift(a_band: np.ndarray, b_band: np.ndarray, max_shift: int) -> tuple
     return d, float(cost[best]) / mass
 
 
-def measure_stride(clip: Clip, start: int, end: int, holds: np.ndarray, *, band_rows: int | None = None,
-                   max_shift: int | None = None) -> dict:
-    """Stride per source frame from the ground band of [start, end).
+def stride_from_ground(clip: Clip, start: int, end: int, holds: Array, *, band_rows: int | None = None,
+                   max_shift: int | None = None) -> Json:
+    """量 [start, end) 每个源帧的步幅。
 
-    The band is the rows just above the floor (the 90th percentile of the per-frame ground
-    rows), where only planted feet appear. For each pair of consecutive distinct frames the
-    band of the next frame is matched against the band of the previous one; the planted
-    foot moves with the ground. Stride per frame = |median ground motion - root motion|,
-    with the root motion the slope of the body centroid, so a treadmill clip and a clip
-    that walks across the canvas measure the same.
-    """
-    masks = {}
-    rows = []
+    地面带是地板（各帧地面行的第 90 百分位）上方几行，只有踩地的脚会出现在那里。每对相邻的不同帧，把后一帧的
+    地面带和前一帧的对齐：踩地的脚随地面移动。每帧步幅 = |地面移动的中位数 - 根运动|，根运动是身体重心的斜率，
+    所以原地跑步机式的片段和走过画面的片段量出来一样。"""
+    masks: dict[int, Bools] = {}
+    rows: list[int] = []
     for index in range(start, end):
         mask = clip.rgba(index)[..., 3] > raster.BODY_ALPHA_THRESHOLD
         masks[index] = mask
@@ -1615,8 +1630,8 @@ def measure_stride(clip: Clip, start: int, end: int, holds: np.ndarray, *, band_
     band = band_rows or max(2, round_half_up(BAND_FRACTION * body))
     shift_limit = max_shift or max(8, round_half_up(0.25 * body))
     distinct = [i for i in range(start, end) if i == start or not holds[i]]
-    pairs = []
-    for first, second in zip(distinct, distinct[1:]):
+    pairs: list[Json] = []
+    for first, second in itertools.pairwise(distinct):
         a = masks[first][max(0, floor - band):floor].astype(np.float32)
         b = masks[second][max(0, floor - band):floor].astype(np.float32)
         result = _band_shift(a, b, shift_limit)
@@ -1640,7 +1655,8 @@ def measure_stride(clip: Clip, start: int, end: int, holds: np.ndarray, *, band_
         raise ValueError(f"only {len(used)} frame pairs show a planted foot in the ground band "
                          f"(rows {floor - band}-{floor - 1}); measure-stride needs a gait with ground contact")
     finite = np.isfinite(clip.cx[start:end])
-    root = float(np.polyfit(np.arange(start, end)[finite], clip.cx[start:end][finite], 1)[0]) if finite.sum() >= 2 else 0.0
+    root = (float(np.polyfit(np.arange(start, end)[finite], clip.cx[start:end][finite], 1)[0])
+            if finite.sum() >= 2 else 0.0)
     ground_motion = float(np.median(used))
     stride = abs(ground_motion - root)
     floor_px = max(MIN_STRIDE[0], MIN_STRIDE[1] * body)
@@ -1651,7 +1667,7 @@ def measure_stride(clip: Clip, start: int, end: int, holds: np.ndarray, *, band_
     return {"stridePxPerFrame": stride, "groundMotionPxPerFrame": ground_motion, "rootMotionPxPerFrame": root,
             "direction": ("ground moves left (the subject faces right)" if ground_motion - root < 0
                           else "ground moves right (the subject faces left)"),
-            "pairsUsed": int(len(used)), "pairsTotal": len(pairs),
+            "pairsUsed": len(used), "pairsTotal": len(pairs),
             "spreadPx": float(np.percentile(used, 75) - np.percentile(used, 25)),
             "band": {"rows": [floor - band, floor], "floorRow": floor, "heightPx": band},
             "method": ("planted-foot band matching: per pair of distinct frames, the horizontal shift that best maps "
@@ -1660,18 +1676,15 @@ def measure_stride(clip: Clip, start: int, end: int, holds: np.ndarray, *, band_
             "pairs": pairs}
 
 
-def entry_frame(clip: Clip, indices: Sequence[int], rest: np.ndarray, band_rows: int) -> dict:
-    """The loop frame most like the rest pose: stance anchors aligned, then silhouette XOR.
+def entry_frame(clip: Clip, indices: Sequence[int], rest: Array, band_rows: int) -> Json:
+    """循环里最像站立姿势的帧：先对齐站姿锚点，再比剪影的异或。
 
-    ``rest`` is the rest-pose mask and ``indices`` the played frames (repeats allowed; the
-    first position wins a tie). Each frame's stance anchor (forge_core anchor_from_mask
-    'stance') is moved onto the rest anchor by whole pixels; the XOR count over the rest
-    area ranks the frames (0 = identical silhouette).
-    """
+    ``rest`` 是站立姿势的掩码，``indices`` 是播放的帧（可重复，平分时取前面的）。每帧的站姿锚点
+    （raster.anchor_from_mask 的 'stance'）按整像素移到站立锚点上，按站立面积里异或的像素数排序（0 表示剪影相同）。"""
     rest_anchor = raster.anchor_from_mask(rest, "stance", band_rows)
     rest_area = float(rest.sum())
     h, w = rest.shape
-    measured: dict[int, dict] = {}
+    measured: dict[int, Json] = {}
     for index in dict.fromkeys(indices):
         mask = clip.rgba(index)[..., 3] > raster.BODY_ALPHA_THRESHOLD
         if not mask.any():
@@ -1697,17 +1710,17 @@ def entry_frame(clip: Clip, indices: Sequence[int], rest: np.ndarray, band_rows:
             "perFrame": scores}
 
 
-# --------------------------------------------------------------------------- CLI
+# --------------------------------------------------------------------------- reports
 
-def qa_envelope(status: str, method: str, checks: list[dict], inputs: list[dict], outputs: list[dict], *,
-        tool: dict | None = None) -> dict:
-    """A common.schema qaEnvelope (no createdAt, so reruns stay byte-identical)."""
+def qa_envelope(status: str, method: str, checks: list[Json], inputs: list[Json], outputs: list[Json], *,
+                tool: Json | None = None) -> Json:
+    """common.schema 的 qaEnvelope（不带 createdAt，所以重跑的结果逐字节相同）。"""
     return {"status": status, "method": method, "notProven": list(NOT_PROVEN), "checks": checks,
             "inputs": inputs, "outputs": outputs,
             "tool": tool or {"name": "gait_loop", "version": GAIT_LOOP_VERSION}}
 
 
-def frame_refs(clip: Clip, base: Path, indices: Iterable[int]) -> list[dict]:
+def frame_refs(clip: Clip, base: Path, indices: Iterable[int]) -> list[Json]:
     return [file_ref(clip.paths[i], base, clip.hashes[i]) for i in sorted(set(indices))]
 
 
@@ -1719,23 +1732,43 @@ def _strip_private(value: Any) -> Any:
     return value
 
 
-def cmd_select(args: argparse.Namespace) -> dict:
-    out = Path(args.output_dir)
-    analysis = analyse(args.frames_dir, args.fps, args.kind, args.state, dedupe_cap=args.dedupe_cap,
-                       drift_tolerance=args.drift_tolerance, min_seconds=args.min_seconds,
-                       max_seconds=args.max_seconds)
+# --------------------------------------------------------------------------- library entry points
+
+POLICY_CHOICES = ("auto", "cycle", "pingpong")
+
+
+def select(frames_dir: Path, output_dir: Path, *, fps: Any, kind: str = "gait", state: str = "run",
+           policy: str = "auto", dedupe_cap: float = DEDUPE_CAP, drift_tolerance: float | None = None,
+           min_seconds: float = 0.5, max_seconds: float = 4.0, evaluate: Sequence[tuple[int, int]] = (),
+           aids: bool = True) -> Json:
+    """挑循环：分析 ``frames_dir`` 的帧，把推荐的循环写进新目录 ``output_dir``。
+
+    写出 selection.json（v2 帧选择）、loop-report.json，``aids`` 为真时还有 aids/ 下的循环三遍 GIF、
+    接缝特写、洋葱皮和时间线。``fps`` 是源视频帧率（数字或 ``N/D``）；``kind`` 是 gait / idle / hover，
+    ``state``（步态）是 run / walk；``policy``（待机、悬浮）是 auto / cycle / pingpong，步态只能循环。
+    ``evaluate`` 是另外要分类的 [start, endExclusive) 窗口，结果在报告的 evaluated 里。
+    ``drift_tolerance`` 不给时，待机、悬浮用 DRIFT_TOLERANCE，步态用 GAIT_DRIFT_TOLERANCE。
+
+    返回摘要（output、selection、metadata、status、policy、start、endExclusive、frames、confidence）。
+    找不到循环、输出目录已存在、帧在运行中被改动时抛 ValueError（或 FileExistsError），什么都不写。
+    """
+    if policy not in POLICY_CHOICES:
+        raise ValueError(f"policy must be one of {', '.join(POLICY_CHOICES)}")
+    out = Path(output_dir)
+    analysis = analyse(frames_dir, fps, kind, state, dedupe_cap=dedupe_cap, drift_tolerance=drift_tolerance,
+                       min_seconds=min_seconds, max_seconds=max_seconds)
     clip = analysis.clip
-    rec = recommend(analysis, args.policy)
+    rec = recommend(analysis, policy)
     w = rec["window"]
     indices = kept_indices(analysis, w["start"], w["endExclusive"])
     durations = kept_durations(w["start"], w["endExclusive"], indices, clip.fps)
-    evaluated = [classify_window(analysis, s, e) for s, e in (parse_interval(item) for item in args.evaluate)]
+    evaluated = [classify_window(analysis, int(s), int(e)) for s, e in evaluate]
     played = indices + indices[-2:0:-1] if rec["policy"] == "pingpong" else indices
     seam = sequence_seam(clip, played)
     confidence = rec["confidence"]
     if analysis.kind == "gait":
-        per = analysis.period
-        method = (f"gait_loop select ({args.state}): harmonic least-squares period {per['T_frames']:.2f} frames, "
+        per = analysis.gait
+        method = (f"gait_loop select ({state}): harmonic least-squares period {per['T_frames']:.2f} frames, "
                   f"{per['verdict']} half-period guard, unified seam score")
     else:
         method = (f"gait_loop select ({analysis.kind}): pose + 0.5 x velocity closure with non-maximum suppression"
@@ -1747,7 +1780,7 @@ def cmd_select(args: argparse.Namespace) -> dict:
             extra={"cycles": rec["cycles"], "confidence": {"label": confidence["label"],
                                                            "overall": confidence["overall"]},
                    "seam": seam})
-        aids = None if args.no_aids else write_aids(analysis, rec, indices, durations, stage / "aids")
+        written = write_aids(analysis, rec, indices, durations, stage / "aids") if aids else None
         write_selection_files(stage, {"selection.json": selection})
         checks = [{"id": "loop-found", "status": "pass", "value": [w["start"], w["endExclusive"]]},
                   {"id": "confidence", "status": "pass" if confidence["overall"] >= 0.4 else "warn",
@@ -1758,10 +1791,10 @@ def cmd_select(args: argparse.Namespace) -> dict:
             checks.insert(1, {"id": "seam_over_p95", "status": "pass" if seam["seam_over_p95"] <= 1.0 else "warn",
                               "value": seam["seam_over_p95"], "threshold": 1.0})
         if analysis.kind == "gait":
-            checks.insert(1, {"id": "half-period-guard", "status": "pass", "value": analysis.period["verdict"]})
+            checks.insert(1, {"id": "half-period-guard", "status": "pass", "value": analysis.gait["verdict"]})
         outputs = [file_ref(stage / "selection.json", stage)]
-        if aids:
-            outputs += [file_ref(stage / aids[key], stage) for key in ("loop3x", "seam", "onion", "timeline")]
+        if written:
+            outputs += [file_ref(stage / written[key], stage) for key in ("loop3x", "seam", "onion", "timeline")]
         report = {
             "schema": "video2dsprite.loop_report.v1",
             "tool": {"name": "gait_loop", "version": GAIT_LOOP_VERSION},
@@ -1782,9 +1815,9 @@ def cmd_select(args: argparse.Namespace) -> dict:
                                "seam": seam},
             "candidates": rec["candidates"],
             "evaluated": evaluated,
-            "aids": aids,
+            "aids": written,
             "qa": qa_envelope("needs-visual-review", method, checks,
-                      frame_refs(clip, stage, range(clip.count)), outputs),
+                              frame_refs(clip, stage, range(clip.count)), outputs),
         }
         write_selection_files(stage, {"loop-report.json": report})
     return {"output": str(out), "selection": str(out / "selection.json"), "metadata": str(out / "loop-report.json"),
@@ -1792,64 +1825,84 @@ def cmd_select(args: argparse.Namespace) -> dict:
             "endExclusive": w["endExclusive"], "frames": len(indices), "confidence": confidence["label"]}
 
 
-def cmd_measure_stride(args: argparse.Namespace) -> dict:
-    out = Path(args.output_dir)
-    rate = parse_fps(args.fps)
-    if args.band_rows is not None and args.band_rows < 1:
-        raise ValueError("--band-rows must be at least 1")
-    if args.px_per_unit is not None and not (math.isfinite(args.px_per_unit) and args.px_per_unit > 0):
-        raise ValueError("--px-per-unit must be a positive number")
-    clip = load_clip(Path(args.frames_dir), rate, 2, allow_blank=True, keep_reduced=True)
-    selection = None
-    if args.selection:
-        selection = read_selection(args.selection)
-        verify_selection(selection, args.selection, args.frames_dir, clip)
-        start, end = selection["start"], selection["endExclusive"]
-        loop = list(selection["indices"])
-        cycles = selection["raw"].get("cycles", 1)
+def measure_stride(frames_dir: Path, output_dir: Path, *, fps: Any, selection: Path | None = None,
+                   frame_range: tuple[int, int] | None = None, rest_frame: int | None = None,
+                   rest: Path | None = None, band_rows: int | None = None, px_per_unit: float | None = None,
+                   dedupe_cap: float = DEDUPE_CAP) -> Json:
+    """量步幅：每帧步幅（像素）和最像站立姿势的入场帧，写进新目录 ``output_dir`` 的 stride.json。
+
+    量哪段：``selection``（v1/v2 帧选择，会核对帧的哈希；这时还会写一份加上 stridePxPerFrame、
+    entryFrame、cadenceMs 的 selection.json）或 ``frame_range``（[start, endExclusive)），都不给时量全部帧，
+    两个只能给一个。站立姿势：``rest_frame``（帧号，默认 0）或 ``rest``（同画布的 PNG），只能给一个。
+    ``px_per_unit``（源像素 / 世界单位）给了时多算 strideWorldUnits 和 speedRef。
+
+    返回摘要（output、metadata、stridePxPerFrame、entryFrame，有选择时还有 selection）。
+    """
+    if selection is not None and frame_range is not None:
+        raise ValueError("measure stride over a selection or a frame range, not both")
+    if rest is not None and rest_frame is not None:
+        raise ValueError("give the rest pose as a frame index or a PNG, not both")
+    out = Path(output_dir)
+    rate = parse_fps(fps)
+    if band_rows is not None and band_rows < 1:
+        raise ValueError("band_rows must be at least 1")
+    if px_per_unit is not None and not (math.isfinite(px_per_unit) and px_per_unit > 0):
+        raise ValueError("px_per_unit must be a positive number")
+    clip = load_clip(Path(frames_dir), rate, 2, allow_blank=True, keep_reduced=True)
+    chosen: Json | None = None
+    if selection is not None:
+        chosen = read_selection(selection)
+        verify_selection(chosen, selection, frames_dir, clip)
+        start, end = chosen["start"], chosen["endExclusive"]
+        loop = list(chosen["indices"])
+        cycles = chosen["raw"].get("cycles", 1)
         if type(cycles) is not int or cycles < 1:
             raise ValueError("selection cycles must be a whole number >= 1")
     else:
-        start, end = parse_interval(args.range) if args.range else (0, clip.count)
+        start, end = frame_range if frame_range is not None else (0, clip.count)
+        if not 0 <= start < end:
+            raise ValueError(f"frame range needs 0 <= start < endExclusive, got {start}:{end}")
         if end > clip.count:
-            raise ValueError(f"--range ends after the last frame ({clip.count} frames)")
+            raise ValueError(f"the frame range ends after the last frame ({clip.count} frames)")
         loop = list(range(start, end))
         cycles = 1
     if end - start < 3:
         raise ValueError("measure-stride needs at least 3 frames")
     feats = extract_features(clip, "gait", register=False)
     clip.reduced = None
-    holds = detect_holds(feats["steps255"], args.dedupe_cap)
-    stride = measure_stride(clip, start, end, holds, band_rows=args.band_rows)
-    if args.rest:
-        rest_image, rest_info = raster.load_rgba(args.rest)
+    holds = detect_holds(feats["steps255"], dedupe_cap)
+    stride = stride_from_ground(clip, start, end, holds, band_rows=band_rows)
+    rest_ref: Json
+    if rest is not None:
+        rest_image, rest_info = raster.load_rgba(rest)
         if rest_image.size != clip.size:
-            raise ValueError(f"--rest is {rest_image.size[0]}x{rest_image.size[1]}; the frames are "
+            raise ValueError(f"the rest pose is {rest_image.size[0]}x{rest_image.size[1]}; the frames are "
                              f"{clip.size[0]}x{clip.size[1]} (use the same registered canvas)")
-        rest = np.asarray(rest_image.getchannel("A")) > raster.BODY_ALPHA_THRESHOLD
-        rest_ref = {"file": Path(args.rest).name, "sha256": rest_info["sha256"]}
+        rest_mask: Bools = np.asarray(rest_image.getchannel("A")) > raster.BODY_ALPHA_THRESHOLD
+        rest_ref = {"file": Path(rest).name, "sha256": rest_info["sha256"]}
     else:
-        if not 0 <= args.rest_frame < clip.count:
-            raise ValueError(f"--rest-frame must be in [0, {clip.count})")
-        rest = clip.rgba(args.rest_frame)[..., 3] > raster.BODY_ALPHA_THRESHOLD
-        rest_ref = {"frame": args.rest_frame, "file": clip.names[args.rest_frame]}
-    if not rest.any():
+        frame = 0 if rest_frame is None else rest_frame
+        if not 0 <= frame < clip.count:
+            raise ValueError(f"rest_frame must be in [0, {clip.count})")
+        rest_mask = clip.rgba(frame)[..., 3] > raster.BODY_ALPHA_THRESHOLD
+        rest_ref = {"frame": frame, "file": clip.names[frame]}
+    if not rest_mask.any():
         raise ValueError("the rest pose has no body pixels")
-    entry = entry_frame(clip, loop, rest, stride["band"]["heightPx"])
+    entry = entry_frame(clip, loop, rest_mask, stride["band"]["heightPx"])
     entry["rest"] = rest_ref
     cycle_frames = (end - start) / cycles
-    cycle = {"frames": cycle_frames, "cycles": cycles, "lengthPx": stride["stridePxPerFrame"] * cycle_frames,
-             "cadenceMs": float(sum(selection["durations"])) / cycles if selection else
-             float(Fraction(1000) * Fraction(cycle_frames) / rate)}
-    if args.px_per_unit:
-        cycle["strideWorldUnits"] = cycle["lengthPx"] / args.px_per_unit
+    cycle: Json = {"frames": cycle_frames, "cycles": cycles, "lengthPx": stride["stridePxPerFrame"] * cycle_frames,
+                   "cadenceMs": float(sum(chosen["durations"])) / cycles if chosen else
+                   float(Fraction(1000) * Fraction(cycle_frames) / rate)}
+    if px_per_unit:
+        cycle["strideWorldUnits"] = cycle["lengthPx"] / px_per_unit
         cycle["speedRef"] = cycle["strideWorldUnits"] * 1000 / cycle["cadenceMs"]
     with core_files.staged_output(out) as stage:
         outputs = []
-        if selection is not None:
-            raw = dict(selection["raw"])
+        if chosen is not None:
+            raw = dict(chosen["raw"])
             if raw["schema"] == SELECTION_V1:
-                raw = build_selection(clip, stage, selection["indices"], selection["durations"], policy="cycle",
+                raw = build_selection(clip, stage, chosen["indices"], chosen["durations"], policy="cycle",
                                       method="gait_loop measure-stride (v1 selection converted to v2)",
                                       review=REVIEW_FIRST, kind="gait")
             else:
@@ -1860,9 +1913,9 @@ def cmd_measure_stride(args: argparse.Namespace) -> dict:
                 raw.update({"strideWorldUnits": cycle["strideWorldUnits"], "speedRef": cycle["speedRef"]})
             write_selection_files(stage, {"selection.json": raw})
             outputs.append(file_ref(stage / "selection.json", stage))
+        spread_ok = stride["spreadPx"] <= 0.25 * max(1.0, stride["stridePxPerFrame"])
         checks = [{"id": "stride-pairs", "status": "pass", "value": stride["pairsUsed"], "threshold": 2},
-                  {"id": "stride-spread-px", "status": "pass" if stride["spreadPx"] <= 0.25 * max(1.0, stride["stridePxPerFrame"]) else "warn",
-                   "value": stride["spreadPx"]},
+                  {"id": "stride-spread-px", "status": "pass" if spread_ok else "warn", "value": stride["spreadPx"]},
                   {"id": "entry-frame", "status": "needs-visual-review", "value": entry["outputFrame"]}]
         report = {"schema": "video2dsprite.stride_report.v1",
                   "tool": {"name": "gait_loop", "version": GAIT_LOOP_VERSION},
@@ -1870,69 +1923,28 @@ def cmd_measure_stride(args: argparse.Namespace) -> dict:
                              "fps": fps_text(rate), "holds": [i for i in range(start + 1, end) if holds[i]]},
                   "stride": stride, "cycle": cycle, "entryFrame": entry,
                   "qa": qa_envelope("needs-visual-review", stride["method"], checks,
-                            frame_refs(clip, stage, range(start, end)), outputs)}
+                                    frame_refs(clip, stage, range(start, end)), outputs)}
         write_selection_files(stage, {"stride.json": report})
-    summary = {"output": str(out), "metadata": str(out / "stride.json"),
-               "stridePxPerFrame": round(stride["stridePxPerFrame"], 3), "entryFrame": entry["outputFrame"]}
-    if selection is not None:
+    summary: Json = {"output": str(out), "metadata": str(out / "stride.json"),
+                     "stridePxPerFrame": round(stride["stridePxPerFrame"], 3), "entryFrame": entry["outputFrame"]}
+    if chosen is not None:
         summary["selection"] = str(out / "selection.json")
     return summary
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="command", required=True)
-    select = sub.add_parser("select", help="choose a gait, idle or hover loop and write a v2 frame selection",
-                            description="Choose a loop and write selection.json, loop-report.json and aids/.")
-    select.add_argument("--frames-dir", type=Path, required=True, help="keyed RGBA PNG frames on one canvas")
-    select.add_argument("--fps", required=True, help="source frame rate: a number or N/D (24, 24000/1001)")
-    select.add_argument("--output-dir", type=Path, required=True, help="new directory; refused if it exists")
-    select.add_argument("--kind", choices=KINDS, default="gait",
-                        help="gait = walk/run cycle; idle/hover = closure loop with pingpong fallback (default gait)")
-    select.add_argument("--state", choices=STATES, default="run",
-                        help="gait stride window: run 0.30-1.20 s, walk 0.50-1.60 s (default run)")
-    select.add_argument("--policy", choices=("auto", "cycle", "pingpong"), default="auto",
-                        help="idle/hover: auto = cycle when a window closes, else pingpong; gait is always cycle")
-    select.add_argument("--dedupe-cap", type=float, default=DEDUPE_CAP,
-                        help=f"max mean step (0-255) of a held duplicate frame; 0 keeps every frame (default {DEDUPE_CAP})")
-    select.add_argument("--drift-tolerance", type=float,
-                        help=f"usable range ends past this drift fraction (default {DRIFT_TOLERANCE} idle/hover, "
-                             f"{GAIT_DRIFT_TOLERANCE} gait scale)")
-    select.add_argument("--min-seconds", type=float, default=0.5, help="idle/hover: shortest loop (default 0.5)")
-    select.add_argument("--max-seconds", type=float, default=4.0, help="idle/hover: longest loop (default 4)")
-    select.add_argument("--evaluate", action="append", default=[], metavar="START:END",
-                        help="also classify this 0-based [start, endExclusive) window (repeatable)")
-    select.add_argument("--no-aids", action="store_true", help="skip the GIF and PNG review aids")
-    stride = sub.add_parser("measure-stride", help="stride per frame and the most rest-like entry frame",
-                            description="Measure stride per frame and the entry frame; writes stride.json "
-                                        "(and selection.json with stride fields when --selection is given).")
-    stride.add_argument("--frames-dir", type=Path, required=True)
-    stride.add_argument("--fps", required=True, help="source frame rate: a number or N/D")
-    stride.add_argument("--output-dir", type=Path, required=True, help="new directory; refused if it exists")
-    which = stride.add_mutually_exclusive_group()
-    which.add_argument("--selection", type=Path, help="frame selection (v1 or v2) of the loop to measure")
-    which.add_argument("--range", help="0-based start:endExclusive to measure (default: every frame)")
-    rest = stride.add_mutually_exclusive_group()
-    rest.add_argument("--rest-frame", type=int, default=0, help="frame index of the rest pose (default 0)")
-    rest.add_argument("--rest", type=Path, help="rest-pose PNG on the same canvas (for example the idle frame)")
-    stride.add_argument("--band-rows", type=int, help="ground band height in px (default 4%% of body height)")
-    stride.add_argument("--px-per-unit", type=float, help="source px per world unit: adds strideWorldUnits and speedRef")
-    stride.add_argument("--dedupe-cap", type=float, default=DEDUPE_CAP, help="held-duplicate cap as for select")
-    return parser
-
-
-def _run(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    summary = cmd_select(args) if args.command == "select" else cmd_measure_stride(args)
-    print(json.dumps(summary, ensure_ascii=True))
-    return 0
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Usage errors exit 2; refused input (no loop, a changed frame, an existing output) exits 1 with
-    ``error: ...``; anything unexpected prints ``error: internal error (...)`` (D26, D27; _cli_legacy.run_cli)."""
-    return _cli_legacy.run_cli(_run, argv)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+def loop_preview_gif(frames_dir: Path, selection: Path, out: Path, *, passes: int = 3) -> Json:
+    """按一份帧选择（v1/v2，挑循环或调节奏的结果）写预览动图 ``out``：播 ``passes`` 遍，往返（pingpong）
+    的选择按往返顺序播。每帧的时长取选择里的 durations_ms（GIF 以 10 毫秒为单位，最短 20 毫秒）。
+    会先核对帧的哈希。返回 {"frames", "delays_ms_total", "exact_ms_total"}。"""
+    if passes < 1:
+        raise ValueError("passes must be at least 1")
+    chosen = read_selection(selection)
+    clip = load_clip(Path(frames_dir), chosen["fps"] or Fraction(1), 1, allow_blank=True)
+    verify_selection(chosen, selection, frames_dir, clip)
+    indices, durations = list(chosen["indices"]), list(chosen["durations"])
+    policy = chosen["policy"] or "cycle"
+    if policy == "pingpong":
+        indices, durations = indices + indices[-2:0:-1], durations + durations[-2:0:-1]
+    label = f"{policy} {chosen['start']}..{chosen['endExclusive'] - 1} ({len(indices)} f)"
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    return aid_loop_gif(clip, indices, durations, label, Path(out), passes)

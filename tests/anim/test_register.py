@@ -1,45 +1,55 @@
-"""B06-video-registration: prepare_i2v_input.py and register_clip.py (plan B06-T1..T5).
+"""B06-video-registration: prepare.py, register.py and gates.py (upstream prepare_i2v_input.py and
+register_clip.py, plan B06-T1..T5).
 
-Registration by construction: prepare_i2v_input records one reference transform and
-register_clip applies its inverse to every frame. Takes are synthetic and deterministic:
+Registration by construction: prepare_input records one reference transform and
+register_frames applies its inverse to every frame. Takes are synthetic and deterministic:
 the master is placed exactly as the job placed it (a perfect keyer returns that alpha),
 then cropped, stretched, scaled, bobbed or zoomed the way providers and generators do.
 """
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from PIL import Image
 
-from tests.forge_testutils import (assert_cli_help, assert_valid_contract, load_script, require_ffmpeg, run_cli,
-                             script_path)
+from galley.anim import clip as v2s
+from galley.anim import export
+from galley.anim import gates as G
+from galley.anim import prepare as PREP
+from galley.anim import register as RC
+from galley.anim import video as av
+from galley.anim.actions import ACTIONS
 from galley.core import files
 from galley.image import raster
+from tests.forge_testutils import assert_valid_contract, require_ffmpeg
 
 SKILL = "video2dsprite"
-PREP = load_script(SKILL, "prepare_i2v_input")
-RC = load_script(SKILL, "register_clip")
 
 MAGENTA = (255, 0, 255)
 BOOT = (96, 62, 32)
 FLASH = (60, 200, 40)
+
+U8 = npt.NDArray[np.uint8]
 
 
 # --------------------------------------------------------------------------- schema requests (handoff section 5)
 # Integrated into shared/schemas/video.schema.json (registration_v1, palette_repair_v1 and the optional fields of
 # registration_job_v1, character_profile_v1 and take_v1), as the handoff asked: validate against the vendored copy.
 
-def assert_requested(instance: dict, name: str) -> None:
+def assert_requested(instance: dict[str, Any], name: str) -> None:
     """Validate against the vendored video schema, which holds the section 5 requests."""
     assert_valid_contract(instance, "video", name, skill=SKILL)
 
 
 # --------------------------------------------------------------------------- synthetic art and takes
 
-def make_master(width: int = 64, height: int = 72) -> np.ndarray:
+def make_master(width: int = 64, height: int = 72) -> U8:
     """A textured RGBA character with two boots on the ground line (row height - 4)."""
     pixels = np.zeros((height, width, 4), np.uint8)
     cx, ground = width // 2, height - 4
@@ -58,58 +68,61 @@ def make_master(width: int = 64, height: int = 72) -> np.ndarray:
     return pixels
 
 
-def read_png(path: Path) -> np.ndarray:
+def read_png(path: Path) -> U8:
     with Image.open(path) as image:
         return np.asarray(image.convert("RGBA")).copy()
 
 
-def write_frames(folder: Path, frames) -> Path:
+def write_frames(folder: Path, frames: Sequence[npt.NDArray[Any]]) -> Path:
     folder.mkdir(parents=True)
     for index, frame in enumerate(frames):
         raster.save_png(np.asarray(frame), folder / f"frame_{index:06d}.png")
     return folder
 
 
-def prepare(tmp_path: Path, name: str, *extra: str, master: np.ndarray | None = None, action: str = "idle",
-            canvas: str = "320,180", master_name: str | None = None) -> tuple[Path, dict]:
+def prepare(tmp_path: Path, name: str, *, master: U8 | None = None, action: str = "idle",
+            canvas: tuple[int, int] = (320, 180), master_name: str | None = None,
+            **options: Any) -> tuple[Path, dict[str, Any]]:
     master_path = tmp_path / (master_name or f"{name}-master.png")
     raster.save_png(make_master() if master is None else master, master_path)
     out = tmp_path / name
-    PREP.run(["prepare", "--master", str(master_path), "--action", action, "--canvas", canvas,
-              "--output-dir", str(out), *extra])
+    PREP.prepare_input(master_path, out, action=action, canvas=canvas, **options)
     path = out / "registration_job.json"
-    return path, json.loads(path.read_text(encoding="utf-8"))
+    job: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+    return path, job
 
 
-def placed(job_path: Path, dy: float = 0.0) -> np.ndarray:
+def placed(job_path: Path, dy: float = 0.0) -> U8:
     """The master on the provider canvas exactly as the job placed it, optionally bobbed by dy px."""
     job = RC.load_job(job_path)
     view = RC.load_master_view(job)
     if job.pixel_art:
         return PREP.place_master(view, job.scale, job.offset, job.canvas, True)
     return np.asarray(raster.resample_rgba(view, job.scale, "lanczos", anchor_src=(0.0, 0.0),
-                                         anchor_dst=(job.offset[0], job.offset[1] + dy), out_size=job.canvas))
+                                           anchor_dst=(job.offset[0], job.offset[1] + dy), out_size=job.canvas))
 
 
-def register(tmp_path: Path, job_path: Path, frames: Path, name: str, *extra: str) -> tuple[dict, list[np.ndarray]]:
+def register(tmp_path: Path, job_path: Path, frames: Path, name: str,
+             **options: Any) -> tuple[dict[str, Any], list[U8]]:
     out = tmp_path / name
-    RC.run(["apply", "--job", str(job_path), "--frames", str(frames), "--output-dir", str(out), *extra])
-    document = json.loads((out / "registration.json").read_text(encoding="utf-8"))
+    RC.register_frames(job_path, frames, out, RC.ApplyOptions(**options))
+    document: dict[str, Any] = json.loads((out / "registration.json").read_text(encoding="utf-8"))
     return document, [read_png(out / record["file"]) for record in document["frames"]]
 
 
-def weighted_centroid(rgba: np.ndarray) -> np.ndarray:
+def weighted_centroid(rgba: U8) -> npt.NDArray[np.float64]:
     alpha = rgba[..., 3].astype(np.float64)
     ys, xs = np.mgrid[:alpha.shape[0], :alpha.shape[1]]
-    return np.array([((xs + 0.5) * alpha).sum(), ((ys + 0.5) * alpha).sum()]) / alpha.sum()
+    centroid: npt.NDArray[np.float64] = np.array([((xs + 0.5) * alpha).sum(), ((ys + 0.5) * alpha).sum()]) / alpha.sum()
+    return centroid
 
 
-def ground(rgba: np.ndarray) -> int:
-    """Foot line of the body: the 50% alpha contour, as register_clip measures it."""
+def ground(rgba: U8) -> int:
+    """Foot line of the body: the 50% alpha contour, as register_frames measures it."""
     return raster.ground_row(rgba[..., 3] > 127, min_run=3)
 
 
-def over_key(rgba: np.ndarray, key=MAGENTA) -> np.ndarray:
+def over_key(rgba: U8, key: tuple[int, int, int] = MAGENTA) -> U8:
     alpha = rgba[..., 3:].astype(np.float64) / 255.0
     return np.floor(rgba[..., :3] * alpha + np.asarray(key, np.float64) * (1 - alpha) + 0.5).astype(np.uint8)
 
@@ -118,11 +131,10 @@ def stage_leftovers(parent: Path, name: str) -> list[Path]:
     return [path for path in parent.iterdir() if path.name.startswith(f".{name}.stage-")]
 
 
-# --------------------------------------------------------------------------- B06-T1 prepare_i2v_input
+# --------------------------------------------------------------------------- B06-T1 prepare_input
 
-def test_job_roundtrip_schema(tmp_path):
-    job_path, job = prepare(tmp_path, "hero-attack", "--action", "attack", "--subject", "test knight",
-                            master_name="hero.png")
+def test_job_roundtrip_schema(tmp_path: Path) -> None:
+    job_path, job = prepare(tmp_path, "hero-attack", action="attack", subject="test knight", master_name="hero.png")
     assert_valid_contract(job, "video", "registration_job_v1", skill=SKILL)
     assert_requested(job, "registration_job_v1")
     folder = job_path.parent
@@ -142,8 +154,7 @@ def test_job_roundtrip_schema(tmp_path):
     np.testing.assert_allclose(root, job["referenceRoot"], atol=1e-9)
     np.testing.assert_allclose(job["referenceRoot"], [160, 155], atol=1e-9)
     # written with sorted, stable formatting: the same inputs give the same bytes
-    again, _ = prepare(tmp_path, "hero-attack-again", "--action", "attack", "--subject", "test knight",
-                       master_name="hero.png")
+    again, _ = prepare(tmp_path, "hero-attack-again", action="attack", subject="test knight", master_name="hero.png")
     for name in ("registration_job.json", "input.png", "prompt.txt"):
         assert (folder / name).read_bytes() == (again.parent / name).read_bytes(), name
     assert json.loads(json.dumps(job)) == job
@@ -159,11 +170,30 @@ def test_job_roundtrip_schema(tmp_path):
                                                                       loaded.scale)
 
 
-def test_view_box_selects_one_view_of_a_sheet(tmp_path):
+def test_prepare_input_returns_the_summary(tmp_path: Path) -> None:
+    master = tmp_path / "hero.png"
+    raster.save_png(make_master(), master)
+    summary = PREP.prepare_input(master, tmp_path / "job", action="walk", canvas=(320, 180))
+    folder = (tmp_path / "job").resolve()
+    assert summary["output"] == str(folder) and summary["metadata"] == str(folder / "registration_job.json")
+    assert summary["input"] == str(folder / "input.png") and summary["prompt"] == str(folder / "prompt.txt")
+    job = json.loads((folder / "registration_job.json").read_text(encoding="utf-8"))
+    assert summary["referenceScale"] == job["referenceScale"] and summary["workRegion"] == job["workRegion"]
+    assert summary["keyColor"] == "magenta" and summary["warnings"] == len(job["warnings"]) == 0
+    with pytest.raises(ValueError, match="Unknown action"):
+        PREP.prepare_input(master, tmp_path / "bad", action="dance")
+    with pytest.raises(ValueError, match="duration"):
+        PREP.prepare_input(master, tmp_path / "bad", action="idle", duration=1.0)
+    with pytest.raises(ValueError, match="auto, magenta, green, blue"):
+        PREP.prepare_input(master, tmp_path / "bad", action="idle", key="red")
+    assert not (tmp_path / "bad").exists()
+
+
+def test_view_box_selects_one_view_of_a_sheet(tmp_path: Path) -> None:
     sheet = np.zeros((72, 128, 4), np.uint8)
     sheet[:, :64] = make_master()
     sheet[:, 64:] = make_master()[:, ::-1]  # second view: mirrored
-    job_path, job = prepare(tmp_path, "sheet", "--view-box", "64,0,128,72", master=sheet)
+    job_path, job = prepare(tmp_path, "sheet", view_box=(64, 0, 128, 72), master=sheet)
     assert job["master"]["viewBox"] == [64, 0, 128, 72] and job["sourceSize"] == [64, 72]
     assert job["master"]["anchor"][0] == job["sourceAnchor"][0] + 64
     assert_requested(job, "registration_job_v1")
@@ -173,14 +203,14 @@ def test_view_box_selects_one_view_of_a_sheet(tmp_path):
     np.testing.assert_allclose(weighted_centroid(out[0]), weighted_centroid(sheet[:, 64:]), atol=0.5)
 
 
-def test_pixel_master_integer_scale(tmp_path):
+def test_pixel_master_integer_scale(tmp_path: Path) -> None:
     rng = np.random.default_rng(6)
     palette = np.array([(90, 70, 50), (140, 110, 80), (60, 60, 70), (200, 170, 140), (110, 90, 100)], np.uint8)
     master = np.zeros((20, 16, 4), np.uint8)
     master[2:20, 3:13, :3] = palette[rng.integers(0, len(palette), (18, 10))]  # muted: no key conflict
     master[2:20, 3:13, 3] = 255
     master[0:2, 6:10] = (200, 160, 120, 255)
-    job_path, job = prepare(tmp_path, "pixel", "--pixel-art", master=master)
+    job_path, job = prepare(tmp_path, "pixel", pixel_art=True, master=master)
     scale = job["referenceScale"]
     assert isinstance(scale, int) and scale >= 2
     assert job["placementResampler"] == "nearest" and job["pixelArt"] is True
@@ -196,17 +226,17 @@ def test_pixel_master_integer_scale(tmp_path):
     assert (rgb[outside] == MAGENTA).all()
     # NEAREST back to the master grid is lossless for pixel art
     frames = write_frames(tmp_path / "pixel-frames", [placed(job_path)])
-    _, out = register(tmp_path, job_path, frames, "pixel-reg", "--resampler", "nearest")
+    _, out = register(tmp_path, job_path, frames, "pixel-reg", resampler="nearest")
     assert np.array_equal(out[0], master)
     # a fractional scale is refused for pixel art and nothing is published
     with pytest.raises(ValueError, match="integer scale"):
-        PREP.run(["prepare", "--master", str(tmp_path / "pixel-master.png"), "--action", "idle", "--pixel-art",
-                  "--canvas", "320,180", "--scale", "2.5", "--output-dir", str(tmp_path / "pixel-bad")])
+        PREP.prepare_input(tmp_path / "pixel-master.png", tmp_path / "pixel-bad", action="idle", pixel_art=True,
+                           canvas=(320, 180), scale=2.5)
     assert not (tmp_path / "pixel-bad").exists()
 
 
-def test_prompt_contains_work_region_and_timeline(tmp_path):
-    job_path, job = prepare(tmp_path, "walk", "--action", "walk", "--facing", "right", "--subject", "test knight")
+def test_prompt_contains_work_region_and_timeline(tmp_path: Path) -> None:
+    job_path, job = prepare(tmp_path, "walk", action="walk", facing="right", subject="test knight")
     prompt = (job_path.parent / "prompt.txt").read_text(encoding="utf-8")
     x0, y0, x1, y1 = job["workRegion"]
     assert f"work region x={x0}..{x1 - 1}, y={y0}..{y1 - 1} of this 320x180 image" in prompt
@@ -220,29 +250,29 @@ def test_prompt_contains_work_region_and_timeline(tmp_path):
     assert job["timeline"][0]["startS"] == 0.0 and job["timeline"][0]["endS"] == 0.4  # early calm span
     assert job["timeline"][-1]["endS"] == 6.0 and job["lint"] == [] and job["warnings"] == []
     # every action template is lint-clean, and longer takes keep the 0.4 s calm span
-    for action in PREP.ACTIONS:
-        rows = PREP.timeline(PREP.ACTIONS[action], 8.0)
+    for action, template in ACTIONS.items():
+        rows = PREP.timeline(template, 8.0)
         assert rows[0]["endS"] == 0.4 and rows[-1]["endS"] == 8.0
-        text = PREP.build_prompt(PREP.ACTIONS[action], subject="", facing=None, key="green",
+        text = PREP.build_prompt(template, subject="", facing=None, key="green",
                                  region=[20, 20, 300, 160], canvas=(320, 180), root=(160, 155), duration=8.0,
                                  rows=rows, pixel_art=False, extra=None)
         assert PREP.lint_prompt(text, "green") == [], action
 
 
-def test_subject_head_names_the_subject_not_its_last_noun(tmp_path):
+def test_subject_head_names_the_subject_not_its_last_noun(tmp_path: Path) -> None:
     """Live validation 2026-10-06: 'side-view adventurer with a scarf' gave 'Everything behind the scarf'."""
     assert PREP.subject_head("side-view adventurer with a scarf") == "side-view adventurer"
     assert PREP.subject_head("a knight in red armour") == "knight"
     assert PREP.subject_head("pile of coins") == "pile"
     assert PREP.subject_head("compact pixel-art knight") == "compact pixel-art knight"
     assert PREP.subject_head("with a hat") == "with a hat"
-    job_path, _ = prepare(tmp_path, "scarf", "--action", "walk", "--subject", "side-view adventurer with a scarf")
+    job_path, _ = prepare(tmp_path, "scarf", action="walk", subject="side-view adventurer with a scarf")
     prompt = (job_path.parent / "prompt.txt").read_text(encoding="utf-8")
     assert "Animate this EXACT isolated side-view adventurer with a scarf." in prompt
     assert "Everything behind the side-view adventurer stays" in prompt and "behind the scarf" not in prompt
 
 
-def _opaque_on(master: np.ndarray, key) -> np.ndarray:
+def _opaque_on(master: U8, key: tuple[int, int, int]) -> U8:
     alpha = master[..., 3:4].astype(np.float32) / 255
     rgb = master[..., :3] * alpha + np.array(key, np.float32) * (1 - alpha)
     padded = np.zeros((master.shape[0] + 16, master.shape[1] + 16, 4), np.uint8)
@@ -252,11 +282,12 @@ def _opaque_on(master: np.ndarray, key) -> np.ndarray:
     return padded
 
 
-@pytest.mark.parametrize("key, extra", [((255, 0, 255), ()), ((0, 255, 0), ("--master-key", "green"))])
-def test_opaque_master_on_a_key_backdrop_is_keyed(tmp_path, key, extra):
+@pytest.mark.parametrize("key, extra", [((255, 0, 255), {}), ((0, 255, 0), {"master_key": "green"})])
+def test_opaque_master_on_a_key_backdrop_is_keyed(tmp_path: Path, key: tuple[int, int, int],
+                                                  extra: dict[str, Any]) -> None:
     """Live validation 2026-10-06: an opaque master on magenta was refused ('no transparent pixels')."""
-    job_path, job = prepare(tmp_path, "opaque", *extra, master=_opaque_on(make_master(), key),
-                            master_name="input.png")
+    job_path, job = prepare(tmp_path, "opaque", master=_opaque_on(make_master(), key), master_name="input.png",
+                            **extra)
     keying = job["masterKeying"]
     assert keying["backdrop"] == ("magenta" if key == (255, 0, 255) else "green")
     assert keying["requested"] == ("auto" if not extra else "green") and keying["sourceName"] == "input.png"
@@ -265,21 +296,21 @@ def test_opaque_master_on_a_key_backdrop_is_keyed(tmp_path, key, extra):
     keyed = read_png(job_path.parent / "master.png")
     assert (keyed[..., 3] == 0).mean() > 0.5 and keyed[..., 3].max() == 255
     assert job["master"]["sha256"] == files.sha256_file(job_path.parent / "master.png")
-    view = RC.load_master_view(RC.load_job(job_path))  # register_clip accepts the keyed master
+    view = RC.load_master_view(RC.load_job(job_path))  # register accepts the keyed master
     assert view.shape == keyed.shape
     assert_requested(job, "registration_job_v1")
     _, reference = prepare(tmp_path, "rgba")
     assert "masterKeying" not in reference and reference["master"]["path"] == "master.png"
 
 
-def test_opaque_master_without_a_key_backdrop_is_refused(tmp_path):
+def test_opaque_master_without_a_key_backdrop_is_refused(tmp_path: Path) -> None:
     master = _opaque_on(make_master(), (128, 128, 128))
     with pytest.raises(ValueError, match="no flat magenta, green or blue backdrop"):
         prepare(tmp_path, "grey", master=master)
     assert not (tmp_path / "grey").exists()
 
 
-def test_lint_warns_on_tiny_and_extremely_slow(tmp_path):
+def test_lint_warns_on_tiny_and_extremely_slow(tmp_path: Path) -> None:
     findings = PREP.lint_prompt("Tiny breathing, extremely slow sway. Locked camera. Work region x=1..9, y=1..9; "
                                 "0.0-0.4 s hold; no slow-motion freeze; no push-in.")
     weak = [item["match"] for item in findings if item["rule"] == "weak-amplitude"]
@@ -288,16 +319,19 @@ def test_lint_warns_on_tiny_and_extremely_slow(tmp_path):
     missing = {item["rule"] for item in PREP.lint_prompt("The hero waves; zoom in on the magenta glow.", "magenta")}
     assert {"camera-move", "missing-locked-camera", "missing-work-region", "missing-timeline",
             "key-coloured-light"} <= missing
-    result = PREP.run(["lint", "--text", "a tiny wave"])
+    result = PREP.lint("a tiny wave")
     assert result["status"] == "warn"
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("﻿The hero waves; zoom in on the magenta glow.", encoding="utf-8")
+    assert {item["rule"] for item in PREP.lint(prompt_file=prompt_file, key="magenta")["findings"]} == missing
     with pytest.raises(ValueError, match="weak-amplitude"):
-        PREP.run(["lint", "--text", "a tiny wave", "--strict"])
-    with pytest.raises(ValueError, match="strict-lint"):
-        prepare(tmp_path, "lint-strict", "--extra", "Keep it tiny.", "--strict-lint")
+        PREP.lint("a tiny wave", strict=True)
+    with pytest.raises(ValueError, match="strict_lint"):
+        prepare(tmp_path, "lint-strict", extra="Keep it tiny.", strict_lint=True)
     assert not (tmp_path / "lint-strict").exists()
 
 
-def test_key_choice_avoids_the_masters_colours(tmp_path):
+def test_key_choice_avoids_the_masters_colours(tmp_path: Path) -> None:
     purple = make_master()
     purple[purple[..., 3] > 0, :3] = (180, 60, 200)  # a violet design fights magenta
     _, job = prepare(tmp_path, "violet", master=purple)
@@ -305,30 +339,31 @@ def test_key_choice_avoids_the_masters_colours(tmp_path):
     rgb = read_png(tmp_path / "violet" / "input.png")
     assert tuple(rgb[0, 0, :3]) == (0, 255, 0)
     with pytest.raises(ValueError, match="fight the key"):
-        prepare(tmp_path, "violet-magenta", "--key", "magenta", master=purple)
-    _, forced = prepare(tmp_path, "violet-forced", "--key", "magenta", "--allow-key-conflict", master=purple)
+        prepare(tmp_path, "violet-magenta", key="magenta", master=purple)
+    _, forced = prepare(tmp_path, "violet-forced", key="magenta", allow_key_conflict=True, master=purple)
     assert forced["keyColor"] == "magenta" and any("overlaps" in item for item in forced["warnings"])
 
 
 # --------------------------------------------------------------------------- B06-T2 apply
 
 @pytest.mark.parametrize("variant", ["same", "crop-1264", "stretch-1264", "square-960"])
-def test_anchor_error_within_half_pixel(tmp_path, variant):
+def test_anchor_error_within_half_pixel(tmp_path: Path, variant: str) -> None:
     """One stored inverse transform registers takes the provider returned at another size."""
-    canvas = "128,128" if variant == "square-960" else "320,180"
+    canvas = (128, 128) if variant == "square-960" else (320, 180)
     job_path, job = prepare(tmp_path, "job", canvas=canvas)
     reference = placed(job_path)
+    extra: dict[str, Any] = {}
     if variant == "crop-1264":       # Grok 1264x720 from 1280x720: a fixed centre crop
-        video, extra = reference[:, 2:-2], []
+        video = reference[:, 2:-2]
     elif variant == "stretch-1264":  # a provider that resizes to the new width instead
         video = np.asarray(raster.resample_rgba(reference, 1.0, "lanczos", out_size=(316, 180)))
-        extra = ["--fit", "stretch"]
+        extra = {"fit": "stretch"}
     elif variant == "square-960":    # the Ryo clip: 512x512 input, 960x960 output
-        video, extra = np.asarray(raster.resample_rgba(reference, 1.875, "lanczos")), []
+        video = np.asarray(raster.resample_rgba(reference, 1.875, "lanczos"))
     else:
-        video, extra = reference, []
+        video = reference
     frames = write_frames(tmp_path / "frames", [video, video])
-    document, out = register(tmp_path, job_path, frames, "reg", *extra)
+    document, out = register(tmp_path, job_path, frames, "reg", **extra)
     master = make_master()
     expected = weighted_centroid(master)
     assert np.abs(weighted_centroid(out[0]) - expected).max() <= 0.5
@@ -345,14 +380,14 @@ def test_anchor_error_within_half_pixel(tmp_path, variant):
     assert_valid_contract(document["qa"], "common", "qaEnvelope", skill=SKILL)
 
 
-def test_action_padding_canvas_and_anchor(tmp_path):
+def test_action_padding_canvas_and_anchor(tmp_path: Path) -> None:
     """Base 448 plus [96, 80, 96, 24] is a 640x552 canvas with the anchor at [320, 510]; padding
     grows the canvas and shifts the anchor, never rescales the body."""
     master = np.zeros((448, 448, 4), np.uint8)
     master[110:430, 64:384] = make_master()[4:68].repeat(5, axis=0).repeat(5, axis=1)  # ground line 430, stance 224
     master_path = tmp_path / "big-master.png"
     raster.save_png(master, master_path)
-    PREP.run(["prepare", "--master", str(master_path), "--action", "attack", "--output-dir", str(tmp_path / "big")])
+    PREP.prepare_input(master_path, tmp_path / "big", action="attack")
     job_path = tmp_path / "big" / "registration_job.json"
     job = json.loads(job_path.read_text(encoding="utf-8"))
     assert job["sourceAnchor"] == [224.0, 430.0] and job["padding"] == [96, 80, 96, 24]
@@ -360,7 +395,7 @@ def test_action_padding_canvas_and_anchor(tmp_path):
     padded, padded_out = register(tmp_path, job_path, frames, "big-reg")
     assert padded["sourceSize"] == [640, 552] and padded["sourceAnchor"] == [320.0, 510.0]
     assert padded["baseSize"] == [448, 448] and padded["padding"] == [96, 80, 96, 24]
-    plain, plain_out = register(tmp_path, job_path, frames, "big-plain", "--action-padding", "0,0,0,0")
+    plain, plain_out = register(tmp_path, job_path, frames, "big-plain", action_padding=(0, 0, 0, 0))
     assert plain["sourceSize"] == [448, 448] and plain["sourceAnchor"] == [224.0, 430.0]
     # the same pixels, moved by the padding: one scale, pinned grid, nothing clamped
     difference = np.abs(padded_out[0][80:528, 96:544].astype(int) - plain_out[0].astype(int))
@@ -369,11 +404,11 @@ def test_action_padding_canvas_and_anchor(tmp_path):
     assert not padded_out[0][:80].any() and not padded_out[0][528:].any()
 
 
-def test_registration_is_deterministic_and_validates(tmp_path):
+def test_registration_is_deterministic_and_validates(tmp_path: Path) -> None:
     job_path, _ = prepare(tmp_path, "det")
     frames = write_frames(tmp_path / "det-frames", [placed(job_path, dy) for dy in (0.0, 1.5, 3.0)])
     first, _ = register(tmp_path, job_path, frames, "det-a")
-    second, _ = register(tmp_path, job_path, frames, "det-b")
+    register(tmp_path, job_path, frames, "det-b")
     documents = [(tmp_path / name / "registration.json").read_bytes() for name in ("det-a", "det-b")]
     assert documents[0] == documents[1]
     for record in first["frames"]:
@@ -382,26 +417,33 @@ def test_registration_is_deterministic_and_validates(tmp_path):
     assert [record["sourceIndex"] for record in first["frames"]] == [0, 1, 2]
     assert (tmp_path / "det-a" / "review-contact.png").is_file()
     assert_requested(first, "registration_v1")
-    # --range keeps the take's frame 0 as the rest pose (rest frames are source indices)
-    ranged, _ = register(tmp_path, job_path, frames, "det-range", "--range", "1:3")
+    # frame_range keeps the take's frame 0 as the rest pose (rest frames are source indices)
+    ranged, _ = register(tmp_path, job_path, frames, "det-range", frame_range=(1, 3))
     assert [record["sourceIndex"] for record in ranged["frames"]] == [1, 2] and ranged["video"]["range"] == [1, 3]
     assert ranged["rest"]["frames"] == [0] and ranged["rest"]["anchorError"] == first["rest"]["anchorError"]
+    # the summary repeats what registration.json says
+    summary = RC.register_frames(job_path, frames, tmp_path / "det-c")
+    assert summary["frames"] == 3 and summary["sourceSize"] == first["sourceSize"]
+    assert summary["sourceAnchor"] == first["sourceAnchor"] and summary["fitApplied"] == "uniform"
+    assert summary["qa"] == "needs-visual-review" and summary["warnings"] == 0
+    with pytest.raises(ValueError, match="lock x and hip"):
+        RC.ApplyOptions(lock=("x", "hip"))
 
 
-def test_qc_accepts_keyed_frames(tmp_path):
+def test_qc_accepts_keyed_frames(tmp_path: Path) -> None:
     """Already keyed takes are judged on their alpha (edge purity = subject pixels in the band)."""
     job_path, _ = prepare(tmp_path, "keyed")
     frames = write_frames(tmp_path / "keyed-frames", [placed(job_path, dy) for dy in (0.0, 0.0, 1.0, 0.0)])
-    result = RC.run(["qc", "--job", str(job_path), "--frames", str(frames), "--fps", "10"])
+    result = G.judge_take(job_path, frames=frames, options=G.GateOptions(fps=10))
     assert result["status"] == "kept", result["reasons"]
-    line = _take_line(job_path.parent / "takes.jsonl", "keyed-frames")
+    line = _take_record(job_path.parent / "takes.jsonl", "keyed-frames")
     assert line["metrics"]["cameraScale"]["start"] == pytest.approx(1.0, abs=1e-6)
     assert line["metrics"]["keyDrift"]["max"] == 0.0
 
 
 # --------------------------------------------------------------------------- B06-T3 locks and profiles
 
-def test_feet_lock_zero_ground_drift(tmp_path):
+def test_feet_lock_zero_ground_drift(tmp_path: Path) -> None:
     job_path, _ = prepare(tmp_path, "bob")
     bob = (0.0, 3.0, 6.5, 2.0, -2.5, 0.0)  # video px: the feet drift up and down
     frames = write_frames(tmp_path / "bob-frames", [placed(job_path, dy) for dy in bob])
@@ -409,23 +451,22 @@ def test_feet_lock_zero_ground_drift(tmp_path):
     assert len({ground(frame) for frame in loose_out}) > 1
     low, high = loose["nativeFootBottomRange"]
     assert high - low >= 2
-    locked, locked_out = register(tmp_path, job_path, frames, "bob-locked", "--lock", "feet")
+    locked, locked_out = register(tmp_path, job_path, frames, "bob-locked", lock=("feet",))
     rest = ground(locked_out[0])
     assert [ground(frame) for frame in locked_out] == [rest] * len(bob)  # zero ground drift
     shifts = [record["shift"] for record in locked["frames"]]
     assert shifts[0] == [0, 0] and any(dy for _, dy in shifts) and all(dx == 0 for dx, _ in shifts)
-    for record, frame in zip(locked["frames"], loose_out):
+    for record, frame in zip(locked["frames"], loose_out, strict=True):
         assert ground(frame) + record["shift"][1] == rest
     assert locked["lock"]["targets"]["source"] == "rest"
     assert_requested(locked, "registration_v1")
 
 
-def test_profile_mismatch_fails(tmp_path):
+def test_profile_mismatch_fails(tmp_path: Path) -> None:
     job_a, a = prepare(tmp_path, "idle")
     reg_a, _ = register(tmp_path, job_a, write_frames(tmp_path / "idle-frames", [placed(job_a)] * 2), "idle-reg")
     profile_path = tmp_path / "hero.profile.json"
-    summary = RC.run(["profile", "--registration", str(tmp_path / "idle-reg" / "registration.json"), "--id", "hero",
-                      "--output", str(profile_path)])
+    summary = RC.write_profile([tmp_path / "idle-reg" / "registration.json"], "hero", profile_path)
     profile = json.loads(profile_path.read_text(encoding="utf-8"))
     assert_valid_contract(profile, "video", "character_profile_v1", skill=SKILL)
     assert_requested(profile, "character_profile_v1")
@@ -434,37 +475,36 @@ def test_profile_mismatch_fails(tmp_path):
     assert isinstance(profile["matte"]["erode"], int)  # D21: whole px, as --matte-profile requires
 
     # a clip prepared at another scale cannot inherit the profile, and nothing is published
-    job_b, _ = prepare(tmp_path, "attack-small", "--action", "attack", "--scale", str(a["referenceScale"] * 0.8))
+    job_b, _ = prepare(tmp_path, "attack-small", action="attack", scale=a["referenceScale"] * 0.8)
     frames_b = write_frames(tmp_path / "attack-small-frames", [placed(job_b)] * 2)
     with pytest.raises(ValueError, match="referenceScale"):
-        register(tmp_path, job_b, frames_b, "attack-small-reg", "--character-profile", str(profile_path))
+        register(tmp_path, job_b, frames_b, "attack-small-reg", character_profile=profile_path)
     assert not (tmp_path / "attack-small-reg").exists()
     register(tmp_path, job_b, frames_b, "attack-small-plain")
-    with pytest.raises(ValueError, match="profile validation failed.*referenceScale"):
-        RC.run(["validate-profile", "--profile", str(profile_path), "--registration",
-                str(tmp_path / "attack-small-plain" / "registration.json")])
+    with pytest.raises(RC.ProfileValidationError, match=r"profile validation failed.*referenceScale") as failed:
+        RC.validate_profile(profile_path, [tmp_path / "attack-small-plain" / "registration.json"])
+    assert failed.value.summary["status"] == "fail" and failed.value.summary["results"][0]["issues"]
     with pytest.raises(ValueError, match="does not match"):
-        RC.run(["profile", "--registration", str(tmp_path / "idle-reg" / "registration.json"), "--registration",
-                str(tmp_path / "attack-small-plain" / "registration.json"), "--id", "hero",
-                "--output", str(tmp_path / "mixed.profile.json")])
+        RC.write_profile([tmp_path / "idle-reg" / "registration.json",
+                          tmp_path / "attack-small-plain" / "registration.json"], "hero",
+                         tmp_path / "mixed.profile.json")
     assert not (tmp_path / "mixed.profile.json").exists()
 
     # a clip from the same master and scale inherits it and validates across clips
-    job_c, _ = prepare(tmp_path, "attack", "--action", "attack")
+    job_c, _ = prepare(tmp_path, "attack", action="attack")
     reg_c, _ = register(tmp_path, job_c, write_frames(tmp_path / "attack-frames", [placed(job_c)] * 2), "attack-reg",
-                        "--character-profile", str(profile_path))
+                        character_profile=profile_path)
     assert reg_c["characterProfile"]["id"] == "hero"
-    report = RC.run(["validate-profile", "--profile", str(profile_path),
-                     "--registration", str(tmp_path / "idle-reg" / "registration.json"),
-                     "--registration", str(tmp_path / "attack-reg" / "registration.json")])
+    report = RC.validate_profile(profile_path, [tmp_path / "idle-reg" / "registration.json",
+                                                tmp_path / "attack-reg" / "registration.json"])
     assert report["status"] == "pass" and report["clips"] == 2
     low, high = report["nativeFootBottomRange"]
     assert high - low <= 2 and abs(low - reg_a["masterGeometry"]["groundLine"]) <= 2
 
 
-# --------------------------------------------------------------------------- B06-T4 take QC
+# --------------------------------------------------------------------------- B06-T4 take QC (gates)
 
-def _qc_frames(input_rgb: np.ndarray, count: int, zoom: float = 0.0, flare: bool = False) -> list[np.ndarray]:
+def _qc_frames(input_rgb: U8, count: int, zoom: float = 0.0, flare: bool = False) -> list[U8]:
     """Opaque raw frames: the provider input with codec-like noise, a swinging hand mid-clip,
     an optional push-in about the frame centre and an optional flare at the left border."""
     rng = np.random.default_rng(3)
@@ -474,7 +514,7 @@ def _qc_frames(input_rgb: np.ndarray, count: int, zoom: float = 0.0, flare: bool
     for index in range(count):
         scale = 1.0 + zoom * index / (count - 1)
         frame = np.asarray(raster.resample_rgba(opaque, scale, "lanczos", anchor_src=(width / 2, height / 2),
-                                              anchor_dst=(width / 2, height / 2), out_size=(width, height)))[..., :3]
+                                                anchor_dst=(width / 2, height / 2), out_size=(width, height)))[..., :3]
         frame = np.clip(frame.astype(np.int16) + rng.integers(-2, 3, frame.shape), 0, 255).astype(np.uint8)
         if count // 3 <= index < 2 * count // 3:
             x = 120 + 2 * (index % 5)
@@ -485,59 +525,73 @@ def _qc_frames(input_rgb: np.ndarray, count: int, zoom: float = 0.0, flare: bool
     return frames
 
 
-def _take_line(path: Path, take: str) -> dict:
+def _take_record(path: Path, take: str) -> dict[str, Any]:
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return next(line for line in lines if line["take"] == take)
+    found: dict[str, Any] = next(line for line in lines if line["take"] == take)
+    return found
 
 
-def test_qc_flags_push_in_and_keeps_locked_clip(tmp_path):
+def test_qc_flags_push_in_and_keeps_locked_clip(tmp_path: Path) -> None:
     job_path, _ = prepare(tmp_path, "qc-idle")
     input_rgb = read_png(job_path.parent / "input.png")[..., :3]
     locked = write_frames(tmp_path / "locked", _qc_frames(input_rgb, 30))
     push = write_frames(tmp_path / "push", _qc_frames(input_rgb, 30, zoom=0.12))
     flare = write_frames(tmp_path / "flare", _qc_frames(input_rgb, 30, flare=True))
     takes = job_path.parent / "takes.jsonl"
-    kept = RC.run(["qc", "--job", str(job_path), "--frames", str(locked), "--take", "locked-1"])
-    rejected = RC.run(["qc", "--job", str(job_path), "--frames", str(push), "--take", "push-1"])
-    edged = RC.run(["qc", "--job", str(job_path), "--frames", str(flare), "--take", "flare-1"])
+    kept = G.judge_take(job_path, frames=locked, take="locked-1")
+    rejected = G.judge_take(job_path, frames=push, take="push-1")
+    edged = G.judge_take(job_path.parent, frames=flare, take="flare-1")  # the job folder works too
     assert kept["status"] == "kept" and kept["reasons"] == []
     assert rejected["status"] == "rejected" and any("push-in" in reason for reason in rejected["reasons"])
     assert edged["status"] == "rejected" and any("edge key purity" in reason for reason in edged["reasons"])
     for take in ("locked-1", "push-1", "flare-1"):
-        line = _take_line(takes, take)
+        line = _take_record(takes, take)
         assert_valid_contract(line, "video", "take_v1", skill=SKILL)
         assert_valid_contract(line["qa"], "common", "qaEnvelope", skill=SKILL)
         assert_requested(line, "take_v1")
-    locked_line = _take_line(takes, "locked-1")
+    locked_line = _take_record(takes, "locked-1")
     inputs = locked_line["qa"]["inputs"]
     assert inputs[0]["path"] == "registration_job.json" and len(inputs) == 31
     assert inputs[1] == {"path": "../locked/frame_000000.png", "sha256": files.sha256_file(locked / "frame_000000.png")}
     assert abs(locked_line["metrics"]["cameraScale"]["end"] - 1) < 0.01
     assert locked_line["metrics"]["landmarks"]["perFrame"][0]["matched"] >= 3
     assert locked_line["metrics"]["identity"]["minCalm"] > 0.9
-    assert _take_line(takes, "push-1")["metrics"]["cameraScale"]["end"] > 1.08
+    assert _take_record(takes, "push-1")["metrics"]["cameraScale"]["end"] > 1.08
+    # the gate report: every check with its fix-clause gates, a score, and the failed checks mapped
+    assert kept["failed"] == [] and kept["score"] is not None and kept["score"] > (rejected["score"] or 0)
+    assert "camera-scale-end" in rejected["failed"] and "zoom" in rejected["gates"]
+    assert edged["failed"][0] == "edge-key-purity" and edged["gates"][:2] == ["edge", "background"]
+    assert {check["id"] for check in kept["checks"]} >= {"edge-key-purity", "camera-scale-end", "end-drift"}
+    assert all(check["gates"] for check in kept["checks"])
+    assert G.gate_report(_take_record(takes, "push-1"))["failed"] == rejected["failed"]
     # a take id is recorded once; the log is not rewritten
     before = takes.read_bytes()
     with pytest.raises(ValueError, match="already recorded"):
-        RC.run(["qc", "--job", str(job_path), "--frames", str(locked), "--take", "locked-1"])
-    with pytest.raises(ValueError, match="rejected"):
-        RC.run(["qc", "--job", str(job_path), "--frames", str(push), "--take", "push-2", "--strict"])
-    assert takes.read_bytes().startswith(before) and _take_line(takes, "push-2")["status"] == "rejected"
+        G.judge_take(job_path, frames=locked, take="locked-1")
+    with pytest.raises(G.TakeRejectedError, match="rejected"):
+        G.judge_take(job_path, frames=push, take="push-2", strict=True)
+    assert takes.read_bytes().startswith(before) and _take_record(takes, "push-2")["status"] == "rejected"
+
+
+def test_gate_ids_are_the_fix_library_ids() -> None:
+    from galley.prompting.motion import clause_library
+
+    known = set(clause_library().gatefix)
+    assert {gate for gates in G.CHECK_GATES.values() for gate in gates} <= known
 
 
 @pytest.mark.ffmpeg
-def test_qc_reads_a_video_take(tmp_path):
-    """qc --video decodes the take with forge_av; an H.264 round trip of a locked take is kept."""
+def test_qc_reads_a_video_take(tmp_path: Path) -> None:
+    """judge_take(video=...) decodes the take with galley.anim.video; an H.264 round trip of a locked take is kept."""
     require_ffmpeg()
-    av = load_script(SKILL, "forge_av")
     job_path, _ = prepare(tmp_path, "qc-video")
     input_rgb = read_png(job_path.parent / "input.png")[..., :3]
     video = tmp_path / "take-1.mp4"
     av.encode_h264_loop([np.dstack([frame, np.full(frame.shape[:2], 255, np.uint8)])
                          for frame in _qc_frames(input_rgb, 24)], video, "24/1", crf=12)
-    result = RC.run(["qc", "--job", str(job_path), "--video", str(video)])
+    result = G.judge_take(job_path, video=video)
     assert result["take"] == "take-1" and result["status"] == "kept", result["reasons"]
-    line = _take_line(job_path.parent / "takes.jsonl", "take-1")
+    line = _take_record(job_path.parent / "takes.jsonl", "take-1")
     assert line["source"]["kind"] == "video" and line["source"]["fps"] == 24.0 and line["source"]["frames"] == 24
     assert line["qa"]["inputs"][1] == {"path": "take-1.mp4", "sha256": files.sha256_file(video)}
     assert_requested(line, "take_v1")
@@ -545,17 +599,17 @@ def test_qc_reads_a_video_take(tmp_path):
 
 # --------------------------------------------------------------------------- B06-T5 fx profile and palette repair
 
-def test_fx_profile_fades_edges(tmp_path):
+def test_fx_profile_fades_edges(tmp_path: Path) -> None:
     effect = np.zeros((48, 48, 4), np.uint8)
     yy, xx = np.mgrid[:48, :48]
     effect[(xx - 24) ** 2 + (yy - 24) ** 2 < 18 ** 2] = (255, 200, 80, 255)
-    job_path, job = prepare(tmp_path, "fx", "--scale", "1.5", master=effect, action="fx")
+    job_path, job = prepare(tmp_path, "fx", scale=1.5, master=effect, action="fx")
     assert job["anchorMode"] == "canvas-center" and job["padding"] == [17, 17, 17, 17]
     assert job["referenceRoot"] == [160.0, 90.0]
     glow = np.zeros((180, 320, 4), np.uint8)
     glow[...] = (255, 200, 80, 255)  # the effect fills the whole video frame
     frames = write_frames(tmp_path / "fx-frames", [glow] * 9)
-    document, out = register(tmp_path, job_path, frames, "fx-reg", "--profile", "fx")
+    document, out = register(tmp_path, job_path, frames, "fx-reg", profile="fx")
     assert document["profile"] == "fx" and document["sourceSize"] == [82, 82]
     assert document["displayScale"] == pytest.approx(82 / 48)
     fade = document["fx"]["edgeFadePx"]
@@ -570,7 +624,7 @@ def test_fx_profile_fades_edges(tmp_path):
     assert_requested(document, "registration_v1")
 
 
-def test_palette_repair_alpha_unchanged(tmp_path):
+def test_palette_repair_alpha_unchanged(tmp_path: Path) -> None:
     master = make_master()
     master_path = tmp_path / "master.png"
     raster.save_png(master, master_path)
@@ -585,14 +639,15 @@ def test_palette_repair_alpha_unchanged(tmp_path):
         frames.append(frame)
     folder = write_frames(tmp_path / "frames", frames)
     out = tmp_path / "repaired"
-    summary = RC.run(["palette-repair", "--frames", str(folder), "--master", str(master_path), "--region", "16,58,48,68",
-                      "--hue", "70,170", "--palette-box", "16,62,48,68", "--output-dir", str(out)])
+    summary = RC.palette_repair(folder, out, master=master_path, regions=[(16, 58, 48, 68)], hue=(70, 170),
+                                palette_box=(16, 62, 48, 68))
     report = json.loads((out / "palette-repair.json").read_text(encoding="utf-8"))
     assert_valid_contract(report, "common", "qaEnvelope", skill=SKILL)
     assert_requested(report, "palette_repair_v1")
     assert report["palette"] == ["#603e20"] and report["alphaUnchanged"] is True
+    assert report["rule"]["hueRange"] == [70.0, 170.0]
     assert summary["totalChangedPx"] == report["totalChangedPx"] > 0
-    for before, record in zip(frames, report["frames"]):
+    for before, record in zip(frames, report["frames"], strict=True):
         after = read_png(out / record["file"])
         assert np.array_equal(after[..., 3], before[..., 3])  # alpha unchanged
         assert not (after[58:68, 16:48, :3] == FLASH).all(-1).any()
@@ -601,79 +656,64 @@ def test_palette_repair_alpha_unchanged(tmp_path):
         assert tuple(after[30, 30, :3]) == FLASH  # region-limited
     mask = read_png(out / "changed-mask.png")
     assert mask[..., 0].astype(bool).sum() > 0 and not mask[:58, ..., 0].any()
-    with pytest.raises(RC.RegistrationQAError, match="narrow --hue"):
-        RC.run(["palette-repair", "--frames", str(folder), "--master", str(master_path), "--region", "16,58,48,68",
-                "--hue", "70,170", "--max-changed-fraction", "0.01", "--output-dir", str(tmp_path / "too-much")])
+    with pytest.raises(RC.RegistrationQAError, match="narrow the hue"):
+        RC.palette_repair(folder, tmp_path / "too-much", master=master_path, regions=[(16, 58, 48, 68)],
+                          hue=(70, 170), max_changed_fraction=0.01)
     assert not (tmp_path / "too-much").exists() and not stage_leftovers(tmp_path, "too-much")
 
 
-# --------------------------------------------------------------------------- CLI conventions (plan Appendix D/E)
+# --------------------------------------------------------------------------- refusals and staged output
 
-def test_cli_help_cp1252():
-    assert_cli_help(SKILL, "prepare_i2v_input")
-    assert_cli_help(SKILL, "register_clip")
-    for name, verbs in (("prepare_i2v_input", ("prepare", "lint")),
-                        ("register_clip", ("apply", "profile", "validate-profile", "qc", "palette-repair"))):
-        for verb in verbs:
-            result = run_cli([script_path(SKILL, name), verb, "--help"], "cp1252", timeout=120)
-            assert result.returncode == 0 and result.stdout.isascii() and "usage:" in result.stdout, (name, verb)
-
-
-def test_cli_refuses_existing_output(tmp_path):
+def test_refuses_existing_output(tmp_path: Path) -> None:
     master = tmp_path / "master.png"
     raster.save_png(make_master(), master)
     existing = tmp_path / "existing"
     existing.mkdir()
     (existing / "keep.txt").write_text("keep", encoding="utf-8")
-    result = run_cli([script_path(SKILL, "prepare_i2v_input"), "prepare", "--master", master, "--action", "idle",
-                      "--canvas", "320,180", "--output-dir", existing])
-    assert result.returncode == 1 and result.stderr.startswith("error:") and "existing" in result.stderr.lower()
+    with pytest.raises(FileExistsError, match="existing"):
+        PREP.prepare_input(master, existing, action="idle", canvas=(320, 180))
     job_path, _ = prepare(tmp_path, "job")
     frames = write_frames(tmp_path / "frames", [placed(job_path)])
-    result = run_cli([script_path(SKILL, "register_clip"), "apply", "--job", job_path, "--frames", frames,
-                      "--output-dir", existing])
-    assert result.returncode == 1 and result.stderr.startswith("error:")
+    with pytest.raises(FileExistsError):
+        RC.register_frames(job_path, frames, existing)
     assert sorted(path.name for path in existing.iterdir()) == ["keep.txt"]
     profile = tmp_path / "profile.json"
     profile.write_text("{}", encoding="utf-8")
     register(tmp_path, job_path, frames, "reg")
     with pytest.raises(FileExistsError):
-        RC.run(["profile", "--registration", str(tmp_path / "reg" / "registration.json"), "--id", "hero",
-                "--output", str(profile)])
+        RC.write_profile([tmp_path / "reg" / "registration.json"], "hero", profile)
     with pytest.raises(FileExistsError):
-        RC.run(["palette-repair", "--frames", str(frames), "--master", str(master), "--region", "0,0,8,8",
-                "--hue", "70,170", "--output-dir", str(existing)])
+        RC.palette_repair(frames, existing, master=master, regions=[(0, 0, 8, 8)], hue=(70, 170))
     assert profile.read_text(encoding="utf-8") == "{}"
 
 
-def test_cli_no_partial_output_on_qc_failure(tmp_path):
+def test_no_partial_output_on_qc_failure(tmp_path: Path) -> None:
     master = tmp_path / "master.png"
     raster.save_png(make_master(), master)
-    result = run_cli([script_path(SKILL, "prepare_i2v_input"), "prepare", "--master", master, "--action", "idle",
-                      "--canvas", "320,180", "--scale", "9", "--output-dir", tmp_path / "too-big"])
-    assert result.returncode == 1 and "Placement QC failed" in result.stderr
+    with pytest.raises(ValueError, match="Placement QC failed"):
+        PREP.prepare_input(master, tmp_path / "too-big", action="idle", canvas=(320, 180), scale=9)
     assert not (tmp_path / "too-big").exists() and not stage_leftovers(tmp_path, "too-big")
     job_path, _ = prepare(tmp_path, "job")
     job = RC.load_job(job_path)
     view = RC.load_master_view(job)
     stray = np.asarray(raster.resample_rgba(view, job.scale, "lanczos", anchor_src=(0.0, 0.0),
-                                          anchor_dst=(job.offset[0] - 60, job.offset[1]), out_size=job.canvas))
+                                            anchor_dst=(job.offset[0] - 60, job.offset[1]), out_size=job.canvas))
     frames = write_frames(tmp_path / "frames", [placed(job_path), stray])
-    result = run_cli([script_path(SKILL, "register_clip"), "apply", "--job", job_path, "--frames", frames,
-                      "--output-dir", tmp_path / "reg"])
-    assert result.returncode == 1 and "canvas-overflow" in result.stderr and "--action-padding" in result.stderr
+    with pytest.raises(RC.RegistrationQAError, match=r"canvas-overflow.*action_padding") as failed:
+        RC.register_frames(job_path, frames, tmp_path / "reg")
     assert not (tmp_path / "reg").exists() and not stage_leftovers(tmp_path, "reg")
     # the hint is exact: the suggested padding contains the stray frame
-    hint = result.stderr.split("--action-padding ")[1].split(" ")[0]
-    document, _ = register(tmp_path, job_path, frames, "reg-grown", "--action-padding", hint)
+    hint = str(failed.value).split("action_padding ")[1].split(" ")[0]
+    left, top, right, bottom = (int(value) for value in hint.split(","))
+    document, _ = register(tmp_path, job_path, frames, "reg-grown", action_padding=(left, top, right, bottom))
     assert {check["id"]: check["status"] for check in document["qa"]["checks"]}["canvas-overflow"] == "pass"
 
 
-# --------------------------------------------------------------------------- integration fixes (D18, D21, D26, D27)
+# --------------------------------------------------------------------------- integration fixes (D18, D21)
 
-def test_registered_frames_lose_the_invisible_halo(tmp_path):
+def test_registered_frames_lose_the_invisible_halo(tmp_path: Path) -> None:
     """D18: lanczos registration rings just outside edges and unpremultiplying alpha 1-4 invents saturated,
-    key-leaning colours; apply clears alpha <= 4 (forge_core.alpha_hygiene floor 4), records it in
+    key-leaning colours; register_frames clears alpha <= 4 (raster.alpha_hygiene floor 4), records it in
     registration.json, and B08's residue gate passes the frames."""
     job_path, _ = prepare(tmp_path, "halo")
     frames = write_frames(tmp_path / "halo-frames", [placed(job_path, dy) for dy in (0.0, 0.5, 1.0)])
@@ -687,79 +727,49 @@ def test_registered_frames_lose_the_invisible_halo(tmp_path):
         assert not frame[alpha == 0, :3].any()
     assert "alpha hygiene floor" in document["qa"]["method"]
     assert_requested(document, "registration_v1")
-    export = load_script(SKILL, "engine_export")
-    residue = export.key_residue([frame for frame in registered], (255, 0, 255))
+    residue = export.key_residue(list(registered), (255, 0, 255))
     assert residue["opaqueKeyPx"] == 0 and residue["maxOuterRingSpillFraction"] <= 0.01
 
 
-def test_profile_matte_follows_the_mode(tmp_path):
+def test_profile_matte_follows_the_mode(tmp_path: Path) -> None:
     """D21: profile pins unmix only for the soft matte (default on for soft, off for dominance and binary)
     and erode as whole px, so video2dsprite --matte-profile accepts every mode it writes."""
     job_path, _ = prepare(tmp_path, "pidle")
     register(tmp_path, job_path, write_frames(tmp_path / "pidle-frames", [placed(job_path)] * 2), "pidle-reg")
-    registration = str(tmp_path / "pidle-reg" / "registration.json")
-    v2s = load_script(SKILL, "video2dsprite")
+    registration = tmp_path / "pidle-reg" / "registration.json"
     for mode, unmix in (("soft", True), ("dominance", False), ("binary", False)):
         path = tmp_path / f"{mode}.profile.json"
-        RC.run(["profile", "--registration", registration, "--id", "hero", "--output", str(path), "--matte-mode", mode])
+        RC.write_profile([registration], "hero", path, matte_mode=mode)
         matte = json.loads(path.read_text(encoding="utf-8"))["matte"]
         assert matte["unmix"] is unmix and matte["erode"] == 0 and isinstance(matte["erode"], int), (mode, matte)
         pinned = v2s.load_matte_profile(path)["pinned"]
         v2s.MatteSettings(matte=pinned["matte"], key=pinned["key"], erode=pinned["erode"], unmix=pinned["unmix"],
                           despill_mode=pinned["despill_mode"]).validate()
-    RC.run(["profile", "--registration", registration, "--id", "hero", "--output", str(tmp_path / "e2.json"),
-            "--erode", "2", "--no-unmix"])
+    RC.write_profile([registration], "hero", tmp_path / "e2.json", erode=2, unmix=False)
     matte = json.loads((tmp_path / "e2.json").read_text(encoding="utf-8"))["matte"]
     assert (matte["erode"], matte["unmix"]) == (2, False)
-    with pytest.raises(ValueError, match="--unmix belongs to the soft matte"):
-        RC.run(["profile", "--registration", registration, "--id", "hero", "--output", str(tmp_path / "bad.json"),
-                "--matte-mode", "dominance", "--unmix"])
+    with pytest.raises(ValueError, match="unmix belongs to the soft matte"):
+        RC.write_profile([registration], "hero", tmp_path / "bad.json", matte_mode="dominance", unmix=True)
     assert not (tmp_path / "bad.json").exists()
-    result = run_cli([script_path(SKILL, "register_clip"), "profile", "--registration", registration, "--id", "hero",
-                      "--output", tmp_path / "frac.json", "--erode", "1.5"])
-    assert result.returncode == 2 and "usage:" in result.stderr and not (tmp_path / "frac.json").exists()
+    fractional: Any = 1.5
+    with pytest.raises(ValueError, match="whole number of px"):
+        RC.write_profile([registration], "hero", tmp_path / "frac.json", erode=fractional)
+    assert not (tmp_path / "frac.json").exists()
 
 
-def test_rejected_take_is_recorded_and_strict_exits_1(tmp_path):
-    """qc is an append-only verdict log (B06-T4): a rejected take is recorded and exits 0, and --strict
-    turns a rejection into exit 1 with the line still written. D26's exit-1 rule covers verify, validate
-    and conform tools (whose published report says fail); a take verdict is neither."""
+def test_rejected_take_is_recorded_and_strict_raises(tmp_path: Path) -> None:
+    """judge_take is an append-only verdict log (B06-T4): a rejected take is recorded and returned, and
+    strict turns a rejection into TakeRejectedError with the line still written."""
     job_path, _ = prepare(tmp_path, "qc-exit")
     input_rgb = read_png(job_path.parent / "input.png")[..., :3]
     locked = write_frames(tmp_path / "exit-locked", _qc_frames(input_rgb, 30))
     push = write_frames(tmp_path / "exit-push", _qc_frames(input_rgb, 30, zoom=0.12))
-    script = script_path(SKILL, "register_clip")
-    kept = run_cli([script, "qc", "--job", job_path, "--frames", locked, "--take", "ok"])
-    assert kept.returncode == 0 and json.loads(kept.stdout)["status"] == "kept", kept.stderr
-    rejected = run_cli([script, "qc", "--job", job_path, "--frames", push, "--take", "zoom"])
-    assert rejected.returncode == 0 and json.loads(rejected.stdout)["status"] == "rejected", rejected.stderr
-    strict = run_cli([script, "qc", "--job", job_path, "--frames", push, "--take", "zoom-strict", "--strict"])
-    assert strict.returncode == 1 and json.loads(strict.stdout)["status"] == "rejected"
-    assert strict.stderr.startswith("error: take zoom-strict rejected:") and "push-in" in strict.stderr
+    assert G.judge_take(job_path, frames=locked, take="ok")["status"] == "kept"
+    assert G.judge_take(job_path, frames=push, take="zoom")["status"] == "rejected"
+    with pytest.raises(G.TakeRejectedError) as strict:
+        G.judge_take(job_path, frames=push, take="zoom-strict", strict=True)
+    assert strict.value.summary["status"] == "rejected"
+    assert str(strict.value).startswith("take zoom-strict rejected:") and "push-in" in str(strict.value)
     for take in ("zoom", "zoom-strict"):
-        line = _take_line(job_path.parent / "takes.jsonl", take)
+        line = _take_record(job_path.parent / "takes.jsonl", take)
         assert line["status"] == "rejected" and line["qa"]["status"] == "fail"
-
-
-def test_cli_internal_error_is_one_line(tmp_path, monkeypatch, capsys):
-    """D27: an unexpected exception prints 'error: internal error (<Type>: <msg>)', never a traceback."""
-    monkeypatch.setattr(RC, "build_parser", _parser_with(RC.build_parser, "profile", lambda args: [][1]))
-    code = RC.main(["profile", "--registration", str(tmp_path / "r.json"), "--id", "x", "--output",
-                    str(tmp_path / "p.json")])
-    assert code == 1 and capsys.readouterr().err.strip() == "error: internal error (IndexError: list index out of range)"
-
-
-def test_prepare_internal_error_is_one_line(monkeypatch, capsys):
-    """D27: prepare_i2v_input prints 'error: internal error (<Type>: <msg>)' for an unexpected exception."""
-    monkeypatch.setattr(PREP, "cmd_lint", lambda args: {}["boom"])
-    assert PREP.main(["lint", "--text", "hold still"]) == 1
-    assert capsys.readouterr().err.strip() == "error: internal error (KeyError: 'boom')"
-
-
-def _parser_with(build, verb, func):
-    def patched():
-        parser = build()
-        for action in parser._subparsers._group_actions:  # noqa: SLF001 - test seam
-            action.choices[verb].set_defaults(func=func)
-        return parser
-    return patched

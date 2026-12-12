@@ -1,45 +1,39 @@
-"""Keying tests for video2dsprite.py clean/process (B05-T2, T3, T6) on synthetic clips.
+"""视频抠成帧的抠图测试（galley.anim.clip 的 clean / process，B05-T2、T3、T6），用合成片段。
 
-Scenes come from A2's deterministic generators in tests/fixtures/keys/make_key_fixtures.py. The cfed170
-video keyer and clean step are copied verbatim below as the oracle of ``--matte binary``. The bench test
-(marker bench, opt-in) reads FORGE_BENCH_CLIP, the owner's Ryo clip of report v2, and reuses the edge
-metrics of tests/benchmarks/keyer_bench.py.
+场景来自 tests/fixtures/anim/keys/make_key_fixtures.py 的确定性生成器。上游旧版（cfed170）的视频抠图和
+clean 步骤原样抄在下面，作为 `matte="binary"` 的对照。基准测试（标记 bench，默认跳过）读 FORGE_BENCH_CLIP
+（report v2 里的 Ryo 片段），复用 tests/benchmarks/keyer_bench.py 的边缘指标。
 """
 from __future__ import annotations
 
-import importlib.util
 import json
 import math
 import os
 import statistics
-import subprocess
 import threading
 import time
 from collections import deque
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 from PIL import Image
 
-from tests.forge_testutils import FIXTURES_DIR, REPO_ROOT, assert_valid_contract, load_script, require_ffmpeg
+from galley.anim import clip
+from galley.anim import matte as fm
+from galley.anim import video as fa
 from galley.core import files
 from galley.image import raster
+from tests.benchmarks import keyer_bench
+from tests.fixtures.anim.keys import make_key_fixtures as fx
+from tests.forge_testutils import assert_valid_contract, require_ffmpeg
 
-V = load_script("video2dsprite", "video2dsprite")
-fm = V.fm
 SKILL = "video2dsprite"
-
-
-def _load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-fx = _load_module("forge_b05_key_fixtures", FIXTURES_DIR / "keys" / "make_key_fixtures.py")
 MAGENTA, PURPLE = (255, 0, 255), (180, 60, 200)
+U8 = NDArray[np.uint8]
+Array = NDArray[Any]
 
 
 # --------------------------------------------------------------------------- cfed170 oracle (verbatim)
@@ -47,12 +41,13 @@ MAGENTA, PURPLE = (255, 0, 255), (180, 60, 200)
 _CFED170_MAGENTA = np.array([255, 0, 255], dtype=np.float32)
 
 
-def _cfed170_near_magenta_mask(rgb: np.ndarray, dist: float = 55.0) -> np.ndarray:
+def _cfed170_near_magenta_mask(rgb: Array, dist: float = 55.0) -> Array:
     f = rgb.astype(np.float32)
     d = np.linalg.norm(f - _CFED170_MAGENTA, axis=2)
     r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
     pinkish = (r > 160) & (b > 160) & (g < 140) & ((r + b) / 2 - g > 40)
-    return (d <= dist) | pinkish
+    mask: Array = (d <= dist) | pinkish
+    return mask
 
 
 def _cfed170_chroma_key_rgba(im: Image.Image, dist: float = 55.0, despill: float = 0.0) -> Image.Image:
@@ -111,8 +106,9 @@ def _cfed170_clean_frames(raw_dir: Path, clean_dir: Path, dist: float = 55.0, ke
     outs = []
     for i, path in enumerate(sorted(raw_dir.glob("frame_*.png"))):
         rgba = Image.open(path).convert("RGBA")
-        native_alpha = rgba.getchannel("A").getextrema()[0] < 255
-        cleaned = rgba if key_mode == "none" or (key_mode == "auto" and native_alpha) else _cfed170_chroma_key_rgba(rgba, dist=dist, despill=despill)
+        native_alpha = int(np.asarray(rgba.getchannel("A")).min()) < 255
+        cleaned = rgba if key_mode == "none" or (key_mode == "auto" and native_alpha) \
+            else _cfed170_chroma_key_rgba(rgba, dist=dist, despill=despill)
         out = clean_dir / f"clean_{i:04d}.png"
         cleaned.save(out)
         outs.append(out)
@@ -121,45 +117,34 @@ def _cfed170_clean_frames(raw_dir: Path, clean_dir: Path, dist: float = 55.0, ke
 
 # --------------------------------------------------------------------------- helpers
 
-def write_raw(folder: Path, frames) -> Path:
+def write_raw(folder: Path, frames: list[Array]) -> Path:
     folder.mkdir(parents=True)
     for index, frame in enumerate(frames):
         Image.fromarray(np.asarray(frame)).save(folder / f"frame_{index:06d}.png")
     return folder
 
 
-def load(path: Path) -> np.ndarray:
+def load(path: Path) -> U8:
     with Image.open(path) as image:
-        return np.asarray(image.convert("RGBA")).copy()
+        return np.asarray(image.convert("RGBA"), dtype=np.uint8).copy()
 
 
-def clean_frame(folder: Path, index: int) -> np.ndarray:
+def clean_frame(folder: Path, index: int) -> U8:
     return load(folder / f"clean_{index:04d}.png")
 
 
-def report_of(folder: Path) -> dict:
-    return json.loads((folder / "matte-report.json").read_text(encoding="utf-8"))
+def report_of(folder: Path) -> dict[str, Any]:
+    report: dict[str, Any] = json.loads((folder / "matte-report.json").read_text(encoding="utf-8"))
+    return report
 
 
-def run_main(argv, capsys) -> tuple[int, str, str]:
-    code = V.main([str(part) for part in argv])
-    captured = capsys.readouterr()
-    return code, captured.out, captured.err
+def run_clean(raw: Path, out: Path, **options: Any) -> tuple[dict[str, Any], list[str]]:
+    """Key ``raw`` into ``out`` with clip.clean; return the matte report written there and the warnings."""
+    result = clip.clean(raw, out, clip.MatteOptions(**options))
+    return report_of(out), result["warnings"]
 
 
-def clean(capsys, raw: Path, out: Path, *flags) -> tuple[dict, str]:
-    """Run the clean verb in-process; return the matte report and stderr."""
-    code, _, stderr = run_main(["clean", "--raw-dir", raw, "--output-dir", out, *flags], capsys)
-    assert code == 0, stderr
-    return report_of(out), stderr
-
-
-def settings_for(*flags):
-    args = V.build_parser().parse_args(["clean", "--raw-dir", "raw", "--output-dir", "out", *map(str, flags)])
-    return V.matte_settings(args, warn=lambda message: None)
-
-
-def body_frames(count: int = 3, size: int = 96, key=MAGENTA) -> list[np.ndarray]:
+def body_frames(count: int = 3, size: int = 96, key: tuple[int, int, int] = MAGENTA) -> list[Array]:
     """An outlined navy body on a flat key, one px further right each frame."""
     frames = []
     for index in range(count):
@@ -171,7 +156,7 @@ def body_frames(count: int = 3, size: int = 96, key=MAGENTA) -> list[np.ndarray]
     return frames
 
 
-def flicker_frames(count: int = 8) -> list[np.ndarray]:
+def flicker_frames(count: int = 8) -> list[Array]:
     """A static body whose 1 px rim alternates between two colours 18 apart (codec-like jitter).
 
     The dominance matte turns them into alpha 0.95 and 0.65: a flip every pair that hysteresis can hold.
@@ -190,77 +175,78 @@ def flicker_frames(count: int = 8) -> list[np.ndarray]:
 
 # --------------------------------------------------------------------------- B05-T2 matte modes
 
-def test_ring_hole_keyed(tmp_path, capsys):
+def test_ring_hole_keyed(tmp_path: Path) -> None:
     """report v2 P0-1 (16 of 145 Ryo frames shipped enclosed key holes): the default matte keys the hole."""
     scene = fx.enclosed_hole_ring()
     hole = scene["hole"]
     assert int(hole.sum()) >= 300
     raw = write_raw(tmp_path / "raw", [scene["rgb"], fx.chroma_420(scene["rgb"]), scene["rgb"]])
-    report, _ = clean(capsys, raw, tmp_path / "soft")
+    report, _ = run_clean(raw, tmp_path / "soft")
     for index in range(3):
         assert clean_frame(tmp_path / "soft", index)[..., 3][hole].max() == 0
     assert report["enclosed_key_pockets"] == 0 and report["opaque_key_px"] == 0
     assert report["status"] == "needs-visual-review" and report["mode"] == "soft"
     # The cfed170 keyer (legacy switch) keeps the hole, and the residue QA says so.
-    legacy, stderr = clean(capsys, raw, tmp_path / "binary", "--matte", "binary", "--despill-mode", "off")
+    legacy, warnings = run_clean(raw, tmp_path / "binary", matte="binary", despill_mode="off")
     assert clean_frame(tmp_path / "binary", 0)[..., 3][hole].min() == 255
-    assert legacy["enclosed_key_pockets"] == 3 and legacy["status"] == "fail" and "matte QA failed" in stderr
+    assert legacy["enclosed_key_pockets"] == 3 and legacy["status"] == "fail"
+    assert any("matte QA failed" in warning for warning in warnings)
     # The same keyer with pocket removal clears it.
-    fixed, _ = clean(capsys, raw, tmp_path / "binary-pockets", "--matte", "binary", "--pockets", "remove")
+    fixed, _ = run_clean(raw, tmp_path / "binary-pockets", matte="binary", pockets="remove")
     assert clean_frame(tmp_path / "binary-pockets", 0)[..., 3][hole].max() == 0
     assert fixed["pockets_removed"] == 3 and fixed["enclosed_key_pockets"] == 0
 
 
-def test_residue_is_counted_before_despill(tmp_path, capsys):
+def test_residue_is_counted_before_despill(tmp_path: Path) -> None:
     """A kept key pocket neutralised by despill 'all' is opaque grey residue; QA still counts it."""
     raw = write_raw(tmp_path / "raw", [fx.enclosed_hole_ring()["rgb"]])
-    report, _ = clean(capsys, raw, tmp_path / "out", "--matte", "binary", "--despill-mode", "all")
+    report, _ = run_clean(raw, tmp_path / "out", matte="binary", despill_mode="all")
     assert report["despill_applied"] == "all" and report["frames"][0]["despill_px"] > 0
     assert report["opaque_key_px"] > 0 and report["enclosed_key_pockets"] == 1 and report["status"] == "fail"
 
 
-def test_purple_costume_kept(tmp_path, capsys):
+def test_purple_costume_kept(tmp_path: Path) -> None:
     """report v2 P0-1 acceptance: a real purple costume (180, 60, 200) is never dug out.
 
     Pocket removal keeps it under any matte. The video soft matte keys light purples near magenta
-    (A2 handoff section 8), so the run protects them with --protect-color and says so when it does not.
+    (A2 handoff section 8), so the run protects them with protect_colors and says so when it does not.
     """
     rgb, interior = fx.purple_material(purple=PURPLE)
     raw = write_raw(tmp_path / "raw", [rgb, rgb])
-    protected, stderr = clean(capsys, raw, tmp_path / "protected", "--protect-color", "#b43cc8")
+    protected, warnings = run_clean(raw, tmp_path / "protected", protect_colors=("#b43cc8",))
     keyed = clean_frame(tmp_path / "protected", 0)
     assert np.array_equal(keyed[..., :3][interior], rgb[interior]) and (keyed[..., 3][interior] == 255).all()
     assert protected["interior_despill"]["interior_despill"] is False and protected["protect"]["px"] > 0
-    assert protected["status"] == "needs-visual-review" and "warning" not in stderr
-    legacy, _ = clean(capsys, raw, tmp_path / "binary", "--matte", "binary", "--pockets", "remove",
-                      "--despill-mode", "off")
+    assert protected["status"] == "needs-visual-review" and warnings == []
+    legacy, _ = run_clean(raw, tmp_path / "binary", matte="binary", pockets="remove", despill_mode="off")
     keyed = clean_frame(tmp_path / "binary", 0)
     assert legacy["pockets_removed"] == 0 and np.array_equal(keyed[..., :3][interior], rgb[interior])
-    unprotected, stderr = clean(capsys, raw, tmp_path / "unprotected")
-    assert "owns key-coloured material" in stderr and unprotected["status"] == "warn"
+    unprotected, warnings = run_clean(raw, tmp_path / "unprotected")
+    assert any("owns key-coloured material" in warning for warning in warnings) and unprotected["status"] == "warn"
     master = np.zeros((96, 96, 4), np.uint8)
     master[8:88, 16:80] = (*fx.NAVY, 255)
     master[20:60, 16:44] = (*PURPLE, 255)
     Image.fromarray(master).save(tmp_path / "master.png")
-    named, stderr = clean(capsys, raw, tmp_path / "named", "--reference", tmp_path / "master.png")
-    assert named["design_colours_at_risk"][0]["from"] == "#b43cc8" and "#b43cc8 (1120 px)" in stderr
+    named, warnings = run_clean(raw, tmp_path / "named", reference=tmp_path / "master.png")
+    assert named["design_colours_at_risk"][0]["from"] == "#b43cc8"
+    assert any("#b43cc8 (1120 px)" in warning for warning in warnings)
     on_key = np.empty((96, 96, 3), np.uint8)  # the image-to-video input still: the master on the key
     on_key[...] = MAGENTA
     on_key[8:88, 16:80] = fx.OUTLINE
     on_key[10:86, 18:78] = fx.NAVY
     on_key[20:60, 22:44] = PURPLE
     Image.fromarray(on_key).save(tmp_path / "input.png")
-    opaque, _ = clean(capsys, raw, tmp_path / "opaque-reference", "--reference", tmp_path / "input.png")
+    opaque, _ = run_clean(raw, tmp_path / "opaque-reference", reference=tmp_path / "input.png")
     assert opaque["design_colours_at_risk"][0]["from"] == "#b43cc8"
     assert opaque["interior_despill"]["reference_share"] > fm.KEY_MATERIAL_SHARE_MAX
     dark, interior_dark = fx.purple_material(purple=(120, 40, 140))
     raw_dark = write_raw(tmp_path / "raw-dark", [dark])
-    clean(capsys, raw_dark, tmp_path / "dark")
+    run_clean(raw_dark, tmp_path / "dark")
     keyed = clean_frame(tmp_path / "dark", 0)
     assert np.array_equal(keyed[..., :3][interior_dark], dark[interior_dark])
 
 
-def _binary_frames() -> list[np.ndarray]:
+def _binary_frames() -> list[Array]:
     sheet = fx.legacy_sheet(256, 2)
     native = np.zeros((128, 128, 4), np.uint8)
     native[16:112, 16:112] = fx.native_alpha(96)["rgba"]
@@ -269,18 +255,19 @@ def _binary_frames() -> list[np.ndarray]:
             fx.grok_jpeg_pink(128)["rgb"], native]
 
 
-@pytest.mark.parametrize("dist, despill, key_mode", [(55.0, 0.0, "auto"), (70.0, 0.5, "auto"), (55.0, 1.0, "magenta")])
-def test_binary_matches_cfed170(tmp_path, capsys, dist, despill, key_mode):
-    """B05-T2: --matte binary --despill-mode off is the cfed170 clean step, pixel for pixel.
+@pytest.mark.parametrize(("dist", "despill", "key_mode"),
+                         [(55.0, 0.0, "auto"), (70.0, 0.5, "auto"), (55.0, 1.0, "magenta")])
+def test_binary_matches_cfed170(tmp_path: Path, dist: float, despill: float, key_mode: str) -> None:
+    """B05-T2: matte binary with despill_mode off is the cfed170 clean step, pixel for pixel.
 
     Output PNGs follow the I/O convention (RGB zeroed under alpha 0), which only touches the hidden
     colour of frames that keep their native alpha.
     """
     raw = write_raw(tmp_path / "raw", _binary_frames())
     oracle = _cfed170_clean_frames(raw, tmp_path / "oracle", dist, key_mode, despill)
-    flags = ["--matte", "binary", "--despill-mode", "off", "--dist", dist, "--despill", despill, "--key-mode", key_mode]
-    report, _ = clean(capsys, raw, tmp_path / "cli", *flags)
-    library = V.clean_frames(raw, tmp_path / "library", dist, key_mode, despill)
+    report, _ = run_clean(raw, tmp_path / "cli", matte="binary", despill_mode="off", dist=dist, despill=despill,
+                          key_mode=key_mode)
+    library = clip.clean_frames(raw, tmp_path / "library", dist, key_mode, despill)
     assert len(library) == len(oracle) == 5
     for index, expected_path in enumerate(oracle):
         expected = load(expected_path)
@@ -292,10 +279,10 @@ def test_binary_matches_cfed170(tmp_path, capsys, dist, despill, key_mode):
     assert report["passthrough_frames"] == ([4] if key_mode == "auto" else [])
 
 
-def test_meta_matte_block_validates(tmp_path, capsys):
+def test_meta_matte_block_validates(tmp_path: Path) -> None:
     """A0 contract: matte-report.json is a video2dsprite.matte_report.v1 document and a QA envelope."""
     raw = write_raw(tmp_path / "raw", body_frames(3))
-    report, _ = clean(capsys, raw, tmp_path / "out")
+    report, _ = run_clean(raw, tmp_path / "out")
     assert_valid_contract(report, "video", "matte_report_v1", skill=SKILL)
     assert_valid_contract(report, "common", "qaEnvelope", skill=SKILL)
     assert all(isinstance(v, int) for v in report["key"]) and report["key"] == [255, 0, 255]
@@ -304,27 +291,25 @@ def test_meta_matte_block_validates(tmp_path, capsys):
     assert [ref["path"] for ref in report["inputs"]] == [f"../raw/frame_{i:06d}.png" for i in range(3)]
     for ref in report["outputs"]:
         assert files.sha256_file(tmp_path / "out" / ref["path"]) == ref["sha256"]
-    assert report["tool"] == {"name": "video2dsprite.py clean", "version": V.TOOL_VERSION}
+    assert report["tool"] == {"name": "video2dsprite.py clean", "version": clip.TOOL_VERSION}
 
 
-def test_clean_is_deterministic(tmp_path, capsys):
+def test_clean_is_deterministic(tmp_path: Path) -> None:
     """plan Appendix D: the same frames and options give the same bytes (frames and report)."""
     raw = write_raw(tmp_path / "raw", body_frames(3))
-    clean(capsys, raw, tmp_path / "a")
-    clean(capsys, raw, tmp_path / "b")
+    run_clean(raw, tmp_path / "a")
+    run_clean(raw, tmp_path / "b")
     for name in ["matte-report.json", "clean_0000.png", "clean_0001.png", "clean_0002.png"]:
         assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes(), name
 
 
 @pytest.mark.ffmpeg
-def test_process_meta_matte_block_validates(tmp_path, capsys):
+def test_process_meta_matte_block_validates(tmp_path: Path) -> None:
     """pipeline-meta.json's matte block is the matte report (without the file lists) and validates."""
     require_ffmpeg()
-    clip = tmp_path / "clip.mp4"
-    V.fa.encode_h264_loop(body_frames(6, size=64), clip, "12/1", crf=12)
-    code, _, stderr = run_main(["process", "--video", clip, "--output-dir", tmp_path / "work", "--frame-counts", "6"],
-                               capsys)
-    assert code == 0, stderr
+    video = tmp_path / "clip.mp4"
+    fa.encode_h264_loop(body_frames(6, size=64), video, "12/1", crf=12)
+    clip.process(video, tmp_path / "work", sampling=clip.SampleOptions(frame_counts=(6,)))
     meta = json.loads((tmp_path / "work" / "pipeline-meta.json").read_text(encoding="utf-8"))
     assert_valid_contract(meta["matte"], "video", "matte_report_v1", skill=SKILL)
     assert meta["matte"]["report_file"] == "frames-clean/matte-report.json"
@@ -332,8 +317,8 @@ def test_process_meta_matte_block_validates(tmp_path, capsys):
     assert report_of(tmp_path / "work" / "frames-clean")["checks"] == meta["matte"]["checks"]
 
 
-def test_green_key_detected_and_keyed(tmp_path, capsys):
-    """--key auto finds a green backdrop on the border ring (Dusk keys per actor: magenta or green)."""
+def test_green_key_detected_and_keyed(tmp_path: Path) -> None:
+    """key auto finds a green backdrop on the border ring (Dusk keys per actor: magenta or green)."""
     frames = []
     for index in range(3):
         rgb = np.empty((96, 96, 3), np.int16)
@@ -343,7 +328,7 @@ def test_green_key_detected_and_keyed(tmp_path, capsys):
         rgb[24:72, 24:72] = fx.OUTLINE
         rgb[26:70, 26:70] = fx.NAVY
         frames.append(np.clip(rgb, 0, 255).astype(np.uint8))
-    report, _ = clean(capsys, write_raw(tmp_path / "raw", frames), tmp_path / "out")
+    report, _ = run_clean(write_raw(tmp_path / "raw", frames), tmp_path / "out")
     assert report["key_declared"] == "green" and np.abs(np.subtract(report["key"], (12, 230, 30))).max() <= 3
     assert report["key_estimate"]["detected"]["ring_share"]["green"] == 3.0
     keyed = clean_frame(tmp_path / "out", 1)
@@ -351,90 +336,87 @@ def test_green_key_detected_and_keyed(tmp_path, capsys):
     assert report["opaque_key_px"] == 0 and report["status"] == "needs-visual-review"
 
 
-def test_explicit_hex_key_used_as_given(tmp_path, capsys):
+def test_explicit_hex_key_used_as_given(tmp_path: Path) -> None:
     """#rrggbb is used as given: no border estimate (key_estimate null), every frame keyed with it."""
     raw = write_raw(tmp_path / "raw", body_frames(2, key=(202, 80, 177)))
-    report, _ = clean(capsys, raw, tmp_path / "out", "--key", "#CA50B1")
+    report, _ = run_clean(raw, tmp_path / "out", key="#CA50B1")
     assert report["key"] == [202, 80, 177] and report["key_estimate"] is None and report["key_request"] == "#ca50b1"
     assert clean_frame(tmp_path / "out", 0)[0, 0, 3] == 0
 
 
-def test_native_alpha_frames_pass_through(tmp_path, capsys):
-    """--key-mode auto keeps frames that already carry real transparency (VP9 alpha WebM)."""
+def test_native_alpha_frames_pass_through(tmp_path: Path) -> None:
+    """key_mode auto keeps frames that already carry real transparency (VP9 alpha WebM)."""
     native = fx.native_alpha(64)["rgba"]
-    report, _ = clean(capsys, write_raw(tmp_path / "raw", [native, native]), tmp_path / "out")
+    report, _ = run_clean(write_raw(tmp_path / "raw", [native, native]), tmp_path / "out")
     assert np.array_equal(clean_frame(tmp_path / "out", 0), native)
     assert report["passthrough_frames"] == [0, 1] and report["temporal"]["active"] is False
     assert "native-alpha" in report["temporal"]["skipped"]
-    none, _ = clean(capsys, write_raw(tmp_path / "raw-key", body_frames(2)), tmp_path / "none", "--key-mode", "none")
+    none, _ = run_clean(write_raw(tmp_path / "raw-key", body_frames(2)), tmp_path / "none", key_mode="none")
     assert none["mode"] == "none" and clean_frame(tmp_path / "none", 0)[0, 0, 3] == 255
 
 
-@pytest.mark.parametrize("flags, message", [
-    (["--matte", "binary", "--key", "green"], "magenta keyer"),
-    (["--dist", "60"], "--dist belongs to the cfed170 keyer"),
-    (["--despill", "0.5"], "--despill belongs to the cfed170 keyer"),
-    (["--matte", "dominance", "--local-background"], "--local-background belongs to the soft matte"),
-    (["--matte", "dominance", "--unmix"], "--unmix belongs to the soft matte"),
-    (["--key-mode", "magenta", "--key", "green"], "old spelling"),
-    (["--erode", "99"], "erode must be a whole number"),
-    (["--protect-color", "#zzzzzz"], "unknown key"),
+@pytest.mark.parametrize(("options", "message"), [
+    ({"matte": "binary", "key": "green"}, "magenta keyer"),
+    ({"dist": 60.0}, "--dist belongs to the cfed170 keyer"),
+    ({"despill": 0.5}, "--despill belongs to the cfed170 keyer"),
+    ({"matte": "dominance", "local_background": fm.LOCAL_BACKGROUND_RADIUS}, "--local-background belongs to the soft"),
+    ({"matte": "dominance", "unmix": True}, "--unmix belongs to the soft matte"),
+    ({"key_mode": "magenta", "key": "green"}, "old spelling"),
+    ({"erode": 99}, "erode must be a whole number"),
+    ({"protect_colors": ("#zzzzzz",)}, "unknown key"),
+    ({"key": "pink"}, "unknown key"),
+    ({"workers": -1}, "--workers"),
+    ({"matte": "feathered"}, "matte must be one of"),
 ])
-def test_matte_option_conflicts_are_errors(tmp_path, capsys, flags, message):
-    """Contradictory keying options fail before any output exists."""
+def test_matte_option_conflicts_are_errors(tmp_path: Path, options: dict[str, Any], message: str) -> None:
+    """Contradictory or unknown keying options fail before any output exists."""
     raw = write_raw(tmp_path / "raw", body_frames(1))
-    code, stdout, stderr = run_main(["clean", "--raw-dir", raw, "--output-dir", tmp_path / "out", *flags], capsys)
-    assert code == 1 and stdout == "" and message in stderr and not (tmp_path / "out").exists()
+    with pytest.raises(ValueError, match=message):
+        clip.clean(raw, tmp_path / "out", clip.MatteOptions(**options))
+    assert not (tmp_path / "out").exists()
 
 
-def test_bad_key_argument_is_a_usage_error(capsys):
-    with pytest.raises(SystemExit) as raised:
-        V.main(["clean", "--raw-dir", "raw", "--output-dir", "out", "--key", "pink"])
-    assert raised.value.code == 2 and "unknown key" in capsys.readouterr().err
-
-
-def test_despill_modes_unmix_and_erode(tmp_path, capsys):
-    """--despill-mode drives KeyParams.interior_despill (off also drops the colour band); erode shrinks alpha."""
+def test_despill_modes_unmix_and_erode(tmp_path: Path) -> None:
+    """despill_mode drives KeyParams.interior_despill (off also drops the colour band); erode shrinks alpha."""
     raw = write_raw(tmp_path / "raw", body_frames(2))
-    auto, _ = clean(capsys, raw, tmp_path / "auto")
+    auto, _ = run_clean(raw, tmp_path / "auto")
     assert auto["despill_applied"] == "all" and auto["params"]["interior_despill"] is True
     decision = auto["interior_despill"]
     assert decision["interior_despill"] is True and decision["sampled_from"] == "keyed frames"
-    edge, _ = clean(capsys, raw, tmp_path / "edge", "--despill-mode", "edge")
+    edge, _ = run_clean(raw, tmp_path / "edge", despill_mode="edge")
     assert edge["params"]["interior_despill"] is False and edge["params"]["r_c"] == 6
-    off, _ = clean(capsys, raw, tmp_path / "off", "--despill-mode", "off", "--no-unmix")
+    off, _ = run_clean(raw, tmp_path / "off", despill_mode="off", unmix=False)
     assert off["params"]["r_c"] == 0 and off["params"]["unmix_from"] == 1.0 and off["unmix"] is False
-    eroded, _ = clean(capsys, raw, tmp_path / "eroded", "--erode", "1")
+    eroded, _ = run_clean(raw, tmp_path / "eroded", erode=1)
     plain, shrunk = clean_frame(tmp_path / "auto", 0)[..., 3], clean_frame(tmp_path / "eroded", 0)[..., 3]
     ys, xs = np.nonzero(plain)
     ys2, xs2 = np.nonzero(shrunk)
     assert (ys2.min(), xs2.min(), ys2.max(), xs2.max()) == (ys.min() + 1, xs.min() + 1, ys.max() - 1, xs.max() - 1)
     assert eroded["erode"] == 1
-    dominance, _ = clean(capsys, raw, tmp_path / "dominance", "--matte", "dominance", "--despill-mode", "edge",
-                         "--despill-radius", "2")
+    dominance, _ = run_clean(raw, tmp_path / "dominance", matte="dominance", despill_mode="edge", despill_radius=2)
     assert dominance["despill_radius"] == 2 and "params" not in dominance and dominance["opaque_key_px"] == 0
-    local, _ = clean(capsys, raw, tmp_path / "local", "--local-background")
+    local, _ = run_clean(raw, tmp_path / "local", local_background=fm.LOCAL_BACKGROUND_RADIUS)
     assert local["local_background"] == fm.LOCAL_BACKGROUND_RADIUS
 
 
 # --------------------------------------------------------------------------- B05-T3 temporal stability
 
-def test_temporal_alpha_cuts_synthetic_flips_by_40_percent(tmp_path, capsys):
+def test_temporal_alpha_cuts_synthetic_flips_by_40_percent(tmp_path: Path) -> None:
     """report v2 P2-1: alpha hysteresis cuts flips per frame pair by at least 40% on a jittering rim."""
     raw = write_raw(tmp_path / "raw", flicker_frames())
-    held, _ = clean(capsys, raw, tmp_path / "held", "--matte", "dominance")
+    held, _ = run_clean(raw, tmp_path / "held", matte="dominance")
     temporal = held["temporal"]
     assert temporal["mode"] == "alpha" and temporal["requested"] == "auto" and temporal["active"]
     assert temporal["flips_before"] >= 100 and temporal["flips_after"] <= 0.6 * temporal["flips_before"]
     assert held["flips_per_frame_pair"] == temporal["flips_after"]
     raw_alpha = [clean_frame(tmp_path / "held", index)[..., 3] for index in range(8)]
     assert all(np.array_equal(a > 0, raw_alpha[0] > 0) for a in raw_alpha)  # never invents or drops coverage
-    free, _ = clean(capsys, raw, tmp_path / "free", "--matte", "dominance", "--temporal-stability", "off")
+    free, _ = run_clean(raw, tmp_path / "free", matte="dominance", temporal="off")
     assert free["temporal"]["mode"] == "off" and free["flips_per_frame_pair"] == temporal["flips_before"]
     assert {c["id"]: c["status"] for c in free["checks"]}["flips_per_frame_pair"] == "warn"
 
 
-def test_streaming_hysteresis_matches_library():
+def test_streaming_hysteresis_matches_library() -> None:
     """The streaming hysteresis returns forge_matte.temporal_alpha_hysteresis's bytes (loop off)."""
     sequence = fx.noisy_static_sequence(frames=10, size=48)["alphas"]
     rng = np.random.default_rng(5)
@@ -443,24 +425,24 @@ def test_streaming_hysteresis_matches_library():
                    [np.where(rng.random((16, 16)) < 0.3, 0, rng.integers(90, 170, (16, 16))).astype(np.uint8)
                     for _ in range(7)]):
         expected = fm.temporal_alpha_hysteresis(alphas)
-        stream = V._LocalAlphaHysteresis()
-        for frame, reference in zip(alphas, expected):
+        stream = clip._LocalAlphaHysteresis()
+        for frame, reference in zip(alphas, expected, strict=True):
             assert np.array_equal(stream.push(frame), reference)
 
 
-def test_pair_flips_match_library():
+def test_pair_flips_match_library() -> None:
     """_local_pair_flips with one motion mask per pair equals forge_matte.flip_count."""
     rng = np.random.default_rng(11)
     for _ in range(6):
         alphas = [rng.integers(0, 256, (20, 30), dtype=np.uint8) for _ in range(2)]
         raws = [rng.integers(0, 256, (20, 30, 3), dtype=np.uint8)]
         raws.append(np.clip(raws[0].astype(np.int16) + rng.integers(-30, 31, (20, 30, 3)), 0, 255).astype(np.uint8))
-        still = V._local_still_mask(raws[0], raws[1])
-        assert V._local_pair_flips(alphas[0], alphas[1], still) == fm.flip_count(alphas, raw=raws)
+        still = clip._local_still_mask(raws[0], raws[1])
+        assert clip._local_pair_flips(alphas[0], alphas[1], still) == fm.flip_count(alphas, raw=raws)
 
 
 @pytest.mark.ffmpeg
-def test_trimmed_process_decides_despill_on_the_whole_clip(tmp_path, capsys):
+def test_trimmed_process_decides_despill_on_the_whole_clip(tmp_path: Path) -> None:
     """The clip-level despill rule samples the source clip, not the trimmed window (auto_interior_despill)."""
     require_ffmpeg()
     frames = []
@@ -472,72 +454,70 @@ def test_trimmed_process_decides_despill_on_the_whole_clip(tmp_path, capsys):
         if index < 4:
             rgb[20:44, 22:42] = PURPLE  # key-coloured material only at the start
         frames.append(rgb)
-    clip = tmp_path / "clip.mp4"
-    V.fa.encode_h264_loop(frames, clip, "12/1", crf=10)
-    code, _, stderr = run_main(["process", "--video", clip, "--output-dir", tmp_path / "trim", "--duration",
-                                3 / 12, "--frame-counts", "3"], capsys)
-    assert code == 0, stderr
+    video = tmp_path / "clip.mp4"
+    fa.encode_h264_loop(frames, video, "12/1", crf=10)
+    clip.process(video, tmp_path / "trim", duration=3 / 12, sampling=clip.SampleOptions(frame_counts=(3,)))
     decision = report_of(tmp_path / "trim" / "frames-clean")["interior_despill"]
     assert decision["sampled_from"] == "source clip" and decision["clip_sample_frames"][-1] == 23
     assert decision["interior_despill"] is True
-    code, _, stderr = run_main(["clean", "--raw-dir", tmp_path / "trim" / "frames-raw", "--output-dir",
-                                tmp_path / "window"], capsys)
+    clip.clean(tmp_path / "trim" / "frames-raw", tmp_path / "window")
     window = report_of(tmp_path / "window")["interior_despill"]
     assert window["sampled_from"] == "keyed frames" and window["interior_despill"] is False
 
 
 # --------------------------------------------------------------------------- B05-T6 matte profile and key plan
 
-def _profile(**matte) -> dict:
+def _profile(**matte: Any) -> dict[str, Any]:
     return {"schema": "video2dsprite.character_profile.v1", "id": "traveler", "sourceSize": [96, 96],
             "sourceAnchor": [48, 80], "registration": {"scale": 1.0, "anchorMode": "feet"},
             "matte": {"mode": "soft", "key": "magenta", "erode": 1, "unmix": False, "despill": "edge", **matte},
             "clips": {"idle": {"padding": [0, 0, 0, 0], "sourceSize": [96, 96], "sourceAnchor": [48, 80]}}}
 
 
-def test_profile_pins_settings(tmp_path, capsys):
+def test_profile_pins_settings(tmp_path: Path) -> None:
     """game-opus55 pixelate.py L472-477: a profile pins key, erode, unmix and despill; deviations warn."""
     profile = _profile(params={"r_c": 4})
     assert_valid_contract(profile, "video", "character_profile_v1", skill=SKILL)
     (tmp_path / "profile.json").write_text(json.dumps(profile), encoding="utf-8")
     still = body_frames(1)[0]  # static: an eroded silhouette that moves counts as flips (matte.md)
     raw = write_raw(tmp_path / "raw", [still, still])
-    pinned, stderr = clean(capsys, raw, tmp_path / "pinned", "--matte-profile", tmp_path / "profile.json")
-    assert "warning" not in stderr
+    pinned, warnings = run_clean(raw, tmp_path / "pinned", profile=tmp_path / "profile.json")
+    assert warnings == []
     assert (pinned["mode"], pinned["key_request"], pinned["erode"], pinned["unmix"], pinned["despill_mode"]) == \
         ("soft", "magenta", 1, False, "edge")
     assert pinned["params"]["r_c"] == 4 and pinned["params"]["unmix_from"] == 1.0
     assert pinned["params"]["interior_despill"] is False and pinned["despill_applied"] == "edge"
     assert pinned["profile"]["deviations"] == [] and pinned["profile"]["file"]["path"] == "../profile.json"
     assert pinned["profile"]["pinned"]["despill_mode"] == "edge"
-    deviating, stderr = clean(capsys, raw, tmp_path / "deviating", "--matte-profile", tmp_path / "profile.json",
-                              "--despill-mode", "all", "--erode", "1")
-    assert "warning: --despill-mode all deviates from the matte profile (edge)" in stderr and "--erode" not in stderr
+    deviating, warnings = run_clean(raw, tmp_path / "deviating", profile=tmp_path / "profile.json",
+                                    despill_mode="all", erode=1)
+    assert warnings == ["--despill-mode all deviates from the matte profile (edge); this clip's matte will differ "
+                        "from the character's other clips"]
     assert deviating["despill_mode"] == "all" and deviating["params"]["interior_despill"] is True
     assert deviating["profile"]["deviations"] == [{"option": "--despill-mode", "profile": "edge", "used": "all"}]
     assert deviating["status"] == "needs-visual-review"  # a deviation is reported, not a QA failure
     (tmp_path / "pinned-auto.json").write_text(json.dumps(_profile(despill="auto", params={"interior_despill": False})),
                                                encoding="utf-8")
-    auto, _ = clean(capsys, raw, tmp_path / "auto", "--matte-profile", tmp_path / "pinned-auto.json")
+    auto, _ = run_clean(raw, tmp_path / "auto", profile=tmp_path / "pinned-auto.json")
     assert auto["despill_applied"] == "edge" and auto["interior_despill"]["pinned_by_profile"] is False
     (tmp_path / "bad.json").write_text(json.dumps({**profile, "schema": "video2dsprite.registration_job.v1"}),
                                        encoding="utf-8")
-    code, _, stderr = run_main(["clean", "--raw-dir", raw, "--output-dir", tmp_path / "bad", "--matte-profile",
-                                tmp_path / "bad.json"], capsys)
-    assert code == 1 and "character_profile.v1" in stderr and not (tmp_path / "bad").exists()
+    with pytest.raises(ValueError, match=r"character_profile\.v1"):
+        clip.clean(raw, tmp_path / "bad", clip.MatteOptions(profile=tmp_path / "bad.json"))
+    assert not (tmp_path / "bad").exists()
 
 
-def test_profile_mode_rules(tmp_path):
+def test_profile_mode_rules(tmp_path: Path) -> None:
     """Profile params are soft-matte KeyParams; a binary profile cannot pin unmix."""
     (tmp_path / "binary.json").write_text(json.dumps(_profile(mode="binary", unmix=True)), encoding="utf-8")
     with pytest.raises(ValueError, match="--unmix belongs to the soft matte"):
-        settings_for("--matte-profile", tmp_path / "binary.json")
+        clip.matte_settings(clip.MatteOptions(profile=tmp_path / "binary.json"))
     (tmp_path / "params.json").write_text(json.dumps(_profile(params={"t_fg": 30.0, "bogus": 1})), encoding="utf-8")
     with pytest.raises(ValueError, match="unknown KeyParams field"):
-        settings_for("--matte-profile", tmp_path / "params.json")
+        clip.matte_settings(clip.MatteOptions(profile=tmp_path / "params.json"))
 
 
-def _master(scarf) -> np.ndarray:
+def _master(scarf: tuple[int, int, int] | None) -> U8:
     master = np.zeros((96, 96, 4), np.uint8)
     master[8:88, 16:80] = (*fx.NAVY, 255)
     if scarf is not None:
@@ -545,70 +525,66 @@ def _master(scarf) -> np.ndarray:
     return master
 
 
-def test_key_plan_rejects_magenta_for_pink_master(tmp_path, capsys):
-    """Dusk prepare-actors.py L18: a pink design rejects magenta; key-plan prints the key and the prompt sentence."""
+def test_key_plan_rejects_magenta_for_pink_master(tmp_path: Path) -> None:
+    """Dusk prepare-actors.py L18: a pink design rejects magenta; key-plan gives the key and the prompt sentence."""
     Image.fromarray(_master((230, 60, 140))).save(tmp_path / "pink.png")
-    code, stdout, stderr = run_main(["key-plan", "--master", tmp_path / "pink.png"], capsys)
-    plan = json.loads(stdout)
-    assert code == 0 and stdout.isascii() and plan["key"] == "green" and plan["status"] == "ok"
+    plan = clip.key_plan(tmp_path / "pink.png")
+    assert plan["key"] == "green" and plan["status"] == "ok" and plan["warnings"] == []
     assert plan["process_key"] == "green" and {row["key"]: row["rejected"] for row in plan["candidates"]}["magenta"]
     assert "green (#00ff00)" in plan["background_sentence"] and "green-coloured light" in plan["background_sentence"]
     assert plan["master"]["path"] == "pink.png" and plan["design_colours_at_risk"] == []
+    json.dumps(plan)  # the plan is plain JSON
     Image.fromarray(_master(None)).save(tmp_path / "navy.png")
-    code, stdout, _ = run_main(["key-plan", "--master", tmp_path / "navy.png"], capsys)
-    assert json.loads(stdout)["key"] == "magenta"
-    code, stdout, stderr = run_main(["key-plan", "--master", tmp_path / "pink.png", "--candidates", "magenta"], capsys)
-    assert code == 0 and json.loads(stdout)["status"] == "conflict" and "warning" in stderr
-    code, stdout, stderr = run_main(["key-plan", "--master", tmp_path / "pink.png", "--candidates", "magenta",
-                                     "--strict"], capsys)
-    assert code == 1 and stdout == "" and "fights the master" in stderr
+    assert clip.key_plan(tmp_path / "navy.png")["key"] == "magenta"
+    conflict = clip.key_plan(tmp_path / "pink.png", ["magenta"])
+    assert conflict["status"] == "conflict" and "fights the master" in conflict["warnings"][0]
+    with pytest.raises(ValueError, match="fights the master"):
+        clip.key_plan(tmp_path / "pink.png", ["magenta"], strict=True)
+    with pytest.raises(ValueError, match="candidates"):
+        clip.key_plan(tmp_path / "pink.png", ["auto"])
 
 
-def test_key_plan_names_design_colours_the_video_matte_would_key(tmp_path, capsys):
+def test_key_plan_names_design_colours_the_video_matte_would_key(tmp_path: Path) -> None:
     """With magenta forced, a purple master lists the colour to protect or recolour."""
     Image.fromarray(_master(PURPLE)).save(tmp_path / "purple.png")
-    code, stdout, _ = run_main(["key-plan", "--master", tmp_path / "purple.png", "--candidates", "magenta"], capsys)
-    risky = json.loads(stdout)["design_colours_at_risk"]
-    assert code == 0 and risky[0]["from"] == "#b43cc8" and risky[0]["px"] == 1120
+    risky = clip.key_plan(tmp_path / "purple.png", ["magenta"])["design_colours_at_risk"]
+    assert risky[0]["from"] == "#b43cc8" and risky[0]["px"] == 1120
 
 
 # --------------------------------------------------------------------------- bench (opt-in)
 
-def _load_keyer_bench():
-    return _load_module("forge_b05_keyer_bench", REPO_ROOT / "tests" / "benchmarks" / "keyer_bench.py")
-
-
 @pytest.mark.bench
-def test_bench_ryo_clip_default_matte(tmp_path):
+def test_bench_ryo_clip_default_matte(tmp_path: Path) -> None:
     """B05-T2/T3 bench on FORGE_BENCH_CLIP (the Ryo clip of report v2, 145 frames):
     fringe 0 and leak 0 on frames 57-87 (report v2 metrics), leak 0 and no enclosed pockets on all frames,
     at most 5.7 flips per frame pair, the soft keyer at most 0.8 s per 960^2 frame, and the whole keying
     pass (plan, decode, matte, pockets, hysteresis, QA, PNG write; default threads) at most 0.8 s per frame."""
-    clip = os.environ.get("FORGE_BENCH_CLIP")
-    if not clip:
+    video = os.environ.get("FORGE_BENCH_CLIP")
+    if not video:
         pytest.skip("set FORGE_BENCH_CLIP to the Ryo grok-native.mp4")
     require_ffmpeg()
-    bench = _load_keyer_bench()
     raw = tmp_path / "raw"
-    frames = V.extract_frames(Path(clip), raw)
+    frames = clip.extract_frames(Path(video), raw)
     reference = os.environ.get("FORGE_BENCH_REFERENCE")
     reference_pixels = load(Path(reference)) if reference else None
     started = time.perf_counter()
-    report = V.key_frames(raw, tmp_path / "clean", V.MatteSettings(), reference=reference_pixels)
+    report = clip.key_frames(raw, tmp_path / "clean", clip.MatteSettings(), reference=reference_pixels)
     pipeline_seconds = (time.perf_counter() - started) / len(frames)
     pocket_frames = [row["index"] for row in report["frames"] if row["enclosed_key_pockets"]]
     assert pocket_frames == [] and report["opaque_key_px"] == 0, pocket_frames
     rgb = {index: np.asarray(Image.open(path).convert("RGB")) for index, path in enumerate(frames)}
     keyed = {index: clean_frame(tmp_path / "clean", index) for index in rgb}
-    leaks = [index for index in rgb if int((bench.RawFrame(rgb[index]).def_bg & (keyed[index][..., 3] > 38)).sum())]
+    leaks = [index for index in rgb
+             if int((keyer_bench.RawFrame(rgb[index]).def_bg & (keyed[index][..., 3] > 38)).sum())]
     assert leaks == [], leaks  # alpha > 0.15 on definite backdrop, every frame
     window = range(57, 88)
-    raws = {index: bench.RawFrame(rgb[index]) for index in window}
-    rows = [bench.frame_metrics(raws[index], keyed[index], raster) for index in window]
+    raws = {index: keyer_bench.RawFrame(rgb[index]) for index in window}
+    rows = [keyer_bench.frame_metrics(raws[index], keyed[index], raster) for index in window]
     fringe = sum(row["spill_px8"] for row in rows)
     leak = sum(row["leak_px"] for row in rows)
     alphas = {index: keyed[index][..., 3].astype(np.float32) / 255.0 for index in window}
-    flips = statistics.mean(bench.pair_flips(raws[a], raws[a + 1], alphas[a], alphas[a + 1]) for a in window[:-1])
+    flips = statistics.mean(keyer_bench.pair_flips(raws[a], raws[a + 1], alphas[a], alphas[a + 1])
+                            for a in window[:-1])
     params = fm.KeyParams(**report["params"])
     seconds = []
     for index in list(window)[:6]:
@@ -618,7 +594,7 @@ def test_bench_ryo_clip_default_matte(tmp_path):
     keyer_seconds = statistics.median(seconds)
     summary = {"fringe": fringe, "leak": leak, "flips": round(flips, 3), "keyer_s": round(keyer_seconds, 3),
                "pipeline_s_per_frame": round(pipeline_seconds, 3), "decision": report["interior_despill"],
-               "workers": V.frame_workers(None, (rgb[0].shape[1], rgb[0].shape[0]), len(frames))}
+               "workers": clip.frame_workers(None, (rgb[0].shape[1], rgb[0].shape[0]), len(frames))}
     print(json.dumps(summary))
     assert fringe == 0 and leak == 0, summary
     assert flips <= 5.7, summary
@@ -632,16 +608,16 @@ class _FloatHysteresisOracle:
     """The B05 streaming hysteresis before integration (float32 planes), verbatim: the integer
     _LocalAlphaHysteresis must return its bytes."""
 
-    def __init__(self, band=(0.4, 0.6), max_step=0.25):
+    def __init__(self, band: tuple[float, float] = (0.4, 0.6), max_step: float = 0.25) -> None:
         self.lo, self.hi = float(band[0]), float(band[1])
         self.max_step = math.floor(max_step * 255 + 1e-6) / 255
-        self._previous = None
-        self._state = None
+        self._previous: Array | None = None
+        self._state: Array | None = None
 
-    def push(self, alpha):
+    def push(self, alpha: Array) -> U8:
         source = np.asarray(alpha, np.uint8)
         plane = source.astype(np.float32) / np.float32(255.0)
-        if self._previous is None:
+        if self._previous is None or self._state is None:
             self._previous, self._state = plane, plane >= 0.5
             return source.copy()
         decided = np.where(plane >= self.hi, True, np.where(plane <= self.lo, False, self._state))
@@ -653,29 +629,29 @@ class _FloatHysteresisOracle:
         return np.floor(result * 255.0 + 0.5).astype(np.uint8)
 
 
-def test_integer_hysteresis_equals_the_float_one_everywhere():
+def test_integer_hysteresis_equals_the_float_one_everywhere() -> None:
     """Every previous value, coverage state and new alpha (256 x 2 x 256): the integer filter equals the
     float32 one bit for bit, so the library equality of test_streaming_hysteresis_matches_library holds."""
     previous = np.repeat(np.arange(256, dtype=np.uint8), 512)
     state = np.tile(np.repeat(np.array([False, True]), 256), 256)
     alpha = np.tile(np.arange(256, dtype=np.uint8), 512)
-    oracle, fast = _FloatHysteresisOracle(), V._LocalAlphaHysteresis()
+    oracle, fast = _FloatHysteresisOracle(), clip._LocalAlphaHysteresis()
     oracle._previous = (previous.astype(np.float32) / np.float32(255.0))
     oracle._state = state.copy()
     fast._previous, fast._state = previous.astype(np.int16), state.copy()
     assert np.array_equal(oracle.push(alpha), fast.push(alpha))
     assert np.array_equal(oracle._state, fast._state)
     rng = np.random.default_rng(9)
-    oracle, fast = _FloatHysteresisOracle(), V._LocalAlphaHysteresis()
+    oracle, fast = _FloatHysteresisOracle(), clip._LocalAlphaHysteresis()
     base = rng.integers(0, 256, (40, 50)).astype(np.int16)
     for _ in range(30):
-        frame = np.clip(base + rng.integers(-90, 91, base.shape) * (rng.random(base.shape) < 0.4), 0, 255)
-        frame = frame.astype(np.uint8)
+        noisy = np.clip(base + rng.integers(-90, 91, base.shape) * (rng.random(base.shape) < 0.4), 0, 255)
+        frame = noisy.astype(np.uint8)
         frame[rng.random(base.shape) < 0.05] = 0
         assert np.array_equal(oracle.push(frame), fast.push(frame))
 
 
-def test_crop_and_rim_helpers_equal_the_library():
+def test_crop_and_rim_helpers_equal_the_library() -> None:
     """matte_qa and pocket removal on the alpha > 0 crop, and flips counted on the alpha-change rim, give
     exactly the library's numbers and pixels (edge-touching, blank, noisy and pocketed frames)."""
     rng = np.random.default_rng(17)
@@ -690,21 +666,22 @@ def test_crop_and_rim_helpers_equal_the_library():
         frame[frame[..., 3] == 0] = 0
         frames.append(frame)
     for frame in frames:
-        full, crop = fm.matte_qa(frame, key), V._local_matte_qa(frame, key)
-        assert {k: v for k, v in full.items()} == {k: v for k, v in crop.items()}
+        full, crop = fm.matte_qa(frame, key), clip._local_matte_qa(frame, key)
+        assert dict(full.items()) == dict(crop.items())
         cleaned, count = fm.remove_enclosed_pockets(frame, key)
-        fast, fast_count = V._local_remove_pockets(frame, key)
+        fast, fast_count = clip._local_remove_pockets(frame, key)
         assert count == fast_count and np.array_equal(cleaned, fast)
     for _ in range(8):
         raws = [rng.integers(0, 256, (20, 30, 3), dtype=np.uint8)]
         raws.append(np.clip(raws[0].astype(np.int16) + rng.integers(-30, 31, (20, 30, 3)), 0, 255).astype(np.uint8))
         alphas = [rng.integers(0, 256, (20, 30), dtype=np.uint8) for _ in range(4)]
-        still = V._local_still_mask(raws[0], raws[1])
-        expected = (V._local_pair_flips(alphas[0], alphas[1], still), V._local_pair_flips(alphas[2], alphas[3], still))
-        assert V._local_pair_flip_counts(raws[0], raws[1], alphas[0], alphas[1], alphas[2], alphas[3]) == expected
+        still = clip._local_still_mask(raws[0], raws[1])
+        expected = (clip._local_pair_flips(alphas[0], alphas[1], still),
+                    clip._local_pair_flips(alphas[2], alphas[3], still))
+        assert clip._local_pair_flip_counts(raws[0], raws[1], alphas[0], alphas[1], alphas[2], alphas[3]) == expected
 
 
-def test_threads_give_the_same_bytes(tmp_path, capsys):
+def test_threads_give_the_same_bytes(tmp_path: Path) -> None:
     """The keying pass decodes, estimates and mattes on threads; the frames and matte-report.json are the
     bytes of a one-thread run (soft and dominance, with hysteresis and pockets)."""
     frames = body_frames(6)
@@ -712,44 +689,42 @@ def test_threads_give_the_same_bytes(tmp_path, capsys):
         frame[40:46, 40:46] = MAGENTA  # an enclosed pocket the matte must remove
     raw = write_raw(tmp_path / "raw", frames)
     for matte in ("soft", "dominance"):
-        one, _ = clean(capsys, raw, tmp_path / f"{matte}-1", "--matte", matte, "--workers", "1")
-        many, _ = clean(capsys, raw, tmp_path / f"{matte}-3", "--matte", matte, "--workers", "3")
+        one, _ = run_clean(raw, tmp_path / f"{matte}-1", matte=matte, workers=1)
+        many, _ = run_clean(raw, tmp_path / f"{matte}-3", matte=matte, workers=3)
         assert one == many
         for index in range(len(frames)):
             assert (tmp_path / f"{matte}-1" / f"clean_{index:04d}.png").read_bytes() == \
                 (tmp_path / f"{matte}-3" / f"clean_{index:04d}.png").read_bytes()
-    assert V.frame_workers(1, (960, 960), 145) == 1
-    assert V.frame_workers(None, (960, 960), 145) == min(V.KEY_WORKERS_MAX, os.cpu_count() or 1)
-    assert V.frame_workers(8, (3840, 2160), 145) == 1  # 8.3 Mpx frames key one at a time
-    assert V.frame_workers(4, (960, 960), 2) == 2
-    with pytest.raises(SystemExit) as raised:
-        V.main(["clean", "--raw-dir", str(raw), "--output-dir", str(tmp_path / "bad"), "--workers", "-1"])
-    assert raised.value.code == 2 and "--workers" in capsys.readouterr().err
+    assert clip.frame_workers(1, (960, 960), 145) == 1
+    assert clip.frame_workers(None, (960, 960), 145) == min(clip.KEY_WORKERS_MAX, os.cpu_count() or 1)
+    assert clip.frame_workers(8, (3840, 2160), 145) == 1  # 8.3 Mpx frames key one at a time
+    assert clip.frame_workers(4, (960, 960), 2) == 2
 
 
-def test_a_failing_frame_stops_the_threads_and_publishes_nothing(tmp_path, capsys, monkeypatch):
+def test_a_failing_frame_stops_the_threads_and_publishes_nothing(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
     """An error on one frame stops the keying threads before the stage is removed: no thread is left
     running, nothing is published and no stage folder remains."""
     raw = write_raw(tmp_path / "raw", body_frames(8))
-    real, written = raster.save_png, []
+    real = raster.save_png
+    written: list[Path] = []
 
-    def failing(image, path, **kwargs):
+    def failing(image: Any, path: Path, **kwargs: Any) -> None:
         written.append(path)
         if len(written) == 3:
             raise OSError("disk full")
-        return real(image, path, **kwargs)
+        real(image, path, **kwargs)
 
     monkeypatch.setattr(raster, "save_png", failing)
-    code, stdout, stderr = run_main(["clean", "--raw-dir", raw, "--output-dir", tmp_path / "out", "--workers", "3"],
-                                    capsys)
-    assert code == 1 and stdout == "" and stderr.strip() == "error: disk full"
+    with pytest.raises(OSError, match="disk full"):
+        clip.clean(raw, tmp_path / "out", clip.MatteOptions(workers=3))
     assert sorted(p.name for p in tmp_path.iterdir()) == ["raw"]
     assert not [thread for thread in threading.enumerate() if thread.name.startswith("video2dsprite")]
 
 
 # --------------------------------------------------------------------------- integration: key-plan (D33)
 
-def _opaque_master(backdrop, scarf=PURPLE) -> np.ndarray:
+def _opaque_master(backdrop: tuple[int, int, int], scarf: tuple[int, int, int] = PURPLE) -> U8:
     master = np.empty((96, 96, 4), np.uint8)
     master[...] = (*backdrop, 255)
     master[8:88, 16:80] = (*fx.NAVY, 255)
@@ -757,91 +732,24 @@ def _opaque_master(backdrop, scarf=PURPLE) -> np.ndarray:
     return master
 
 
-def test_key_plan_keys_an_opaque_master_first(tmp_path, capsys):
-    """D33: an opaque master is keyed on its own backdrop first (as clean --reference keys an opaque
+def test_key_plan_keys_an_opaque_master_first(tmp_path: Path) -> None:
+    """D33: an opaque master is keyed on its own backdrop first (as clean with a reference keys an opaque
     reference), so its design colours at risk are listed and the backdrop never is."""
-    rgba = _master(PURPLE)
-    Image.fromarray(rgba).save(tmp_path / "rgba.png")
-    code, stdout, _ = run_main(["key-plan", "--master", tmp_path / "rgba.png", "--candidates", "magenta"], capsys)
-    reference = json.loads(stdout)["design_colours_at_risk"]
-    assert code == 0 and reference[0]["from"] == "#b43cc8"
+    Image.fromarray(_master(PURPLE)).save(tmp_path / "rgba.png")
+    reference = clip.key_plan(tmp_path / "rgba.png", ["magenta"])["design_colours_at_risk"]
+    assert reference[0]["from"] == "#b43cc8"
     for name, backdrop, method in (("on-magenta", MAGENTA, "soft matte (forge_matte.key_still)"),
                                    ("on-green", (0, 255, 0), "soft matte (forge_matte.key_still)"),
                                    ("on-white", (255, 255, 255), "backdrop distance")):
         Image.fromarray(_opaque_master(backdrop)).save(tmp_path / f"{name}.png")
-        code, stdout, _ = run_main(["key-plan", "--master", tmp_path / f"{name}.png", "--candidates", "magenta"],
-                                   capsys)
-        plan = json.loads(stdout)
+        plan = clip.key_plan(tmp_path / f"{name}.png", ["magenta"])
         risky = {row["from"]: row["px"] for row in plan["design_colours_at_risk"]}
-        assert code == 0 and plan["master_keying"]["method"] == method, plan["master_keying"]
+        assert plan["master_keying"]["method"] == method, plan["master_keying"]
         # the scarf touches the backdrop: keying un-mixes (soft) or trims (distance, 2 px) its outer column
         assert "#b43cc8" in risky and 0.9 * reference[0]["px"] <= risky["#b43cc8"] <= reference[0]["px"], risky
         assert "#ff00ff" not in risky and "#00ff00" not in risky and "note" not in plan
     noisy = np.random.default_rng(3).integers(0, 256, (64, 64, 4), dtype=np.uint8)
     noisy[..., 3] = 255
     Image.fromarray(noisy).save(tmp_path / "scene.png")
-    code, stdout, _ = run_main(["key-plan", "--master", tmp_path / "scene.png"], capsys)
-    plan = json.loads(stdout)
-    assert code == 0 and plan["design_colours_at_risk"] is None and "no uniform backdrop" in plan["note"]
-
-
-# --------------------------------------------------------------------------- integration: package and verify (D20)
-
-def _keyed_walk(folder: Path, pocket: bool = False) -> Path:
-    folder.mkdir(parents=True)
-    for index in range(4):
-        frame = np.zeros((48, 48, 4), np.uint8)
-        frame[10:40, 14 + index:34 + index] = (20, 30, 40, 255)
-        frame[11:39, 15 + index:33 + index] = (40, 160, 210, 255)
-        if pocket:
-            frame[20:26, 20:26] = (255, 0, 255, 255)
-        Image.fromarray(frame).save(folder / f"clean_{index:04d}.png")
-    return folder
-
-
-def test_package_verb_is_engine_export_package(tmp_path, capsys):
-    """D20: video2dsprite.py package takes every engine_export 3.0 flag (the --allow-key-residue legacy
-    switch of Appendix H included) and prints the output folder and the metadata file."""
-    clean_dir = _keyed_walk(tmp_path / "pocket", pocket=True)
-    code, stdout, stderr = run_main(["package", "--clean-dir", clean_dir, "--out-dir", tmp_path / "refused",
-                                     "--fps", "12"], capsys)
-    assert code == 1 and stdout == "" and stderr.startswith("error: key residue:") and "--allow-key-residue" in stderr
-    assert not (tmp_path / "refused").exists()
-    code, stdout, stderr = run_main(["package", "--clean-dir", clean_dir, "--out-dir", tmp_path / "pkg", "--fps", "12",
-                                     "--allow-key-residue", "--loop-policy", "pingpong", "--name", "walk"], capsys)
-    summary = json.loads(stdout)
-    assert code == 0, stderr
-    assert summary["output"] == str((tmp_path / "pkg").resolve())
-    assert summary["metadata"] == str((tmp_path / "pkg" / "animation.json").resolve()) and summary["status"] == "warn"
-    manifest = json.loads((tmp_path / "pkg" / "animation.json").read_text(encoding="utf-8"))
-    assert manifest["schemaVersion"] == "3.0" and manifest["qa"]["allowKeyResidue"] is True
-    assert manifest["pingpongBaked"] is True and manifest["name"] == "walk"
-    code, _, stderr = run_main(["verify", "--package", tmp_path / "pkg"], capsys)
-    assert code == 1 and "verify needs an encoded transport" in stderr
-
-
-@pytest.mark.ffmpeg
-def test_verify_verb_decodes_the_package(tmp_path, capsys):
-    """D20: video2dsprite.py verify is engine_export verify."""
-    require_ffmpeg()
-    export = load_script(SKILL, "engine_export")
-    caps = export.capabilities()
-    if not caps["webm"]:
-        pytest.skip(f"ffmpeg lacks a working VP9-alpha path: {caps['errors']}")
-    clean_dir = _keyed_walk(tmp_path / "walk")
-    code, _, stderr = run_main(["package", "--clean-dir", clean_dir, "--output-dir", tmp_path / "pkg", "--fps", "12",
-                                "--formats", "png,webm", "--loop"], capsys)
-    assert code == 0, stderr
-    code, stdout, stderr = run_main(["verify", "--package", tmp_path / "pkg"], capsys)
-    summary = json.loads(stdout)
-    assert code == 0, stderr
-    assert summary["output"] == summary["metadata"] == str((tmp_path / "pkg" / "verify-qa.json").resolve())
-    assert summary["status"] in ("pass", "warn") and summary["transports"] == ["webm"]  # a walk's wrap may warn
-    assert (tmp_path / "pkg" / "verify-qa.json").is_file()
-
-
-def test_cli_internal_error_is_one_line(tmp_path, capsys, monkeypatch):
-    """D27: an unexpected exception prints 'error: internal error (<Type>: <msg>)' and exits 1."""
-    monkeypatch.setattr(V, "cmd_doctor", lambda args: {}["boom"])
-    code, stdout, stderr = run_main(["doctor"], capsys)
-    assert code == 1 and stdout == "" and stderr.strip() == "error: internal error (KeyError: 'boom')"
+    plan = clip.key_plan(tmp_path / "scene.png")
+    assert plan["design_colours_at_risk"] is None and "no uniform backdrop" in plan["note"]

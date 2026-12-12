@@ -1,35 +1,40 @@
-"""Offline, non-destructive frame review and explicit interval export.
+"""审阅帧：离线、不改源文件的帧审阅页、候选区间分类和按区间导出。
 
-  review  local HTML reviewer with recurrence candidate intervals
-  select  classify candidate intervals (valid 1-cycle, valid 2-cycle, rejected with the
-          reasons) with gait_loop's period analysis; writes a v2 frame selection
-  cut     byte-preserved export of a v1 interval or a v2 selection (holds, retimed order)
+- `review`：生成本地 HTML 审阅页（review.json + index.html + 缩略图），列出"重复出现"的候选区间。
+- `select`：用 loop（挑循环）的周期分析给候选区间分类（valid-1-cycle、valid-2-cycle、valid-cycle，或
+  rejected 并写明原因），推荐一段写成 v2 帧选择（selection.json + candidates.json）。
+- `cut` / `cut_selection` / `cut_file`：按 v1 区间或 v2 选择逐字节导出帧（定格、重排的顺序照选择播放）。
 
-Candidate intervals are recurrence diagnostics, never automatic gait approval.
-No interpolation, per-frame normalization, generation, or network access.
+候选区间只是"画面重复出现"的诊断，从不自动认定为合格的步态循环。不插值、不逐帧归一化、不生成、不联网。
+
+上游：video2dsprite/scripts/animation_review.py（agent-sprite-forge 0.7.0）。
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import math
 import shutil
-import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 from PIL import Image
 
-_HERE = Path(__file__).resolve().parent
-from galley.core import files
-from galley.anim import _cli_legacy
-from galley.image import raster
 from galley.anim import loop as gait_loop
+from galley.core import files
+from galley.image import raster
+
+type Json = dict[str, Any]
+type Array = npt.NDArray[Any]
+
+SELECTION_V1 = gait_loop.SELECTION_V1
 
 
 def sources(directory: Path) -> list[Path]:
+    """目录里按文件名排序的 PNG 帧（1..600 张，静态 RGBA，同一画布，每张不超过 1600 万像素）。"""
     paths = sorted(directory.glob("*.png"))
     if not paths or len(paths) > 600:
         raise ValueError("expected 1..600 lexically ordered PNG frames")
@@ -47,11 +52,15 @@ def sources(directory: Path) -> list[Path]:
 
 
 def signature(path: Path) -> str:
+    """文件字节的 SHA-256。"""
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def features(paths: list[Path]) -> tuple[np.ndarray, list, list]:
-    arrays, bounds, hashes = [], [], []
+def features(paths: list[Path]) -> tuple[Array, list[tuple[int, int, int, int] | None], list[str]]:
+    """每帧缩到 64 px 的预乘 RGBA、透明度外框和"可见内容"的哈希（透明处的 RGB 不算）。"""
+    arrays: list[Array] = []
+    bounds: list[tuple[int, int, int, int] | None] = []
+    hashes: list[str] = []
     for path in paths:
         with Image.open(path) as im:
             bounds.append(im.getchannel("A").getbbox())
@@ -67,18 +76,17 @@ def features(paths: list[Path]) -> tuple[np.ndarray, list, list]:
     return np.stack(arrays), bounds, hashes
 
 
-def candidates(values: np.ndarray, minimum: int, maximum: int, limit: int = 8) -> list[dict]:
-    """Rank repeated local windows, retaining different lengths for human review.
+def candidates(values: Array, minimum: int, maximum: int, limit: int = 8) -> list[Json]:
+    """给"画面重复出现"的局部窗口排序，留下不同长度的几个给人看。
 
-    Requires a second complete window as recurrence evidence. A half-gait or a
-    changing identity can also recur; this deliberately does not name a true period.
+    要有第二个完整窗口作为重复的证据。半个步态或身份在变的画面也可能重复，所以这里故意不认定真正的周期。
     """
     if minimum < 2 or maximum < minimum:
         raise ValueError("cycle bounds require 2 <= minimum <= maximum")
     count = len(values)
     axes = tuple(range(1, values.ndim))
     adjacent = np.abs(np.diff(values, axis=0)).mean(axis=axes)
-    ranked = []
+    ranked: list[Json] = []
     for length in range(minimum, min(maximum, count // 2) + 1):
         repeat = np.abs(values[length:] - values[:-length]).mean(axis=axes)
         for start in range(count - 2 * length + 1):
@@ -102,7 +110,7 @@ def candidates(values: np.ndarray, minimum: int, maximum: int, limit: int = 8) -
                            "seamToMedianRatio": round(seam / typical, 3),
                            "rankingScore": round(score, 5)})
     ranked.sort(key=lambda item: item["rankingScore"])
-    selected = []
+    selected: list[Json] = []
     for item in ranked:
         # Show alternative durations, not eight near-identical starts of one cut.
         if any(abs(item["frameCount"] - other["frameCount"]) <= 1 for other in selected):
@@ -113,41 +121,15 @@ def candidates(values: np.ndarray, minimum: int, maximum: int, limit: int = 8) -
     return selected
 
 
-HTML = r'''<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Forge animation review</title><style>
-*{box-sizing:border-box}body{margin:0;background:#101820;color:#dae5ec;font:15px system-ui;padding:24px;max-width:1180px;margin:auto}
-h1{font-size:26px;margin:0 0 8px}p{line-height:1.6;color:#a9bdc9}main{display:grid;grid-template-columns:minmax(280px,1fr) 1fr;gap:24px}
-canvas{width:100%;height:auto;image-rendering:pixelated;background:#eee;border:1px solid #668}
-button,select,input{background:#253644;color:inherit;border:1px solid #62798a;border-radius:6px;padding:8px;margin:4px}button{cursor:pointer}input[type=number]{width:94px}input[type=range]{width:95%;padding:0}
-button:hover{background:#456172}.options{display:flex;flex-wrap:wrap}.candidate{display:block;text-align:left;width:100%}pre{white-space:pre-wrap;background:#1c2c37;padding:12px;overflow-wrap:anywhere;font-size:12px}small{color:#aac2ce}
-@media(max-width:700px){main{grid-template-columns:1fr}body{padding:12px}}
-</style><h1>Forge · Animation review</h1><p>Reduced preview, original registration. Candidates need visual review: repeated pixels cannot prove correct feet, identity, or a full gait. Source files stay unchanged.</p>
-<main><section><canvas id="view" width="512" height="512"></canvas><input id="scrub" type="range" min="0" value="0" step="1">
-<div class="options"><button id="play">Pause</button><button id="prev">← Frame</button><button id="next">Frame →</button><select id="back"><option value="checker">Checker</option><option value="light">Light</option><option value="dark">Dark</option></select><select id="speed"><option value="1">1× timing</option><option value="0.5">0.5× timing</option><option value="0.25">0.25× timing</option></select></div><p id="readout"></p><small>Ground reference in source pixels (annotation only)</small><input id="ground" type="number" min="0"><br><label><input id="bounds" type="checkbox"> Show alpha bounds</label>
-</section><section><h2>Playback interval</h2><label>Start <input id="start" type="number" min="0" step="1"></label><label>End (exclusive) <input id="end" type="number" min="1" step="1"></label><button id="whole">Whole clip</button><button id="save">Save selection JSON</button><p id="span"></p><h2>Candidate intervals</h2><div id="candidates"></div><h2>Diagnostics</h2><pre id="diagnostics"></pre><small>Source FPS is declared by --fps. Playback speed is only a review control. Delayed display ticks may skip drawings to retain source timing. Selecting a range does not normalize, interpolate, or certify a loop.</small></section></main>
-<script>const data=__DATA__; const $=id=>document.getElementById(id);let index=0,running=true,elapsed=0,last=performance.now(),loaded=false;
-const imgs=data.frames.map(f=>{const im=new Image();im.src=f.preview;return im});
-Promise.all(imgs.map(im=>im.decode())).then(()=>loaded=true).catch(()=>{$('readout').textContent='Preview image decode failed';});
-$('scrub').max=imgs.length-1;$('start').value=0;$('end').value=imgs.length;$('ground').value=data.sourceSize[1]*.9;
-const ctx=$('view').getContext('2d');ctx.imageSmoothingEnabled=false;
-function integerValue(id,fallback){const raw=$(id).value;const value=raw===''?fallback:Number(raw);return Number.isFinite(value)?Math.trunc(value):fallback}
-function range(){let a=Math.max(0,Math.min(imgs.length-1,integerValue('start',0)));let b=Math.max(a+1,Math.min(imgs.length,integerValue('end',imgs.length)));return[a,b]}
-function change(){let[a,b]=range();$('start').value=a;$('end').value=b;index=a;elapsed=0;last=performance.now();$('span').textContent=`${b-a} frames · ${((b-a)/data.fps).toFixed(3)} s at ${data.fps} fps`}
-function selection(){let[a,b]=range();return{schema:'forge-frame-selection/v1',sourceDirectory:data.sourceDirectoryName||data.sourceDirectory,start:a,endExclusive:b,fps:data.fps,sourceHashes:data.frames.slice(a,b).map(f=>f.sha256),status:'selected-needs-visual-review'}}
-$('start').onchange=$('end').onchange=change;$('whole').onclick=()=>{$('start').value=0;$('end').value=imgs.length;change()};
-$('scrub').oninput=()=>{running=false;index=Number($('scrub').value);$('play').textContent='Play'};
-$('play').onclick=()=>{running=!running;$('play').textContent=running?'Pause':'Play';elapsed=0;last=performance.now();const[a,b]=range();if(running&&(index<a||index>=b))index=a};
-for(const[id,step]of[['prev',-1],['next',1]])$(id).onclick=()=>{running=false;const[a,b]=range();index=index<a||index>=b?a:a+(index-a+step+b-a)%(b-a);elapsed=0;$('play').textContent='Play'};
-$('save').onclick=()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(selection(),null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='frame-selection.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
-for(const c of data.candidates){let b=document.createElement('button');b.className='candidate';b.textContent=`${c.start}–${c.endExclusive-1} · ${c.frameCount} frames · ${(c.frameCount/data.fps).toFixed(3)} s · repeat/step ${c.recurrenceToMedianRatio} · seam/step ${c.seamToMedianRatio}`;b.onclick=()=>{$('start').value=c.start;$('end').value=c.endExclusive;change()};$('candidates').append(b)}
-if(!data.candidates.length)$('candidates').textContent='No moving recurrence candidate in the supplied length range. Choose manually; do not force a loop.';
-$('diagnostics').textContent=JSON.stringify(data.diagnostics,null,2);change();
-function tick(now){const dt=Math.max(0,now-last);last=now;if(loaded){const[a,b]=range();if(running){if(index<a||index>=b)index=a;elapsed+=dt*Number($('speed').value);const stepMs=1000/data.fps;const steps=Math.floor(elapsed/stepMs);elapsed-=steps*stepMs;index=a+(index-a+steps)%(b-a)}const w=512,h=512;const bg=$('back').value;ctx.fillStyle=bg==='dark'?'#15202d':'#eee';ctx.fillRect(0,0,w,h);if(bg==='checker'){ctx.fillStyle='#c3cbd1';for(let y=0;y<h;y+=24)for(let x=0;x<w;x+=24)if(((x/24+y/24)%2)===0)ctx.fillRect(x,y,24,24)}const s=Math.min(w/data.sourceSize[0],h/data.sourceSize[1]);const dw=data.sourceSize[0]*s,dh=data.sourceSize[1]*s,ox=(w-dw)/2,oy=(h-dh)/2;ctx.drawImage(imgs[index],ox,oy,dw,dh);ctx.strokeStyle='#ed654f';ctx.lineWidth=1;ctx.beginPath();let gy=oy+Number($('ground').value)*s;ctx.moveTo(ox,gy);ctx.lineTo(ox+dw,gy);ctx.stroke();const bb=data.frames[index].bounds;if($('bounds').checked&&bb){ctx.strokeStyle='#219fda';ctx.strokeRect(ox+bb[0]*s,oy+bb[1]*s,(bb[2]-bb[0])*s,(bb[3]-bb[1])*s)}$('scrub').value=index;$('readout').textContent=`Frame ${index} / ${imgs.length-1} · ${(index/data.fps).toFixed(3)} s · source ${data.sourceSize.join(' × ')} · preview cap ${data.previewMaxSide}px`;}
-requestAnimationFrame(tick)}requestAnimationFrame(tick);</script></html>'''
+HTML = Path(__file__).with_name("review_page.html").read_text(encoding="utf-8")
+"""审阅页的模板，``__DATA__`` 换成 review.json 的内容（上游内嵌在脚本里的那段 HTML，原样搬出）。"""
 
 
-def review(directory: Path, out: Path, fps: float, minimum: int, maximum: int, preview_size: int = 192) -> dict:
+def review(directory: Path, out: Path, fps: float, minimum: int = 6, maximum: int = 48,
+           preview_size: int = 192) -> Json:
+    """生成审阅页：在新目录 ``out`` 写 review.json、index.html（本地打开即可播放、拖选区间、存 v1 选择）和
+    frames/ 下的缩略图（长边 ``preview_size``）。候选区间长度在 [minimum, maximum] 帧之间。返回 review.json 的内容。
+    源帧在过程中被改动、输出目录已存在时抛 ValueError，什么都不写。"""
     if not math.isfinite(fps) or fps <= 0 or fps > 240 or not 32 <= preview_size <= 512:
         raise ValueError("fps must be in (0,240], preview size in 32..512")
     if out.exists():
@@ -162,17 +144,23 @@ def review(directory: Path, out: Path, fps: float, minimum: int, maximum: int, p
     # Paths are relative to the review folder, or only the name across drives (files.manifest_path; the
     # sha256 values are the binding). The reviewer page saves selections with the bare folder name: a
     # downloaded file has no known location, and cut checks the hashes (r2-conventions finding 5).
-    report = {"schema": "forge-animation-review/v1", "status": "needs-visual-review",
+    duplicates = [i + 1 for i in range(len(hashes) - 1) if hashes[i] == hashes[i + 1]]
+    largest = [{"from": int(i), "to": int(i + 1), "MAE": round(float(adjacent[i]), 7)}
+               for i in np.argsort(adjacent)[-8:][::-1]]
+    report: Json = {"schema": "forge-animation-review/v1", "status": "needs-visual-review",
               "sourceDirectory": files.manifest_path(directory, out),
               "sourceDirectoryName": directory.resolve().name, "sourceSize": size,
               "fps": fps, "previewMaxSide": preview_size, "candidates": proposed,
               "diagnostics": {"frameCount": len(paths), "durationSeconds": len(paths) / fps,
                               "uniqueVisibleFrames": len(set(hashes)),
                               "blankFrames": [i for i, b in enumerate(bounds) if b is None],
-                              "adjacentExactDuplicates": [i + 1 for i in range(len(hashes)-1) if hashes[i] == hashes[i+1]],
-                              "largestSteps": [{"from": int(i), "to": int(i+1), "MAE": round(float(adjacent[i]), 7)} for i in np.argsort(adjacent)[-8:][::-1]],
-                              "candidateGate": "recurrenceMAE < adjacentMedianMAE; heuristic improvement over ordinary frame-to-frame change, not loop approval",
-                              "limits": "Recurrence is not gait/contact/identity validation. Candidate lengths may be partial or multiple cycles. No interpolation or registration repair applied."},
+                              "adjacentExactDuplicates": duplicates,
+                              "largestSteps": largest,
+                              "candidateGate": ("recurrenceMAE < adjacentMedianMAE; heuristic improvement over "
+                                                "ordinary frame-to-frame change, not loop approval"),
+                              "limits": ("Recurrence is not gait/contact/identity validation. Candidate lengths may "
+                                         "be partial or multiple cycles. No interpolation or registration repair "
+                                         "applied.")},
               "frames": [{"source": files.manifest_path(p, out), "sha256": source_hashes[i], "bounds": bounds[i],
                           "preview": f"frames/frame-{i:04d}.png"} for i, p in enumerate(paths)]}
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -193,7 +181,9 @@ def review(directory: Path, out: Path, fps: float, minimum: int, maximum: int, p
     return report
 
 
-def cut(directory: Path, out: Path, start: int, end: int, fps: float, expected: list[str] | None = None) -> dict:
+def cut(directory: Path, out: Path, start: int, end: int, fps: float, expected: list[str] | None = None) -> Json:
+    """按 v1 区间 [start, end) 逐字节导出帧到新目录 ``out``（frame-0000.png……加 selection.json，
+    forge-frame-cut/v1）。给了 ``expected`` 时逐帧核对 SHA-256。返回写下的 selection.json 内容。"""
     if out.exists():
         raise ValueError("output directory already exists")
     if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(fps) or not 0 < fps <= 240:
@@ -236,7 +226,7 @@ ENTRY_METRICS = ("seconds", "files", "covers", "strides", "phase_error_frames_lo
                  "wrap_ratio", "root_drift_pct_body", "step_asymmetry", "closure_steps", "amplitude_steps", "score")
 
 
-def _entry(window: dict, source: str, recurrence: dict | None = None) -> dict:
+def _entry(window: Json, source: str, recurrence: Json | None = None) -> Json:
     verdict = window["classification"]
     entry = {"start": window["start"], "endExclusive": window["endExclusive"], "frameCount": window["frames"],
              "class": verdict["class"], "reasons": verdict["reasons"], "notes": verdict["notes"], "source": source,
@@ -247,20 +237,22 @@ def _entry(window: dict, source: str, recurrence: dict | None = None) -> dict:
     return entry
 
 
-def _rank(entry: dict) -> tuple:
+def _rank(entry: Json) -> tuple[int, float, int]:
     """Valid classes first, then the lower (better) seam or closure score."""
     score = entry["metrics"].get("score")
     return CLASS_ORDER.index(entry["class"]), math.inf if score is None else score, entry["start"]
 
 
-def select(directory: Path, out: Path, fps, kind: str = "gait", state: str = "run", minimum: int = 6,
-           maximum: int = 48, limit: int = 8) -> dict:
-    """Classify the recurrence candidates and gait_loop's best windows; write a v2 selection.
+def select(directory: Path, out: Path, fps: Any, kind: str = "gait", state: str = "run", minimum: int = 6,
+           maximum: int = 48, limit: int = 8) -> Json:
+    """给重复候选区间和 loop 挑出的最佳窗口分类，推荐一段写成 v2 帧选择。
 
-    Each candidate becomes valid-1-cycle or valid-2-cycle (gait), valid-cycle (idle, hover)
-    or rejected with every reason (unusable frames, half or partial stride, seam, wrap,
-    drift range). selection.json holds the recommended loop and candidates.json the
-    classified list. Nothing is published when no window is a valid loop.
+    每个候选变成 valid-1-cycle / valid-2-cycle（步态）、valid-cycle（待机、悬浮），或 rejected 并列出全部原因
+    （含不可用帧、半步或不完整的步幅、接缝、回绕、超出不漂移的范围）。新目录 ``out`` 里 selection.json 是推荐的
+    循环，candidates.json 是分好类的列表。``fps`` 是源帧率。没有任何有效窗口时抛 ValueError，什么都不写。
+
+    返回 {"output", "selection", "metadata", "status", "recommended", "recommendation", "counts"}
+    （recommended 和 recommendation 都是 [start, endExclusive]）。
     """
     if out.exists():
         raise ValueError("output directory already exists")
@@ -273,10 +265,12 @@ def select(directory: Path, out: Path, fps, kind: str = "gait", state: str = "ru
     entries = [_entry(gait_loop.classify_window(analysis, c["start"], c["endExclusive"]), "recurrence", c)
                for c in proposed]
     seen = {(e["start"], e["endExclusive"]) for e in entries}
+    rec: Json | None = None
+    failure = ""
     try:
         rec = gait_loop.recommend(analysis)
     except ValueError as error:
-        rec, failure = None, str(error)
+        failure = str(error)
     if rec is not None:
         for windows in rec["candidates"].values():
             for window in windows:
@@ -332,13 +326,15 @@ def select(directory: Path, out: Path, fps, kind: str = "gait", state: str = "ru
             [gait_loop.file_ref(stage / "selection.json", stage)],
             tool={"name": "animation_review select", "version": gait_loop.GAIT_LOOP_VERSION})
         gait_loop.write_selection_files(stage, {"candidates.json": report})
-    return {"status": gait_loop.SELECTED_STATUS, "counts": counts,
-            "recommendation": [window["start"], window["endExclusive"]]}
+    chosen = [window["start"], window["endExclusive"]]
+    return {"output": str(Path(out).resolve()), "selection": str((Path(out) / "selection.json").resolve()),
+            "metadata": str((Path(out) / "candidates.json").resolve()), "status": gait_loop.SELECTED_STATUS,
+            "recommended": chosen, "recommendation": chosen, "counts": counts}
 
 
-def cut_selection(directory: Path, out: Path, selection_path: Path) -> dict:
-    """Byte-preserved export of a forge-frame-selection/v2: frames in played order (holds and
-    reversals repeat the same bytes) plus selection.json rebased onto the cut folder."""
+def cut_selection(directory: Path, out: Path, selection_path: Path) -> Json:
+    """按 forge-frame-selection/v2 逐字节导出：帧按播放顺序排（定格和倒放重复同样的字节），再加一份改成以导出
+    目录为源的 selection.json（可以再导出一次）。返回这份 selection.json 的内容。"""
     if out.exists():
         raise ValueError("output directory already exists")
     selection = gait_loop.read_selection(selection_path)
@@ -369,92 +365,26 @@ def cut_selection(directory: Path, out: Path, selection_path: Path) -> dict:
     return rebased
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="command", required=True)
-    rv = sub.add_parser("review")
-    rv.add_argument("--frames-dir", type=Path, required=True)
-    rv.add_argument("--out-dir", type=Path, required=True)
-    rv.add_argument("--fps", type=float, required=True)
-    rv.add_argument("--min-cycle", type=int, default=6)
-    rv.add_argument("--max-cycle", type=int, default=48)
-    rv.add_argument("--preview-size", type=int, default=192)
-    ct = sub.add_parser("cut")
-    ct.add_argument("--frames-dir", type=Path, required=True)
-    ct.add_argument("--out-dir", type=Path, required=True)
-    ct.add_argument("--start", type=int)
-    ct.add_argument("--end", type=int, help="exclusive")
-    ct.add_argument("--fps", type=float)
-    ct.add_argument("--selection", type=Path,
-                    help="selection JSON (v1 from the reviewer, or v2 from select, gait_loop or retime); "
-                         "validates source hashes")
-    sl = sub.add_parser("select", help="classify candidate intervals and write a v2 frame selection")
-    sl.add_argument("--frames-dir", type=Path, required=True)
-    sl.add_argument("--output-dir", "--out-dir", dest="out_dir", type=Path, required=True,
-                    help="new directory for selection.json and candidates.json")
-    sl.add_argument("--fps", required=True, help="source frame rate: a number or N/D")
-    sl.add_argument("--kind", choices=gait_loop.KINDS, default="gait")
-    sl.add_argument("--state", choices=gait_loop.STATES, default="run", help="gait stride window (default run)")
-    sl.add_argument("--min-cycle", type=int, default=6)
-    sl.add_argument("--max-cycle", type=int, default=48)
-    sl.add_argument("--limit", type=int, default=8, help="recurrence candidates to classify (default 8)")
-    return parser
-
-
-def _run(argv=None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.command == "review":
-        result = review(args.frames_dir, args.out_dir, args.fps, args.min_cycle, args.max_cycle, args.preview_size)
-        metadata = args.out_dir / "review.json"
-    elif args.command == "select":
-        result = select(args.frames_dir, args.out_dir, args.fps, args.kind, args.state, args.min_cycle,
-                        args.max_cycle, args.limit)
-        print(json.dumps({"output": str(args.out_dir.resolve()),
-                          "selection": str((args.out_dir / "selection.json").resolve()),
-                          "metadata": str((args.out_dir / "candidates.json").resolve()),
-                          "status": result["status"], "recommended": result["recommendation"],
-                          "counts": result["counts"]}, ensure_ascii=True))
-        return 0
-    else:
-        expected = data = None
-        if args.selection:
-            if any(v is not None for v in (args.start, args.end, args.fps)):
-                raise ValueError("use selection OR start/end/fps, not both")
-            data = files.read_json(args.selection, strict=True)  # UTF-8 with or without a BOM (D28)
-            if not isinstance(data, dict):
-                raise ValueError("selection must be a JSON object")
-        if data is not None and data.get("schema") == gait_loop.SELECTION_V2:
-            result = cut_selection(args.frames_dir, args.out_dir, args.selection)
-        else:
-            if data is not None:
-                if not isinstance(data.get("sourceDirectory"), str) or not data["sourceDirectory"].strip():
-                    raise ValueError("selection sourceDirectory must be a nonempty path string")
-                # Old v1 files hold an absolute path; new ones a path relative to the selection file or only
-                # the folder name (the reviewer page), bound by the source hashes (gait_loop.resolve_directory).
-                if data.get("schema") != "forge-frame-selection/v1" or not gait_loop.resolve_directory(
-                        data["sourceDirectory"], args.selection, args.frames_dir):
-                    raise ValueError("selection schema/source directory mismatch")
-                args.start, args.end, args.fps = data["start"], data["endExclusive"], data["fps"]
-                expected = data["sourceHashes"]
-                if not isinstance(expected, list):
-                    raise ValueError("selection sourceHashes must be an array; hash validation cannot be omitted")
-            if any(v is None for v in (args.start, args.end, args.fps)):
-                raise ValueError("cut requires --selection or --start/--end/--fps")
-            result = cut(args.frames_dir, args.out_dir, args.start, args.end, args.fps, expected)
-        metadata = args.out_dir / "selection.json"
-    print(json.dumps({"output": str(args.out_dir.resolve()), "metadata": str(metadata.resolve()),
-                      "status": result["status"]}, ensure_ascii=True))
-    return 0
-
-
-def main(argv=None) -> int:
-    """Refused input prints ``error: ...`` and anything unexpected ``error: internal error (...)`` (D27); both
-    leave through SystemExit(1), as the review and cut verbs always did. Usage errors exit 2."""
-    code = _cli_legacy.run_cli(_run, argv, expected=_cli_legacy.CLI_EXPECTED_ERRORS + (KeyError, TypeError))
-    if code:
-        raise SystemExit(code)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+def cut_file(directory: Path, out: Path, selection_path: Path) -> Json:
+    """按一份选择文件导出：v2 交给 `cut_selection`，v1（审阅页存下的或旧的绝对路径文件）核对目录和哈希后
+    交给 `cut`。返回写进 ``out/selection.json`` 的文档。"""
+    data = files.read_json(selection_path, strict=True)  # UTF-8 with or without a BOM (D28)
+    if not isinstance(data, dict):
+        raise ValueError("selection must be a JSON object")
+    if data.get("schema") == gait_loop.SELECTION_V2:
+        return cut_selection(directory, out, selection_path)
+    if not isinstance(data.get("sourceDirectory"), str) or not data["sourceDirectory"].strip():
+        raise ValueError("selection sourceDirectory must be a nonempty path string")
+    # Old v1 files hold an absolute path; new ones a path relative to the selection file or only
+    # the folder name (the reviewer page), bound by the source hashes (gait_loop.resolve_directory).
+    if data.get("schema") != SELECTION_V1 or not gait_loop.resolve_directory(
+            data["sourceDirectory"], selection_path, directory):
+        raise ValueError("selection schema/source directory mismatch")
+    expected = data.get("sourceHashes")
+    if not isinstance(expected, list):
+        raise ValueError("selection sourceHashes must be an array; hash validation cannot be omitted")
+    try:
+        start, end, fps = data["start"], data["endExclusive"], data["fps"]
+    except KeyError as error:
+        raise ValueError(f"selection is missing {error.args[0]}") from None
+    return cut(directory, out, start, end, fps, expected)

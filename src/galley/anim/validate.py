@@ -1,58 +1,50 @@
-#!/usr/bin/env python3
-"""Validate packaged animations against the runtime contract (animation.json 3.0; 2.0 read-only).
+"""校验打好的动画包是否符合运行时约定（animation.json 3.0；2.0 只读）。
 
-Pass package folders, animation.json files or a parent folder whose subfolders hold packages.
-Every failure names its rule:
+给包目录、animation.json 文件，或子目录里放着包的上级目录。每个不通过的项都写明规则名：
 
-  schema           animation_v3 JSON Schema (the skill's vendored forge_schema evaluator; never skipped)
-  paths            no absolute path or URL anywhere; packaged files stay inside the package
-  files            every packaged file exists with the recorded sha256 and size
-  timing           frameCount, sourceIndices, durationsMs, durationSeconds, fps, atlas pages and a
-                   tickExpansion (repeated frames for uneven whole-tick durations) agree
-  anchor           sourceAnchor lies inside sourceSize
-  impact-hold      impactMs and holdMs lie inside the clip (0 <= ms < duration)
-  events           event times lie inside the clip, the end edge included (0 <= atMs <= duration),
-                   and name the frame shown at that time (the last frame at the end edge)
-  loop-flag        loop is an explicit boolean that matches loopPolicy
-  states           --require-states names exist among the packages
-  poster           the poster has the encoded size and equals the first atlas frame
-  padding-embed    action padding embeds the unscaled base canvas at a whole-pixel offset
-  packed-geometry  packed halves are the logical size padded right/bottom to even pixels: the
-                   logical width and height never exceed halfWidth and halfHeight
-  tiers            mobile tiers scale the content without upscaling, at most 60 fps
-  static-sprite    --static-sprite/--static-size and --static-anchor match sourceSize/sourceAnchor
+  schema           animation_v3 JSON Schema（本仓库自带的 galley.anim.schema 校验器；从不跳过）
+  paths            任何地方都没有绝对路径或 URL；打包的文件都在包目录里
+  files            每个打包文件都在，sha256 和大小与记录一致
+  timing           frameCount、sourceIndices、durationsMs、durationSeconds、fps、图集页和 tickExpansion
+                   （把不均匀的整 tick 时长展开成重复帧）互相对得上
+  anchor           sourceAnchor 在 sourceSize 里面
+  impact-hold      impactMs 和 holdMs 在片内（0 <= ms < 时长）
+  events           事件时间在片内，含末尾边界（0 <= atMs <= 时长），并且指向那一刻显示的帧（末尾边界指最后一帧）
+  loop-flag        loop 是明确的布尔值，并和 loopPolicy 一致
+  states           require_states 要求的名字在这批包里都有
+  poster           封面是编码尺寸，并等于图集第一帧
+  padding-embed    动作边距把没缩放的基础画布按整像素偏移嵌进去
+  packed-geometry  打包透明度的两半是逻辑尺寸向右、向下补成偶数：逻辑宽高从不超过 halfWidth、halfHeight
+  tiers            手机分档只缩小内容，不放大，最多 60 fps
+  static-sprite    static_size/static_anchor 和 sourceSize/sourceAnchor 一致
   ffprobe-dimensions, ffprobe-timestamps, ffprobe-duration (2 ms), ffprobe-packets, vp9-alpha
-                   container facts of every video against the manifest (skipped without ffprobe)
+                   每个视频的容器信息和清单一致（没有 ffprobe 时跳过）
   qa-incomplete, qa-inconsistent, qa-failed, qa-stale, qa-partial, qa-foreign
-                   hash-bound QA: the manifest qa and verify-qa.json state method and notProven,
-                   agree with their checks and bind exactly the current files by sha256
-  verify           --require-verify: a verify-qa.json for this animation.json
-  review           --require-review: reviewStatus accepted or accept_with_mask
+                   按哈希绑定的 QA：清单的 qa 和 verify-qa.json 写明 method 和 notProven，与各自的检查项一致，
+                   并按 sha256 恰好绑定现在的文件
+  verify           require_verify：有一份对应这个 animation.json 的 verify-qa.json
+  review           require_review：reviewStatus 是 accepted 或 accept_with_mask
 
-Prints one JSON line on success. Otherwise prints "error: <rule>: <package>: <message>" lines
-and exits 1. --report writes a QA envelope, only when every check passes.
+``check`` 给出全部结果（不抛异常）；``validate`` 有不通过的项时抛 ValidationFailed，全部通过才写报告（QA
+信封），返回摘要。
+
+上游：video2dsprite/scripts/validate_animation.py（agent-sprite-forge 0.7.0）。
 """
 from __future__ import annotations
 
-import argparse
-import json
 import math
 import os
 import re
-import shutil
-import sys
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Iterator, Mapping, NamedTuple, Sequence
+from typing import Any, NamedTuple, TypeGuard
 
 import numpy as np
 
-_HERE = str(Path(__file__).resolve().parent)
-from galley.anim import export as engine_export
-from galley.anim import video as forge_av
+from galley.anim import export, video
+from galley.anim import schema as anim_schema
 from galley.core import files
-from galley.anim import _cli_legacy
 from galley.image import raster
-from galley.anim import schema as forge_schema
 
 VALIDATOR_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 VALIDATION_SCHEMA = "video2dsprite.validation.v1"
@@ -65,7 +57,7 @@ FFPROBE_RULES = ("ffprobe-dimensions", "ffprobe-timestamps", "ffprobe-duration",
 DURATION_TOLERANCE_MS = 2.0
 ANCHOR_TOLERANCE_PX = 0.01
 QA_STATUSES = ("pass", "fail", "warn", "needs-visual-review")
-QA_CHECK_STATUSES = QA_STATUSES + ("skipped",)
+QA_CHECK_STATUSES = (*QA_STATUSES, "skipped")
 QA_KEYS = ("status", "method", "notProven", "checks", "inputs", "outputs", "tool")
 _ABSOLUTE = re.compile(r"(?:[A-Za-z]:[\\/]|[\\/]|[A-Za-z][A-Za-z0-9+.-]*://)")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -80,11 +72,44 @@ class Finding(NamedTuple):
 
 
 class Options(NamedTuple):
+    """校验选项。用 ``Options.create`` 可以从文字或静态精灵图构造。"""
     require_states: tuple[str, ...] = ()
     static_size: tuple[int, int] | None = None
     static_anchor: tuple[float, float] | None = None
     require_verify: bool = False
     require_review: bool = False
+
+    @classmethod
+    def create(cls, *, require_states: str | Sequence[str] = (), static_sprite: str | os.PathLike[str] | None = None,
+               static_size: str | Sequence[int] | None = None, static_anchor: str | Sequence[float] | None = None,
+               require_verify: bool = False, require_review: bool = False) -> Options:
+        """``require_states`` 可以写成逗号分隔的文字（``"idle,walk"``）；静态精灵的画布取 ``static_sprite``
+        这张 PNG 的尺寸或 ``static_size``（二选一），必须和 ``static_anchor`` 一起给。"""
+        if static_sprite and static_size:
+            raise ValueError("use static_sprite or static_size, not both")
+        size: tuple[int, int] | None = None
+        if static_sprite:
+            width, height = raster.load_rgba(static_sprite)[0].size
+            size = (int(width), int(height))
+        elif static_size:
+            size = export.int_pair(static_size, "static_size")
+        if (size is None) != (static_anchor is None):
+            raise ValueError("static_anchor goes with static_sprite or static_size")
+        names = require_states.split(",") if isinstance(require_states, str) else list(require_states)
+        return cls(tuple(s.strip() for s in names if s.strip()), size,
+                   None if static_anchor is None else export.float_pair(static_anchor, "static_anchor"),
+                   require_verify, require_review)
+
+
+DEFAULT_OPTIONS = Options()
+
+
+def _have_ffprobe() -> bool:
+    try:
+        video.ffprobe_path()
+    except video.ForgeAVError:
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------- discovery
@@ -95,10 +120,10 @@ def discover(paths: Sequence[Path]) -> list[Path]:
     for path in paths:
         if path.is_file():
             found.append(path)
-        elif (path / engine_export.MANIFEST_FILE).is_file():
-            found.append(path / engine_export.MANIFEST_FILE)
+        elif (path / export.MANIFEST_FILE).is_file():
+            found.append(path / export.MANIFEST_FILE)
         elif path.is_dir():
-            children = sorted(path.glob(f"*/{engine_export.MANIFEST_FILE}"))
+            children = sorted(path.glob(f"*/{export.MANIFEST_FILE}"))
             if not children:
                 raise ValueError(f"no animation.json in {path.name} or its subfolders")
             found += children
@@ -131,22 +156,22 @@ def _package_path(text: Any) -> str | None:
     return None
 
 
-def _number(value: Any) -> bool:
+def _number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _whole(value: Any) -> bool:
+def _whole(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _durations(manifest: Mapping) -> list[int] | None:
+def _durations(manifest: Mapping[str, Any]) -> list[int] | None:
     durations = manifest.get("durationsMs")
     if isinstance(durations, list) and durations and all(_whole(d) and d >= 1 for d in durations):
         return durations
     return None
 
 
-def _duration_ms(manifest: Mapping) -> float | None:
+def _duration_ms(manifest: Mapping[str, Any]) -> float | None:
     durations = _durations(manifest)
     if durations is not None:
         return float(sum(durations))
@@ -177,12 +202,12 @@ class _SchemaCheck(NamedTuple):
     schemas: Any
 
     def iter_errors(self, manifest: Any) -> list[str]:
-        return self.schemas.contract_errors(manifest, "video", "animation_v3")
+        return list(self.schemas.contract_errors(manifest, "video", "animation_v3"))
 
 
 def schema_validator() -> _SchemaCheck:
     """The animation_v3 check of the skill's vendored references/schemas (forge_schema evaluator)."""
-    return _SchemaCheck(forge_schema.schema_set(SCHEMA_DIR))
+    return _SchemaCheck(anim_schema.schema_set(SCHEMA_DIR))
 
 
 def qa_errors(qa: Any, *, expected_outputs: Mapping[str, str], current: Mapping[str, str | None],
@@ -232,7 +257,8 @@ def qa_errors(qa: Any, *, expected_outputs: Mapping[str, str], current: Mapping[
         elif status not in accept:
             errors.append(("qa-failed", f"QA status is {status}"))
     outputs: dict[str, str] = {}
-    for record in qa.get("outputs") if isinstance(qa.get("outputs"), list) else []:
+    raw_outputs = qa.get("outputs")
+    for record in raw_outputs if isinstance(raw_outputs, list) else []:
         if isinstance(record, Mapping) and isinstance(record.get("path"), str):
             if record["path"] in outputs:
                 errors.append(("qa-foreign", f"QA lists {record['path']} twice"))
@@ -260,7 +286,7 @@ def qa_errors(qa: Any, *, expected_outputs: Mapping[str, str], current: Mapping[
 class _Context:
     """One package being validated: its folder, manifest and findings."""
 
-    def __init__(self, manifest_path: Path, manifest: dict) -> None:
+    def __init__(self, manifest_path: Path, manifest: dict[str, Any]) -> None:
         self.path, self.folder, self.manifest = manifest_path, manifest_path.parent, manifest
         self.label = str(manifest.get("name") or manifest_path.parent.name)
         self.v3 = manifest.get("schemaVersion") == "3.0"
@@ -288,7 +314,7 @@ def _check_paths(ctx: _Context) -> None:
     for pointer, text in _strings(ctx.manifest):
         if _ABSOLUTE.match(text):
             ctx.fail("paths", f"{pointer} holds an absolute path or URL: {text[:60]}")
-    named = [(role, record.get("file")) for role, record in engine_export.package_media(ctx.manifest)]
+    named = [(role, record.get("file")) for role, record in export.package_media(ctx.manifest)]
     if "provenanceFile" in ctx.manifest:
         named.append(("provenanceFile", ctx.manifest["provenanceFile"]))
     for role, name in named:
@@ -299,7 +325,7 @@ def _check_paths(ctx: _Context) -> None:
 
 
 def _check_files(ctx: _Context) -> None:
-    for role, record in engine_export.package_media(ctx.manifest):
+    for role, record in export.package_media(ctx.manifest):
         name = str(record.get("file"))
         if name in ctx.unsafe:
             continue
@@ -330,7 +356,7 @@ def _check_timing(ctx: _Context) -> None:
         elif _number(m.get("durationSeconds")) and abs(sum(durations) - m["durationSeconds"] * 1000) > 1:
             ctx.fail("timing", f"durationsMs sum to {sum(durations)} ms but durationSeconds is {m['durationSeconds']}")
     try:
-        fps = engine_export.manifest_fps(m)
+        fps = export.manifest_fps(m)
     except ValueError as exc:
         ctx.fail("timing", str(exc))
         fps = None
@@ -358,7 +384,7 @@ def _check_tick_expansion(ctx: _Context, expansion: Any) -> None:
     try:
         ticks, authored = expansion["ticks"], expansion["authoredSourceIndices"]
         authored_ms = expansion["authoredDurationsMs"]
-        engine_export.parse_rate(expansion["rate"], "tickExpansion rate", engine_export.MAX_FPS)
+        export.parse_rate(expansion["rate"], "tickExpansion rate", export.MAX_FPS)
         if not (isinstance(ticks, list) and isinstance(authored, list) and isinstance(authored_ms, list)
                 and len(ticks) == len(authored) == len(authored_ms) and ticks
                 and all(_whole(t) and t >= 1 for t in ticks) and all(_whole(d) and d >= 1 for d in authored_ms)):
@@ -367,7 +393,7 @@ def _check_tick_expansion(ctx: _Context, expansion: Any) -> None:
     except (KeyError, TypeError, ValueError) as exc:
         ctx.fail("timing", f"tickExpansion is malformed: {exc}")
         return
-    expanded = [index for index, count in zip(authored, ticks) for _ in range(count)]
+    expanded = [index for index, count in zip(authored, ticks, strict=True) for _ in range(count)]
     if expanded != m.get("sourceIndices"):
         ctx.fail("timing", "tickExpansion repeats do not give sourceIndices")
         return
@@ -377,10 +403,10 @@ def _check_tick_expansion(ctx: _Context, expansion: Any) -> None:
     grid = np.cumsum([0, *durations]).tolist()
     authored_edges = np.cumsum([0, *authored_ms]).tolist()
     marks = np.cumsum([0, *ticks]).tolist()
-    worst = max(abs(grid[mark] - edge) for mark, edge in zip(marks, authored_edges))
-    if worst > engine_export.TICK_EDGE_TOLERANCE_MS:
+    worst = max(abs(grid[mark] - edge) for mark, edge in zip(marks, authored_edges, strict=True))
+    if worst > export.TICK_EDGE_TOLERANCE_MS:
         ctx.fail("timing", f"tickExpansion moves an authored frame edge by {worst} ms (limit "
-                           f"{engine_export.TICK_EDGE_TOLERANCE_MS} ms)")
+                           f"{export.TICK_EDGE_TOLERANCE_MS} ms)")
 
 
 def _check_anchor(ctx: _Context) -> None:
@@ -424,8 +450,8 @@ def _check_loop(ctx: _Context) -> None:
         ctx.fail("loop-flag", "loop must be an explicit true or false")
     elif ctx.v3:
         policy = ctx.manifest.get("loopPolicy")
-        if policy not in engine_export.LOOP_POLICIES:
-            ctx.fail("loop-flag", f"loopPolicy must be one of {', '.join(engine_export.LOOP_POLICIES)}")
+        if policy not in export.LOOP_POLICIES:
+            ctx.fail("loop-flag", f"loopPolicy must be one of {', '.join(export.LOOP_POLICIES)}")
         elif (policy != "oneshot") != loop:
             ctx.fail("loop-flag", f"loop {str(loop).lower()} contradicts loopPolicy {policy}")
 
@@ -443,7 +469,7 @@ def _check_poster(ctx: _Context) -> None:
         ctx.fail("poster", f"poster is {image.shape[1]}x{image.shape[0]}, the encoded canvas is {size}")
         return
     try:
-        first = engine_export.atlas_frames(ctx.folder, ctx.manifest)[0]
+        first = export.atlas_frames(ctx.folder, ctx.manifest)[0]
     except (ValueError, OSError, KeyError, IndexError, TypeError):
         return  # the timing or files rule reports an unreadable atlas
     if not np.array_equal(image, first):
@@ -454,7 +480,8 @@ def _check_padding(ctx: _Context) -> None:
     block = ctx.manifest.get("registration")
     if not isinstance(block, dict) or "baseSize" not in block or "baseAnchor" not in block:
         return
-    size, anchor = ctx.manifest.get("sourceSize"), ctx.manifest.get("sourceAnchor")
+    size: Any = ctx.manifest.get("sourceSize")
+    anchor: Any = ctx.manifest.get("sourceAnchor")
     base, base_anchor, padding = block["baseSize"], block["baseAnchor"], block.get("padding")
     try:
         offset = [anchor[i] - base_anchor[i] for i in range(2)]
@@ -474,7 +501,7 @@ def _check_padding(ctx: _Context) -> None:
                                   f"{size} at anchor {anchor}")
 
 
-def _halves(record: Mapping, label: str, ctx: _Context, rule: str) -> bool:
+def _halves(record: Mapping[str, Any], label: str, ctx: _Context, rule: str) -> bool:
     width, height = record.get("width"), record.get("height")
     if not (_whole(width) and _whole(height) and width >= 1 and height >= 1):
         ctx.fail(rule, f"{label} width and height must be whole pixels")
@@ -492,8 +519,8 @@ def _halves(record: Mapping, label: str, ctx: _Context, rule: str) -> bool:
             return False
     if "encodedSize" in record and record["encodedSize"] != [2 * half_w, half_h]:
         ctx.fail(rule, f"{label} encodedSize {record['encodedSize']} must be [{2 * half_w}, {half_h}]")
-    if record.get("layout", forge_av.PACKED_LAYOUT) != forge_av.PACKED_LAYOUT:
-        ctx.fail(rule, f"{label} layout must be {forge_av.PACKED_LAYOUT}")
+    if record.get("layout", video.PACKED_LAYOUT) != video.PACKED_LAYOUT:
+        ctx.fail(rule, f"{label} layout must be {video.PACKED_LAYOUT}")
     return True
 
 
@@ -517,7 +544,7 @@ def _check_tiers(ctx: _Context) -> None:
         names.add(tier.get("tier"))
         if not _halves(tier, label, ctx, "tiers"):
             continue
-        source = [tier.get("sourceWidth"), tier.get("sourceHeight")]
+        source: list[Any] = [tier.get("sourceWidth"), tier.get("sourceHeight")]
         if content is not None and source != content:
             ctx.fail("tiers", f"{label} sourceWidth/sourceHeight {source} must be contentSize {content}")
         elif not all(_whole(v) and v >= 1 for v in source) or tier["width"] > source[0] or tier["height"] > source[1]:
@@ -525,26 +552,28 @@ def _check_tiers(ctx: _Context) -> None:
         elif abs(tier["width"] * source[1] - tier["height"] * source[0]) > max(source):
             ctx.fail("tiers", f"{label} {tier['width']}x{tier['height']} changes the aspect of {source}")
         try:
-            fps = engine_export.parse_rate(tier.get("fps"), f"{label} fps", engine_export.MAX_FPS)
-            if "maxFps" in tier and fps > engine_export.parse_rate(tier["maxFps"], f"{label} maxFps"):
+            fps = export.parse_rate(tier.get("fps"), f"{label} fps", export.MAX_FPS)
+            if "maxFps" in tier and fps > export.parse_rate(tier["maxFps"], f"{label} maxFps"):
                 ctx.fail("tiers", f"{label} fps {tier['fps']} exceeds its maxFps {tier['maxFps']}")
         except ValueError as exc:
             ctx.fail("tiers", str(exc))
 
 
 def _check_static(ctx: _Context, options: Options) -> None:
-    if options.static_size is None:
+    root = options.static_anchor
+    if options.static_size is None or root is None:
         return
     size, anchor = ctx.manifest.get("sourceSize"), ctx.manifest.get("sourceAnchor")
     if list(options.static_size) != size:
-        ctx.fail("static-sprite", f"sourceSize {size} differs from the static sprite canvas {list(options.static_size)}")
+        ctx.fail("static-sprite", f"sourceSize {size} differs from the static sprite canvas "
+                                  f"{list(options.static_size)}")
     if not (isinstance(anchor, list) and len(anchor) == 2 and all(
-            _number(a) and abs(a - b) <= ANCHOR_TOLERANCE_PX for a, b in zip(anchor, options.static_anchor))):
+            _number(a) and abs(a - b) <= ANCHOR_TOLERANCE_PX for a, b in zip(anchor, root, strict=True))):
         ctx.fail("static-sprite", f"sourceAnchor {anchor} differs from the static sprite root "
-                                  f"{list(options.static_anchor)} by more than {ANCHOR_TOLERANCE_PX} px")
+                                  f"{list(root)} by more than {ANCHOR_TOLERANCE_PX} px")
 
 
-def _videos(ctx: _Context) -> list[tuple[str, dict, list[int], int | None, float | None]]:
+def _videos(ctx: _Context) -> list[tuple[str, dict[str, Any], list[int], int | None, float | None]]:
     """(role, record, container size, packets, duration ms) for every video the manifest names."""
     m = ctx.manifest
     main_ms = m["durationSeconds"] * 1000 if _number(m.get("durationSeconds")) else None
@@ -557,7 +586,8 @@ def _videos(ctx: _Context) -> list[tuple[str, dict, list[int], int | None, float
     for role, record in packed:
         if not isinstance(record, dict) or not _whole(record.get("width")) or not _whole(record.get("height")):
             continue
-        size = [2 * record.get("halfWidth", record["width"]), record.get("halfHeight", record["height"])]
+        half_w: Any = record.get("halfWidth", record["width"])
+        size = [2 * half_w, record.get("halfHeight", record["height"])]
         if role == "packedAlpha":
             videos.append((role, record, size, count, main_ms))
             continue
@@ -579,22 +609,22 @@ def _check_ffprobe(ctx: _Context, available: bool) -> None:
     for role, record, size, packets, duration in videos:
         path = ctx.folder / record["file"]
         try:
-            info = forge_av.probe(path)
-        except (forge_av.ForgeAVError, ValueError) as exc:
+            info = video.probe(path)
+        except (video.ForgeAVError, ValueError) as exc:
             ctx.fail("ffprobe-dimensions", f"{role} {record['file']} cannot be probed: {exc}")
             continue
         if [info["width"], info["height"]] != size:
             ctx.fail("ffprobe-dimensions", f"{role} {record['file']} is {info['width']}x{info['height']}, "
                                            f"the manifest implies {size[0]}x{size[1]}")
-        if not forge_av.timestamps_increasing(path):
+        if not video.timestamps_increasing(path):
             ctx.fail("ffprobe-timestamps", f"{role} {record['file']} decode timestamps do not strictly increase")
         if duration is not None:
-            measured = forge_av.duration_ms(path)
+            measured = video.duration_ms(path)
             if abs(measured - duration) > DURATION_TOLERANCE_MS:
                 ctx.fail("ffprobe-duration", f"{role} {record['file']} lasts {measured:.3f} ms, the manifest says "
                                              f"{duration:.3f} ms (tolerance {DURATION_TOLERANCE_MS:g} ms)")
-        if packets is not None and forge_av.packet_count(path) != packets:
-            ctx.fail("ffprobe-packets", f"{role} {record['file']} holds {forge_av.packet_count(path)} packets "
+        if packets is not None and video.packet_count(path) != packets:
+            ctx.fail("ffprobe-packets", f"{role} {record['file']} holds {video.packet_count(path)} packets "
                                         f"for {packets} frames")
         if role == "webm" and not info["vp9_alpha"]:
             ctx.fail("vp9-alpha", f"webm {record['file']} is {info['codec']} without the VP9 AlphaMode tag; "
@@ -602,7 +632,7 @@ def _check_ffprobe(ctx: _Context, available: bool) -> None:
 
 
 def _check_qa(ctx: _Context, options: Options) -> None:
-    media = engine_export.package_media(ctx.manifest)
+    media = export.package_media(ctx.manifest)
     if ctx.v3:
         expected = {str(r.get("file")): str(r.get("sha256")) for _, r in media}
         for rule, message in qa_errors(ctx.manifest.get("qa"), expected_outputs=expected,
@@ -610,27 +640,27 @@ def _check_qa(ctx: _Context, options: Options) -> None:
             ctx.fail(rule, f"animation.json qa: {message}")
     else:
         ctx.fail("qa-incomplete", "animation.json 2.0 QA is not hash-bound; repackage for 3.0", "skipped")
-    report_path = ctx.folder / engine_export.VERIFY_FILE
+    report_path = ctx.folder / export.VERIFY_FILE
     if not report_path.is_file():
         if options.require_verify:
-            ctx.fail("verify", f"no {engine_export.VERIFY_FILE}; run engine_export.py verify --package <folder>")
+            ctx.fail("verify", f"no {export.VERIFY_FILE}; run engine_export.py verify --package <folder>")
         return
     try:
         report = files.read_json(report_path, strict=True)
     except ValueError as exc:
-        ctx.fail("qa-incomplete", f"{engine_export.VERIFY_FILE} is not valid JSON: {exc}")
+        ctx.fail("qa-incomplete", f"{export.VERIFY_FILE} is not valid JSON: {exc}")
         return
-    if not isinstance(report, Mapping) or report.get("schema") != engine_export.VERIFY_SCHEMA:
-        ctx.fail("qa-incomplete", f"{engine_export.VERIFY_FILE} must have schema {engine_export.VERIFY_SCHEMA}")
+    if not isinstance(report, Mapping) or report.get("schema") != export.VERIFY_SCHEMA:
+        ctx.fail("qa-incomplete", f"{export.VERIFY_FILE} must have schema {export.VERIFY_SCHEMA}")
         return
     encoded = {str(r.get("file")): str(r.get("sha256")) for role, r in media if role not in ("poster", "atlas")}
     for rule, message in qa_errors(report, expected_outputs=encoded, current={name: ctx.sha(name) for name in encoded},
-                                   expected_inputs={engine_export.MANIFEST_FILE: files.sha256_file(ctx.path)},
+                                   expected_inputs={export.MANIFEST_FILE: files.sha256_file(ctx.path)},
                                    accept=("pass", "warn")):
-        ctx.fail(rule, f"{engine_export.VERIFY_FILE}: {message}")
+        ctx.fail(rule, f"{export.VERIFY_FILE}: {message}")
 
 
-def validate_manifest(path: Path, options: Options = Options(), *, validator: Any = None,
+def validate_manifest(path: Path, options: Options = DEFAULT_OPTIONS, *, validator: Any = None,
                       ffprobe: bool | None = None) -> list[Finding]:
     """Every per-package rule for one animation.json (``states`` is checked across packages)."""
     try:
@@ -653,15 +683,16 @@ def validate_manifest(path: Path, options: Options = Options(), *, validator: An
     _check_packed(ctx)
     _check_tiers(ctx)
     _check_static(ctx, options)
-    _check_ffprobe(ctx, shutil.which("ffprobe") is not None if ffprobe is None else ffprobe)
+    _check_ffprobe(ctx, _have_ffprobe() if ffprobe is None else ffprobe)
     _check_qa(ctx, options)
     if options.require_review and manifest.get("reviewStatus") not in ("accepted", "accept_with_mask"):
         ctx.fail("review", f"reviewStatus is {manifest.get('reviewStatus')}; package with --review <verdict>")
     return ctx.findings
 
 
-def validate(paths: Sequence[Path], options: Options = Options(), *, ffprobe: bool | None = None) -> dict:
-    """Validate every package named by ``paths``: ``{"manifests", "labels", "findings", "failed"}``."""
+def check(paths: Sequence[Path], options: Options = DEFAULT_OPTIONS, *, ffprobe: bool | None = None) -> dict[str, Any]:
+    """校验 ``paths`` 指到的每个包，规则不通过不抛异常：``{"manifests", "labels", "findings", "failed"}``。
+    路径不存在、目录里没有包时抛 ValueError。"""
     manifests = discover(paths)
     validator = schema_validator()
     findings: list[Finding] = []
@@ -676,10 +707,18 @@ def validate(paths: Sequence[Path], options: Options = Options(), *, ffprobe: bo
             "failed": [f for f in findings if f.status == "fail"]}
 
 
-# --------------------------------------------------------------------------- CLI
+# --------------------------------------------------------------------------- report
 
-def validation_report(result: Mapping, report_path: Path) -> dict:
-    """QA envelope of a passing validation: one check per rule and package."""
+class ValidationFailed(ValueError):
+    """有规则不通过；``findings`` 是不通过的项，消息里每项一行 ``<规则>: <包>: <说明>``。"""
+
+    def __init__(self, findings: Sequence[Finding]) -> None:
+        self.findings = list(findings)
+        super().__init__("\n".join(f"{f.rule}: {f.package}: {f.message}" for f in self.findings))
+
+
+def validation_report(result: Mapping[str, Any], report_path: Path) -> dict[str, Any]:
+    """全部通过时的 QA 信封：每个包、每条规则一项。"""
     base = report_path.resolve().parent
     checks = []
     for label in result["labels"]:
@@ -687,7 +726,7 @@ def validation_report(result: Mapping, report_path: Path) -> dict:
             hits = [f for f in result["findings"] if f.rule == rule and f.package in (label, "*")]
             checks.append({"id": f"{label}.{rule}", "status": "skipped" if hits else "pass", "value": None,
                            "threshold": None})
-    inputs = [{"path": engine_export.relative_dir(p, base) or p.name, "sha256": files.sha256_file(p),
+    inputs = [{"path": export.relative_dir(p, base) or p.name, "sha256": files.sha256_file(p),
                "bytes": p.stat().st_size} for p in result["manifests"]]
     return {
         "schema": VALIDATION_SCHEMA, "status": "pass",
@@ -700,46 +739,20 @@ def validation_report(result: Mapping, report_path: Path) -> dict:
     }
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="validate_animation.py", description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("paths", nargs="+", help="package folders, animation.json files or folders of packages")
-    parser.add_argument("--require-states", help="comma-separated clip names that must exist, e.g. idle,walk,attack")
-    parser.add_argument("--static-sprite", help="static world sprite PNG whose canvas must equal sourceSize")
-    parser.add_argument("--static-size", help="static world sprite canvas W,H (instead of --static-sprite)")
-    parser.add_argument("--static-anchor", help="static world sprite root X,Y; goes with a static sprite or size")
-    parser.add_argument("--require-verify", action="store_true", help="fail without a fresh verify-qa.json")
-    parser.add_argument("--require-review", action="store_true", help="fail unless a review verdict accepted the clip")
-    parser.add_argument("--report", help="write a validation QA envelope here (must not exist; only on success)")
-    return parser
+def validate(paths: Sequence[str | os.PathLike[str]], options: Options = DEFAULT_OPTIONS, *,
+             report: str | os.PathLike[str] | None = None, ffprobe: bool | None = None) -> dict[str, Any]:
+    """校验 ``paths`` 指到的每个包；全部通过才写报告（``report``，不能已存在），返回摘要。
 
-
-def options_from_args(args: argparse.Namespace) -> Options:
-    if args.static_sprite and args.static_size:
-        raise ValueError("use --static-sprite or --static-size, not both")
-    static_size = None
-    if args.static_sprite:
-        static_size = raster.load_rgba(args.static_sprite)[0].size
-    elif args.static_size:
-        static_size = engine_export.pair(args.static_size, (), True)
-    if (static_size is None) != (args.static_anchor is None):
-        raise ValueError("--static-anchor goes with --static-sprite or --static-size")
-    states = tuple(s.strip() for s in (args.require_states or "").split(",") if s.strip())
-    return Options(states, None if static_size is None else (int(static_size[0]), int(static_size[1])),
-                   None if args.static_anchor is None else engine_export.pair(args.static_anchor, ()),
-                   args.require_verify, args.require_review)
-
-
-def _run(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    report_path = Path(args.report) if args.report else None
+    有规则不通过时抛 ValidationFailed，不写报告；路径不存在时抛 ValueError。摘要：``status``（pass）、
+    ``output``/``metadata``/``report``（报告路径或 None）、``packages``（包名）、``manifests``、``skipped``
+    （跳过的规则，比如没有 ffprobe 时的容器检查）。
+    """
+    report_path = Path(report) if report else None
     if report_path is not None and os.path.lexists(report_path):
         raise ValueError(f"report already exists: {report_path.name}")
-    result = validate([Path(p) for p in args.paths], options_from_args(args))
+    result = check([Path(p) for p in paths], options, ffprobe=ffprobe)
     if result["failed"]:
-        for finding in result["failed"]:
-            print(f"error: {finding.rule}: {finding.package}: {finding.message}", file=sys.stderr)
-        return 1
+        raise ValidationFailed(result["failed"])
     if report_path is not None:
         stage = report_path.with_name(f".{report_path.name}.{os.getpid()}.tmp")
         try:
@@ -748,18 +761,7 @@ def _run(argv: Sequence[str] | None = None) -> int:
         finally:
             stage.unlink(missing_ok=True)
     written = str(report_path.resolve()) if report_path else None
-    print(json.dumps({"status": "pass", "output": written, "metadata": written, "packages": result["labels"],
-                      "manifests": [str(p) for p in result["manifests"]],
-                      "skipped": sorted({f.rule for f in result["findings"] if f.status == "skipped"}),
-                      "report": written}, ensure_ascii=True))
-    return 0
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """A failed rule prints its findings and exits 1 with no report written; usage errors exit 2; anything
-    unexpected prints ``error: internal error (...)`` (D26, D27; _cli_legacy.run_cli)."""
-    return _cli_legacy.run_cli(_run, argv, expected=engine_export.CLI_ERRORS)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return {"status": "pass", "output": written, "metadata": written, "packages": result["labels"],
+            "manifests": [str(p) for p in result["manifests"]],
+            "skipped": sorted({f.rule for f in result["findings"] if f.status == "skipped"}),
+            "report": written}

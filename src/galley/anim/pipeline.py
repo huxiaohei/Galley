@@ -32,7 +32,7 @@ class VideoRouter(Protocol):
 
 def action_note(action: str) -> str:
     """动作类型的英文说明（上游动作模板的 motion 一段），交给动作扩写当约束。"""
-    from galley.anim.prepare import ACTIONS  # prepare 很重，只在用到时加载
+    from galley.anim.actions import ACTIONS
 
     note: str = ACTIONS[action].motion
     return note

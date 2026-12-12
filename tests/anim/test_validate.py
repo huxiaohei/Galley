@@ -13,34 +13,34 @@ negative fixture, ``schema`` and ``ffprobe-timestamps`` included (D21).
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import shutil
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from tests.forge_testutils import (FIXTURES_DIR, assert_cli_help, assert_valid_contract, load_script, require_ffmpeg,
-                             run_cli, script_path)
+from galley.anim import export as E
+from galley.anim import validate as V
+from galley.anim import video as AV
+from tests.forge_testutils import FIXTURES_DIR, assert_valid_contract, require_ffmpeg
 
-E = load_script("video2dsprite", "engine_export")
-V = load_script("video2dsprite", "validate_animation")
-AV = load_script("video2dsprite", "forge_av")
-SCRIPT = script_path("video2dsprite", "validate_animation")
 NEGATIVE = sorted((FIXTURES_DIR / "animation" / "negative").glob("*.json"))
+Frame = np.ndarray[Any, np.dtype[np.uint8]]
 
 
-def body(dx: int, size: int = 48) -> np.ndarray:
+def body(dx: int, size: int = 48) -> Frame:
     frame = np.zeros((size, size, 4), np.uint8)
     frame[10:40, 14 + dx:34 + dx] = (20, 30, 40, 255)
     frame[11:39, 15 + dx:33 + dx] = (40, 160, 210, 255)
     return frame
 
 
-def disc(k: int, n: int, width: int = 48, height: int = 48) -> np.ndarray:
+def disc(k: int, n: int, width: int = 48, height: int = 48) -> Frame:
     yy, xx = np.mgrid[0:height, 0:width] + 0.5
     cx, cy = width / 2 + 8 * np.cos(2 * np.pi * k / n), height / 2 + 8 * np.sin(2 * np.pi * k / n)
     alpha = np.clip(9 - np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) + 0.5, 0, 1)
@@ -51,7 +51,7 @@ def disc(k: int, n: int, width: int = 48, height: int = 48) -> np.ndarray:
     return frame
 
 
-def write_frames(folder: Path, frames) -> list[Path]:
+def write_frames(folder: Path, frames: Sequence[Frame]) -> list[Path]:
     folder.mkdir(parents=True)
     paths = []
     for i, frame in enumerate(frames):
@@ -64,22 +64,23 @@ def sha(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def read(path: Path) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+def read(path: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(Path(path).read_text(encoding="utf-8"))
+    return data
 
 
-def write(path: Path, data: dict) -> None:
+def write(path: Path, data: dict[str, Any]) -> None:
     Path(path).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def package(clean: Path, out: Path, **kw) -> dict:
-    values = dict(clean_dir=str(clean), out_dir=str(out), name="idle", fps="12", formats="png")
+def package(clean: Path, out: Path, **kw: Any) -> dict[str, Any]:
+    values: dict[str, Any] = dict(name="idle", fps="12", formats="png")
     values.update(kw)
-    return E.package(argparse.Namespace(**values))
+    return E.build_package(E.PackageOptions.create(clean, out, **values))
 
 
 @pytest.fixture(scope="module")
-def png_base(tmp_path_factory) -> Path:
+def png_base(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """5 frames, 100 ms each, step_l at 0 ms and hit at 250 ms, impact 250 ms, hold 400 ms, cycle."""
     root = tmp_path_factory.mktemp("png-base")
     frames = write_frames(root / "frames-clean", [body(dx) for dx in (0, 1, 2, 1, 0)])
@@ -94,10 +95,10 @@ def png_base(tmp_path_factory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def video_base(tmp_path_factory) -> Path:
+def video_base(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """8 frames of 48x48 at 12 fps, loop, png + webm + packed and tier actor:32@12."""
     require_ffmpeg()
-    caps = E.capabilities()
+    caps = E.doctor()
     if not (caps["webm"] and caps["packed"]):
         pytest.skip(f"ffmpeg lacks a working VP9-alpha or libx264 path: {caps['errors']}")
     root = tmp_path_factory.mktemp("video-base")
@@ -112,25 +113,42 @@ def copy(base: Path, tmp_path: Path) -> Path:
     return target
 
 
-def failed_rules(paths, *args: str, **kw) -> set[str]:
-    parsed = V.build_parser().parse_args([str(p) for p in paths] + list(args))
-    return {f.rule for f in V.validate([Path(p) for p in paths], V.options_from_args(parsed), **kw)["failed"]}
+_FLAGS = {"--require-states": "require_states", "--static-sprite": "static_sprite", "--static-size": "static_size",
+          "--static-anchor": "static_anchor"}
+_SWITCHES = {"--require-verify": "require_verify", "--require-review": "require_review"}
+
+
+def options(*args: str) -> V.Options:
+    """The upstream CLI flags (still written in the negative fixtures) as Options.create keywords."""
+    values: dict[str, Any] = {}
+    queue = list(args)
+    while queue:
+        flag = queue.pop(0)
+        if flag in _SWITCHES:
+            values[_SWITCHES[flag]] = True
+        else:
+            values[_FLAGS[flag]] = queue.pop(0)
+    return V.Options.create(**values)
+
+
+def failed_rules(paths: Sequence[Path], *args: str, ffprobe: bool | None = None) -> set[str]:
+    return {f.rule for f in V.check(list(paths), options(*args), ffprobe=ffprobe)["failed"]}
 
 
 # --------------------------------------------------------------------------- fixture ops
 
-def _pointer(path: str) -> list:
+def _pointer(path: str) -> list[str | int]:
     return [int(p) if p.isdigit() else p for p in path.lstrip("/").split("/")]
 
 
-def _parent(document, path: str):
+def _parent(document: Any, path: str) -> tuple[Any, str | int]:
     keys = _pointer(path)
     for key in keys[:-1]:
         document = document[key]
     return document, keys[-1]
 
 
-def _rehash(manifest: dict, folder: Path, name: str) -> None:
+def _rehash(manifest: dict[str, Any], folder: Path, name: str) -> None:
     for _, record in E.package_media(manifest):
         if record.get("file") == name:
             record["sha256"], record["bytes"] = sha(folder / name), (folder / name).stat().st_size
@@ -148,7 +166,7 @@ def _duplicate_timestamp(target: Path, packet: int) -> None:
     original.unlink()
 
 
-def _encode(target: Path, op: dict) -> None:
+def _encode(target: Path, op: dict[str, Any]) -> None:
     width, height = op["size"]
     target.unlink()
     if op["kind"] == "packed":
@@ -159,7 +177,7 @@ def _encode(target: Path, op: dict) -> None:
                 "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", str(target)])
 
 
-def apply_ops(folder: Path, ops: list[dict]) -> None:
+def apply_ops(folder: Path, ops: list[dict[str, Any]]) -> None:
     manifest = read(folder / "animation.json")
     for op in ops:
         kind = op["op"]
@@ -189,7 +207,7 @@ def apply_ops(folder: Path, ops: list[dict]) -> None:
     write(folder / "animation.json", manifest)
 
 
-def _negative_cases():
+def _negative_cases() -> Iterator[Any]:
     for path in NEGATIVE:
         spec = read(path)
         marks = [pytest.mark.ffmpeg] if spec["base"] == "video" else []
@@ -197,7 +215,7 @@ def _negative_cases():
 
 
 @pytest.mark.parametrize("fixture", list(_negative_cases()))
-def test_negative_fixture_fails_on_its_rule(fixture, request, tmp_path):
+def test_negative_fixture_fails_on_its_rule(fixture: Path, request: pytest.FixtureRequest, tmp_path: Path) -> None:
     """B08-T5: every negative fixture fails on its named rule (and only the rules it declares)."""
     spec = read(fixture)
     assert spec["rule"] in V.RULES and set(spec["alsoFails"]) <= set(V.RULES), fixture.name
@@ -207,7 +225,7 @@ def test_negative_fixture_fails_on_its_rule(fixture, request, tmp_path):
     assert failed_rules([folder], *spec["args"]) == {spec["rule"], *spec["alsoFails"]}, spec["why"]
 
 
-def test_negative_fixtures_cover_the_rules():
+def test_negative_fixtures_cover_the_rules() -> None:
     """D21: every rule, schema and ffprobe-timestamps included, has a negative fixture."""
     covered = {read(path)["rule"] for path in NEGATIVE}
     assert covered >= set(V.RULES)
@@ -216,24 +234,23 @@ def test_negative_fixtures_cover_the_rules():
 
 # --------------------------------------------------------------------------- positive cases
 
-def test_valid_package_passes_and_reports(png_base, tmp_path):
+def test_valid_package_passes_and_reports(png_base: Path, tmp_path: Path) -> None:
     folder = copy(png_base, tmp_path)
     assert failed_rules([folder], "--require-states", "idle", "--static-size", "48,48",
                         "--static-anchor", "24,48") == set()
     report = tmp_path / "validation.json"
-    result = run_cli([SCRIPT, folder, "--report", report])
-    assert result.returncode == 0, result.stderr
-    summary = json.loads(result.stdout)
-    assert summary["status"] == "pass" and summary["packages"] == ["idle"] and result.stdout.isascii()
+    summary = V.validate([folder], report=report)
+    assert summary["status"] == "pass" and summary["packages"] == ["idle"]
     data = read(report)
     assert_valid_contract(data, "common", "qaEnvelope", skill="video2dsprite")
     assert_valid_contract(data, "video", "validation_report_v1", skill="video2dsprite")
     assert summary["output"] == summary["metadata"] == summary["report"] == str(report.resolve())
     assert data["inputs"][0]["path"] == "pkg/idle/animation.json"
     assert {c["id"] for c in data["checks"]} >= {"idle.anchor", "idle.qa-stale", "idle.poster"}
+    assert V.validate([folder])["report"] is None
 
 
-def test_static_sprite_png_and_parent_folder(png_base, tmp_path):
+def test_static_sprite_png_and_parent_folder(png_base: Path, tmp_path: Path) -> None:
     folder = copy(png_base, tmp_path)
     shutil.copytree(folder, tmp_path / "pkg" / "walk")
     manifest = read(tmp_path / "pkg" / "walk" / "animation.json")
@@ -247,7 +264,7 @@ def test_static_sprite_png_and_parent_folder(png_base, tmp_path):
         {"static-sprite"}
 
 
-def test_v2_manifest_is_read(png_base, tmp_path):
+def test_v2_manifest_is_read(png_base: Path, tmp_path: Path) -> None:
     """animation.json 2.0 stays readable: its QA is reported as not hash-bound, never as a failure."""
     folder = copy(png_base, tmp_path)
     manifest = read(folder / "animation.json")
@@ -258,32 +275,37 @@ def test_v2_manifest_is_read(png_base, tmp_path):
     v2.update(schemaVersion="2.0", registration="preserved-source-canvas", fps=10.0,
               qa={"status": "needs-visual-review", "seamPremultipliedMAE": 0.0})
     write(folder / "animation.json", v2)
-    result = V.validate([folder])
+    result = V.check([folder])
     assert result["failed"] == []
     assert {f.rule for f in result["findings"]} == {"qa-incomplete"}
 
 
 # --------------------------------------------------------------------------- B08-T6 hash-bound QA
 
-def _verify_report(folder: Path) -> dict:
+def _verify_report(folder: Path) -> dict[str, Any]:
     """A minimal valid verify-qa.json for a PNG-only package (no encoded files to bind)."""
     return {"schema": "video2dsprite.verify.v1", "status": "pass", "method": "test", "notProven": ["playback"],
             "checks": [], "inputs": [{"path": "animation.json", "sha256": sha(folder / "animation.json")}],
             "outputs": [], "tool": {"name": "engine_export.py", "version": E.ENGINE_EXPORT_VERSION}}
 
 
-def _edit_manifest(folder: Path, change) -> None:
+def _edit_manifest(folder: Path, change: Callable[[dict[str, Any]], object]) -> None:
     manifest = read(folder / "animation.json")
     change(manifest)
     write(folder / "animation.json", manifest)
 
 
-def _append(path, data):
+def _append(path: Path, data: bytes) -> None:
     with open(path, "ab") as handle:
         handle.write(data)
 
 
-MUTANTS = {
+def _older_verify_report(folder: Path) -> None:
+    write(folder / "verify-qa.json", _verify_report(folder))
+    _edit_manifest(folder, lambda m: m.update(displayScale=2.0))
+
+
+MUTANTS: dict[str, tuple[Callable[[Path], object], str]] = {
     "packaged file edited after QA": (lambda f: _append(f / "idle-atlas-00.png", b"\0"), "qa-stale"),
     "QA output hash rewritten": (lambda f: _edit_manifest(f, lambda m: m["qa"]["outputs"][0].update(sha256="0" * 64)),
                                  "qa-stale"),
@@ -295,13 +317,12 @@ MUTANTS = {
         (lambda f: _edit_manifest(f, lambda m: (m["qa"].update(status="pass"),
                                                 m["qa"]["checks"][0].update(status="fail"))), "qa-inconsistent"),
     "verify report of an older animation.json":
-        (lambda f: (write(f / "verify-qa.json", _verify_report(f)),
-                    _edit_manifest(f, lambda m: m.update(displayScale=2.0))), "qa-stale"),
+        (_older_verify_report, "qa-stale"),
 }
 
 
 @pytest.mark.parametrize("mutant", list(MUTANTS))
-def test_stale_qa_rejected(mutant, png_base, tmp_path):
+def test_stale_qa_rejected(mutant: str, png_base: Path, tmp_path: Path) -> None:
     """B08-T6: six mutants of the hash-bound QA; each is refused by its rule (Dusk qa-release-gates)."""
     folder = copy(png_base, tmp_path)
     mutate, rule = MUTANTS[mutant]
@@ -313,11 +334,12 @@ def test_stale_qa_rejected(mutant, png_base, tmp_path):
     assert rule in failed_rules([folder])
 
 
-def test_qa_errors_names_each_problem():
+def test_qa_errors_names_each_problem() -> None:
     expected = {"a.png": "a" * 64, "b.png": "b" * 64}
-    good = {"status": "pass", "method": "m", "notProven": ["x"], "checks": [{"id": "c", "status": "pass"}],
-            "inputs": [], "outputs": [{"path": "a.png", "sha256": "a" * 64}, {"path": "b.png", "sha256": "b" * 64}],
-            "tool": {"name": "t", "version": "1"}}
+    good: dict[str, Any] = {
+        "status": "pass", "method": "m", "notProven": ["x"], "checks": [{"id": "c", "status": "pass"}],
+        "inputs": [], "outputs": [{"path": "a.png", "sha256": "a" * 64}, {"path": "b.png", "sha256": "b" * 64}],
+        "tool": {"name": "t", "version": "1"}}
     assert V.qa_errors(good, expected_outputs=expected, current=expected) == []
     stale = V.qa_errors(good, expected_outputs=expected, current={"a.png": "a" * 64, "b.png": None})
     assert [rule for rule, _ in stale] == ["qa-stale"]
@@ -331,38 +353,43 @@ def test_qa_errors_names_each_problem():
 
 
 @pytest.mark.ffmpeg
-def test_real_verify_report_goes_stale(video_base, tmp_path):
+def test_real_verify_report_goes_stale(video_base: Path, tmp_path: Path) -> None:
     folder = copy(video_base, tmp_path)
-    result = run_cli([script_path("video2dsprite", "engine_export"), "verify", "--package", folder])
-    assert result.returncode == 0, result.stderr
+    E.verify(folder)
     assert failed_rules([folder], "--require-verify") == set()
     with open(folder / "idle-packed.mp4", "ab") as stream:
         stream.write(b"\0")
     assert failed_rules([folder], "--require-verify") >= {"files", "qa-stale"}
 
 
-# --------------------------------------------------------------------------- CLI conventions
+# --------------------------------------------------------------------------- report writing
 
-def test_cli_help_cp1252():
-    assert_cli_help("video2dsprite", "validate_animation")
-
-
-def test_cli_refuses_existing_report(png_base, tmp_path):
+def test_validate_refuses_existing_report(png_base: Path, tmp_path: Path) -> None:
     folder = copy(png_base, tmp_path)
     report = tmp_path / "report.json"
     report.write_text("keep", encoding="utf-8")
-    result = run_cli([SCRIPT, folder, "--report", report])
-    assert result.returncode == 1 and result.stderr.startswith("error: report already exists")
+    with pytest.raises(ValueError, match="report already exists"):
+        V.validate([folder], report=report)
     assert report.read_text(encoding="utf-8") == "keep"
 
 
-def test_cli_failure_writes_no_report(png_base, tmp_path):
+def test_failure_writes_no_report(png_base: Path, tmp_path: Path) -> None:
     folder = copy(png_base, tmp_path)
     report = tmp_path / "report.json"
-    result = run_cli([SCRIPT, folder, "--require-review", "--report", report])
-    assert result.returncode == 1
-    assert result.stderr.splitlines() == ["error: review: idle: reviewStatus is needs-visual-review; package with "
-                                          "--review <verdict>"]
+    with pytest.raises(V.ValidationFailed) as caught:
+        V.validate([folder], V.Options.create(require_review=True), report=report)
+    assert str(caught.value).splitlines() == ["review: idle: reviewStatus is needs-visual-review; package with "
+                                              "--review <verdict>"]
+    assert [f.rule for f in caught.value.findings] == ["review"]
     assert not report.exists() and not list(tmp_path.glob(".report.json*"))
-    missing = run_cli([SCRIPT, tmp_path / "nowhere"])
-    assert missing.returncode == 1 and missing.stderr.startswith("error: not found")
+    with pytest.raises(ValueError, match="not found"):
+        V.validate([tmp_path / "nowhere"])
+
+
+def test_options_from_text() -> None:
+    assert V.Options.create(require_states="idle, walk,", static_size="48,48", static_anchor="24,47.5") == \
+        V.Options(("idle", "walk"), (48, 48), (24.0, 47.5))
+    with pytest.raises(ValueError, match="not both"):
+        V.Options.create(static_sprite="a.png", static_size="1,1", static_anchor="0,0")
+    with pytest.raises(ValueError, match="static_anchor goes with"):
+        V.Options.create(static_size="48,48")

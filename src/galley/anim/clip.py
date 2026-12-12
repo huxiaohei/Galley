@@ -1,60 +1,60 @@
-#!/usr/bin/env python3
-"""Postprocess generated or supplied video into registered 2D animation assets.
+"""视频抠成帧：把生成的（或现成的）视频解码、色键抠图、等距抽帧，变成动画用的透明帧。
 
-Verbs (deterministic only; no creative generation, no network):
-  key-plan  -> pick the chroma key for a master before generation
-  triage    -> raw-clip report: size, fps, frames, audio, border touches, key drift
-  extract   -> ffmpeg frames from a clip (frame_000000.png, 0-based)
-  clean     -> chroma-key frames (soft matte by default) plus matte-report.json
-  sample    -> even-index frame sets + fixed-envelope feet/center registration
-  process   -> extract + clean + sample in one shot, plus pipeline-meta.json
-  package   -> engine_export package: animation.json 3.0, PNG atlas, alpha video, residue gate
-  verify    -> engine_export verify: decode every encoded file against the atlas
-  doctor    -> functional ffmpeg capability probe
+只做确定性的本机处理，不调任何模型。每一步是一个库函数（以后 `galley anim ...` 命令调它们）：
 
-Every verb that writes files takes a new --output-dir (--out-dir is the old
-name), builds it in a staged directory beside it and publishes it only when the
-run and its QA succeed, so a failed run leaves nothing behind.
+- `key_plan`：出视频之前，按定稿图挑抠图底色（品红、绿、蓝），给出写进视频提示词的背景句，
+  并列出用这个底色时视频软边抠图仍会抠掉的设计色。
+- `triage`：原始视频体检：尺寸、有理帧率、帧数、音轨、主体碰边的帧、背景色偏移，外加一张缩略总览图。
+- `extract`：用 ffmpeg 解出 `frame_000000.png` 起的帧（从 0 数）。
+- `clean`：色键抠图（默认软边），写 `clean_0000.png` 起的帧和 `matte-report.json`。
+- `sample`：按帧数等距抽几套帧，整段共用一个缩放和平移（fixed envelope），写精灵图、条图、网格和预览 GIF。
+- `process`：extract + clean + sample 一步做完，另写 `pipeline-meta.json`。
 
-Keying defaults to the soft matte with enclosed-pocket removal, auto despill
-and alpha hysteresis; ``--matte binary --despill-mode off`` reproduces the
-cfed170 keyer bit for bit (references/matte.md). Frames are decoded, estimated
-and matted on up to four threads (``--workers``); the output bytes do not depend
-on the thread count.
+写文件的函数都要求一个新的输出目录：先在旁边的暂存目录里做，做完、质检过了才整体发布，失败什么也不留。
+抠图默认是软边（soft matte）加清除被围住的背景色空洞、自动内部去溢色和透明度迟滞；
+`MatteOptions(matte="binary", despill_mode="off")` 逐字节复刻上游旧版（cfed170）的抠图。
+帧的解码、估色和抠图最多用 4 个线程（`workers`），输出字节和线程数无关。
 
-Generation is a separate provider step. This processor never makes API calls.
+阈值都是上游拿实测视频调出来的，不要改；行内注释里的 D20、B05、report v2 之类是上游的决策和报告编号。
+写盘的报告（matte-report.json、raw-triage.json、pipeline-meta.json）格式和上游一致，`tool.name`
+仍写上游的 `video2dsprite.py <子命令>`。
+
+上游：video2dsprite/scripts/video2dsprite.py（agent-sprite-forge 0.7.0）。
 """
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import functools
-import importlib.util
-import json
 import math
 import os
 import re
 import shutil
-import sys
 import time
 from collections import deque
-from collections.abc import Sequence as SequenceABC
+from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Sequence
+from typing import Any, NamedTuple, overload
 
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw, ImageFont
 
-_HERE = str(Path(__file__).resolve().parent)
+from galley.anim import matte as fm
 from galley.anim import video as fa
 from galley.core import files
-from galley.anim import _cli_legacy
+from galley.core.files import StrPath
 from galley.image import raster
-from galley.anim import matte as fm
+
+U8 = NDArray[np.uint8]
+F32 = NDArray[np.float32]
+Mask = NDArray[np.bool_]
+Array = NDArray[Any]
+Log = Callable[[str], None]
 
 TOOL_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 RAW_DIR, CLEAN_DIR = "frames-raw", "frames-clean"
@@ -69,6 +69,8 @@ KEY_MODES = ("auto", "always", "magenta", "none")
 POCKET_MODES = ("auto", "remove", "keep")
 TEMPORAL_MODES = ("auto", "off", "alpha")
 DECODERS = ("default", "libvpx-vp9")
+ANCHORS = ("feet", "center")
+REGISTRATIONS = ("fixed", "legacy-per-frame")
 
 RING_SPILL_MAX = 0.01          # residue gate: outer-ring key share (report v2 P0-3; Forge cfed170 measured 0.70)
 FLIPS_REFERENCE = 5.7          # sprite-gen default on the Ryo clip (report v2 table 4-B); one clip, so warn only
@@ -78,15 +80,10 @@ MAX_ERODE = 16
 BORDER_MIN_PX = 4              # triage: subject pixels on the ring that flag a frame (Dusk qa-review-raw.py: > 3)
 TRIAGE_THUMBS = 12
 KEY_PLAN_CANDIDATES = ("magenta", "green", "blue")
-KEY_WORKERS_MAX = 4               # threads that decode, estimate and matte frames (--workers)
+KEY_WORKERS_MAX = 4               # threads that decode, estimate and matte frames (workers)
 PARALLEL_MATTE_BUDGET_MPX = 8.0   # frame megapixels matted at once: soft_matte peaks near 112 MB per megapixel
 
 _HEX = re.compile(r"^#?([0-9a-f]{6})$")
-
-
-def _log(message: str) -> None:
-    """Progress and warnings go to stderr, so stdout carries only the one-line JSON summary."""
-    print(files.ascii_text(message), file=sys.stderr, flush=True)
 
 
 def _ensure_dir(path: Path) -> Path:
@@ -94,37 +91,23 @@ def _ensure_dir(path: Path) -> Path:
     return path
 
 
-def _parse_counts(text: str) -> list[int]:
-    counts: list[int] = []
-    for part in text.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        n = int(part)
-        if n < 1:
-            raise ValueError(f"frame count must be >= 1, got {n}")
-        counts.append(n)
-    if not counts:
-        raise ValueError("at least one frame count required")
-    return counts
-
-
 def sample_indices(n_total: int, n_want: int) -> list[int]:
+    """从 `n_total` 帧里等距取 `n_want` 个帧号（首尾都取）；要的不少于总数时全取。"""
     if n_total <= 0:
         return []
     if n_want >= n_total:
         return list(range(n_total))
     if n_want == 1:
         return [0]
-    return [int(round(i * (n_total - 1) / (n_want - 1))) for i in range(n_want)]
+    return [round(i * (n_total - 1) / (n_want - 1)) for i in range(n_want)]
 
 
-def _round_key(values: Sequence[float]) -> list[int]:
+def _round_key(values: Iterable[Any]) -> list[int]:
     """Whole-number RGB (half-up) for keyColor fields; forge_matte reports float keys."""
-    return [int(math.floor(float(v) + 0.5)) for v in values]
+    return [math.floor(float(v) + 0.5) for v in values]
 
 
-def _hex(rgb: Sequence[float]) -> str:
+def _hex(rgb: Iterable[Any]) -> str:
     return "#" + "".join(f"{v:02x}" for v in _round_key(rgb))
 
 
@@ -133,43 +116,50 @@ def _short_list(values: Sequence[int], limit: int = 8) -> str:
     return shown + (f" and {len(values) - limit} more" if len(values) > limit else "")
 
 
-def _load_pixels(path: Path) -> tuple[np.ndarray, dict]:
+def _load_pixels(path: Path) -> tuple[U8, dict[str, Any]]:
     """A writable 8-bit straight RGBA array plus forge_core provenance (sha256, mode, conversion)."""
     image, info = raster.load_rgba(path)
-    return np.array(image), info
+    return np.array(image, dtype=np.uint8), info
 
 
-class _FrameSequence(SequenceABC):
+class _FrameSequence(Sequence[U8]):
     """Frames on disk, read on demand: clip-level rules sample a clip without holding all of it."""
 
-    def __init__(self, paths: Sequence[Path]):
+    def __init__(self, paths: Sequence[Path]) -> None:
         self.paths = list(paths)
 
     def __len__(self) -> int:
         return len(self.paths)
 
-    def __getitem__(self, index: int) -> np.ndarray:
+    @overload
+    def __getitem__(self, index: int) -> U8: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[U8]: ...
+
+    def __getitem__(self, index: int | slice) -> U8 | list[U8]:
+        if isinstance(index, slice):
+            return [_load_pixels(path)[0] for path in self.paths[index]]
         return _load_pixels(self.paths[index])[0]
 
 
 class FrameInputError(RuntimeError):
-    """A refused frame input (no frames found or decoded); a RuntimeError as in cfed170, reported as error: ..."""
+    """帧输入不能用：目录里没有帧，或视频一帧也没解出来。"""
 
 
 def frame_workers(requested: int | None, size: tuple[int, int], count: int) -> int:
-    """Threads for the per-frame work: ``requested`` (0 or None: min(4, CPUs)), at most one per frame and no
-    more than PARALLEL_MATTE_BUDGET_MPX megapixels of frames matted at once (4K frames key one at a time)."""
+    """逐帧处理用几个线程：`requested`（0 或 None 表示 min(4, CPU 数)），不超过帧数，
+    同时抠图的帧加起来不超过 PARALLEL_MATTE_BUDGET_MPX 百万像素（4K 帧一次只抠一张）。"""
     cap = requested if requested else min(KEY_WORKERS_MAX, os.cpu_count() or 1)
     megapixels = max(size[0] * size[1] / 1e6, 1e-6)
     return max(1, min(int(cap), int(PARALLEL_MATTE_BUDGET_MPX // megapixels), count))
 
 
-def ordered_map(function: Callable[[Any], Any], items: Sequence[Any], workers: int):
-    """Yield ``function(item)`` for every item in order, at most ``workers`` calls at once on threads.
+def ordered_map[T, R](function: Callable[[T], R], items: Sequence[T], workers: int) -> Generator[R]:
+    """按顺序给出每个 item 的 `function(item)`，最多 `workers` 个线程同时算。
 
-    The per-frame work (PNG decode, key estimate, matte, pockets) is pure and numpy releases the GIL, so
-    threads give the bytes a sequential run gives, about 3x faster on four cores. At most 2 x ``workers``
-    results wait; an error is raised in the caller and the calls not yet started are cancelled.
+    逐帧的活（PNG 解码、估背景色、抠图、清空洞）互不相干，numpy 会释放 GIL，所以多线程的结果和单线程
+    逐字节相同，四核上约快 3 倍。最多 2 x `workers` 个结果排队；出错时在调用方抛出，没开始的取消。
     """
     if workers <= 1 or len(items) <= 1:
         for item in items:
@@ -196,16 +186,14 @@ def _frame_size(path: Path) -> tuple[int, int]:
 
 # --------------------------------------------------------------------------- extraction
 
-def extract_frames(video: Path, out_dir: Path, fps: float | str = 0.0, start: float = 0.0,
+def extract_frames(video: StrPath, out_dir: StrPath, fps: float | str = 0.0, start: float = 0.0,
                    duration: float | None = None, decoder: str = "default", *,
                    alpha: str = "auto") -> list[Path]:
-    """Decode ``video`` to ``out_dir/frame_000000.png`` and onwards (0-based, six digits) with forge_av.
+    """把 `video` 解成 `out_dir/frame_000000.png` 起的帧（从 0 数，六位编号），直接写进 `out_dir`。
 
-    ``fps`` 0 keeps every source frame with its own timing; otherwise a number
-    or "num/den". ``start``/``duration`` keep the frames timed in [start,
-    start + duration) seconds (input-side seek). ``alpha`` auto keeps WebM
-    alpha by decoding it with libvpx; ``decoder="libvpx-vp9"`` is the cfed170
-    spelling of that. Frames an earlier run left in ``out_dir`` are removed.
+    `fps` 为 0 时保留每个源帧和它自己的时序，否则是数字或 "分子/分母"。`start` / `duration` 只留
+    [start, start + duration) 秒内的帧（在输入端跳）。`alpha` 为 auto 时用 libvpx 解 WebM 的透明度；
+    `decoder="libvpx-vp9"` 是上游旧版的写法，等同 auto。`out_dir` 里上次留下的帧先删掉。
     """
     video, out_dir = Path(video), Path(out_dir)
     if not video.is_file():
@@ -223,11 +211,10 @@ def extract_frames(video: Path, out_dir: Path, fps: float | str = 0.0, start: fl
 # --------------------------------------------------------------------------- legacy keyer
 
 def chroma_key_rgba(im: Image.Image, dist: float = 55.0, despill: float = 0.0) -> Image.Image:
-    """The cfed170 video keyer (``--matte binary``): forge_matte.legacy_border_flood_key, bit for bit.
+    """上游旧版（cfed170）的视频抠图（`matte="binary"`），即 matte.legacy_border_flood_key，逐位相同。
 
-    Magenta-ish pixels 4-connected to the canvas border become transparent;
-    enclosed key holes stay opaque (``--pockets remove`` clears them).
-    ``despill`` (0..1) corrects the first visible ring.
+    偏品红、且 4 连通到画布边的像素变透明；被围住的背景色空洞保持不透明（`pockets="remove"` 才清）。
+    `despill`（0..1）修正第一圈可见像素。
     """
     return fm.legacy_border_flood_key(im, dist, despill)
 
@@ -235,6 +222,7 @@ def chroma_key_rgba(im: Image.Image, dist: float = 55.0, despill: float = 0.0) -
 # --------------------------------------------------------------------------- registration
 
 def content_bbox(im: Image.Image, alpha_min: int = 32) -> tuple[int, int, int, int] | None:
+    """透明度大于 `alpha_min` 的像素的外框 (x0, y0, x1, y1)；没有时 None。"""
     arr = np.array(im.convert("RGBA"))
     mask = arr[:, :, 3] > alpha_min
     if not mask.any():
@@ -250,6 +238,10 @@ def normalize_sprite(
     foot_y: int = 118,
     anchor: str = "feet",
 ) -> Image.Image:
+    """旧的逐帧对位（`registration="legacy-per-frame"`）：每帧单独缩放到 `body_height` 高，放进格子。
+
+    每帧缩放不同，会改变身体比例、抹掉蹲起这类动作；默认的 `fixed_envelope` 没有这个问题。
+    """
     bb = content_bbox(im)
     canvas = Image.new("RGBA", (cell, cell), (0, 0, 0, 0))
     if not bb:
@@ -259,25 +251,23 @@ def normalize_sprite(
     if ch <= 0 or cw <= 0:
         return canvas
     scale = body_height / float(ch)
-    nw = max(1, int(round(cw * scale)))
-    nh = max(1, int(round(ch * scale)))
+    nw = max(1, round(cw * scale))
+    nh = max(1, round(ch * scale))
     if nw > cell - 4:
         scale = (cell - 4) / float(cw)
-        nw = max(1, int(round(cw * scale)))
-        nh = max(1, int(round(ch * scale)))
+        nw = max(1, round(cw * scale))
+        nh = max(1, round(ch * scale))
     if nh > cell - 4:
         scale = (cell - 4) / float(ch)
-        nw = max(1, int(round(cw * scale)))
-        nh = max(1, int(round(ch * scale)))
+        nw = max(1, round(cw * scale))
+        nh = max(1, round(ch * scale))
     resized = crop.resize((nw, nh), Image.Resampling.LANCZOS)
     if anchor == "center":
         x = (cell - nw) // 2
         y = (cell - nh) // 2
     else:
         x = (cell - nw) // 2
-        y = foot_y - nh
-        if y < 0:
-            y = 0
+        y = max(foot_y - nh, 0)
         if y + nh > cell:
             y = max(0, cell - nh)
     canvas.paste(resized, (x, y))
@@ -285,8 +275,8 @@ def normalize_sprite(
 
 
 def fixed_envelope(sprites: Sequence[Image.Image], cell: int, body_height: int,
-                   foot_y: int, anchor: str) -> tuple[list[Image.Image], dict]:
-    """One scale and translation for the entire clip; motion stays authored."""
+                   foot_y: int, anchor: str) -> tuple[list[Image.Image], dict[str, Any]]:
+    """整段只用一个缩放和平移（取所有帧的外框并集），动作原样保留。返回格子图和对位信息。"""
     if not sprites or cell < 4 or body_height < 1 or not 0 <= foot_y <= cell:
         raise ValueError("invalid frames, cell size, body height or foot line")
     size = sprites[0].size
@@ -333,18 +323,11 @@ def _normalise_key(value: Any) -> str:
     return "#" + match.group(1)
 
 
-def _key_argument(text: str) -> str:
-    try:
-        return _normalise_key(text)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from None
+@dataclass(frozen=True)
+class MatteSettings:
+    """`clean` 和 `process` 抠一段视频时最终用的设置（已经合并了角色抠图档案）。
 
-
-class MatteSettings(NamedTuple):
-    """How ``clean`` and ``process`` key a clip; references/matte.md explains every field.
-
-    A NamedTuple rather than a dataclass: tests load this script by path without
-    registering it in sys.modules, which dataclasses need for string annotations.
+    字段含义见上游 references/matte.md；`MatteOptions` 经 `matte_settings` 解析成它。
     """
 
     matte: str = "soft"
@@ -359,14 +342,14 @@ class MatteSettings(NamedTuple):
     protect_tol: float = 0.03
     temporal: str = "auto"
     local_background: int = 0
-    params: dict | None = None
+    params: dict[str, Any] | None = None
     dist: float = 55.0
     despill: float = 0.0
     strict: bool = False
 
     @classmethod
     def legacy(cls, dist: float = 55.0, key_mode: str = "auto", despill: float = 0.0) -> MatteSettings:
-        """The cfed170 keyer: binary border flood with its first-ring despill strength and nothing else."""
+        """上游旧版（cfed170）的抠图：二值边框泛洪，加它的第一圈去溢色强度，别的都不做。"""
         return cls(matte="binary", key="magenta", key_mode=key_mode, despill_mode="off", pockets="keep",
                    temporal="off", dist=dist, despill=despill)
 
@@ -384,6 +367,7 @@ class MatteSettings(NamedTuple):
         return self.temporal == "alpha" or (self.temporal == "auto" and self.matte != "binary")
 
     def validate(self) -> None:
+        """检查设置自洽；不合法时抛 ValueError。"""
         for name, value, allowed in (("matte", self.matte, MATTES), ("key mode", self.key_mode, KEY_MODES),
                                      ("despill mode", self.despill_mode, fm.DESPILL_MODES),
                                      ("pockets", self.pockets, POCKET_MODES),
@@ -415,22 +399,63 @@ class MatteSettings(NamedTuple):
             raise ValueError("despill must be between 0 and 1")
         if not (math.isfinite(self.dist) and self.dist >= 0):
             raise ValueError("dist must be a finite distance >= 0")
-        for name, value, limit in (("despill radius", self.despill_radius, 64), ("erode", self.erode, MAX_ERODE),
-                                   ("local background", self.local_background, 64)):
-            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= limit:
-                raise ValueError(f"{name} must be a whole number from 0 to {limit} px, got {value!r}")
+        sizes: tuple[tuple[str, object, int], ...] = (
+            ("despill radius", self.despill_radius, 64), ("erode", self.erode, MAX_ERODE),
+            ("local background", self.local_background, 64))
+        for label, size, limit in sizes:
+            if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= limit:
+                raise ValueError(f"{label} must be a whole number from 0 to {limit} px, got {size!r}")
         if not (math.isfinite(self.protect_tol) and self.protect_tol > 0):
             raise ValueError("protect tolerance must be a positive OKLab distance")
         if self.protect_colors:
             fm.protect_mask(np.zeros((1, 1, 3), np.uint8), list(self.protect_colors), self.protect_tol)
 
 
+@dataclass(frozen=True)
+class MatteOptions:
+    """`clean` / `process` 的抠图选项（对应上游的命令行参数）。
+
+    `matte`、`key`、`erode`、`unmix`、`despill_mode` 为 None 时取角色抠图档案（`profile`）钉住的值，
+    没有档案时取默认（soft、auto、0、按抠图方式、auto）；显式给的值和档案不一致时照用，但记一条警告。
+    - `key`：auto（在边框上找品红、绿、蓝）、背景色名或 `#rrggbb`（原样用）。
+    - `key_mode`：auto 保留自带透明度的帧；always 每帧都抠；magenta 是 always + 品红的旧写法；none 原样复制。
+    - `protect_colors`：永远不抠、不去溢色的设计色（`#rrggbb`），`protect_tol` 是 OKLab 距离。
+    - `local_background`：软边抠图按局部背景均值抠的半径（像素，0 不用；上游命令行不带值时是 12）。
+    - `reference`：定稿图；参与自动内部去溢色的判断，并列出视频抠图会抠掉的设计色。
+    - `strict`：抠图质检有残留时报错、什么也不发布；否则照常发布并记警告。
+    - `workers`：解码和抠图的线程数（0 = min(4, CPU 数)）；输出字节和它无关。
+    - `dist`、`despill`：只属于 binary（旧版）抠图。
+    """
+
+    matte: str | None = None
+    key: str | None = None
+    erode: int | None = None
+    unmix: bool | None = None
+    despill_mode: str | None = None
+    key_mode: str = "auto"
+    despill_radius: int = 1
+    pockets: str = "auto"
+    protect_colors: tuple[str, ...] = ()
+    protect_tol: float = 0.03
+    temporal: str = "auto"
+    local_background: int = 0
+    profile: Path | None = None
+    reference: Path | None = None
+    strict: bool = False
+    workers: int = 0
+    dist: float | None = None
+    despill: float | None = None
+
+
 _PROFILE_FIELDS = (("matte", "mode", "--matte"), ("key", "key", "--key"), ("erode", "erode", "--erode"),
                    ("unmix", "unmix", "--unmix"), ("despill_mode", "despill", "--despill-mode"))
 
 
-def load_matte_profile(path: Path) -> dict:
-    """Read the ``matte`` block a character profile (video2dsprite.character_profile.v1) pins."""
+def load_matte_profile(path: StrPath) -> dict[str, Any]:
+    """读角色抠图档案（video2dsprite.character_profile.v1）里 `matte` 那一块钉住的设置。
+
+    返回 `{"path", "sha256", "id", "pinned", "params"}`；`pinned` 的键是 MatteSettings 的字段名。
+    """
     path = Path(path)
     try:
         document = files.read_json(path, strict=True)  # UTF-8 with or without a BOM (D28)
@@ -455,21 +480,22 @@ def load_matte_profile(path: Path) -> dict:
             "params": params}
 
 
-def matte_settings(args: argparse.Namespace, *,
-                   warn: Callable[[str], None] = _log) -> tuple[MatteSettings, dict | None]:
-    """Resolve the keying options: explicit flags, then the --matte-profile pins, then the defaults.
+def matte_settings(options: MatteOptions, *,
+                   warn: Log | None = None) -> tuple[MatteSettings, dict[str, Any] | None]:
+    """把抠图选项解析成最终设置：先看显式给的值，再看角色抠图档案钉住的值，最后取默认。
 
-    A flag that contradicts the profile wins but is warned about and recorded,
-    because it makes this clip's matte differ from the character's other clips
-    (game-opus55 pixelate.py L472-477).
+    和档案矛盾的显式值照用，但通过 `warn` 报一条警告并记进档案的 `deviations`，因为这段视频的抠图
+    会和这个角色的其他片段不一样（game-opus55 pixelate.py L472-477）。返回 (设置, 档案或 None)。
     """
-    explicit = {"matte": args.matte, "key": args.key, "erode": args.erode, "unmix": args.unmix,
-                "despill_mode": args.despill_mode}
-    values = {name: value for name, value in explicit.items() if value is not None}
+    if isinstance(options.workers, bool) or not isinstance(options.workers, int) or options.workers < 0:
+        raise ValueError(f"--workers needs a whole number >= 0, got {options.workers!r}")
+    explicit = {"matte": options.matte, "key": None if options.key is None else _normalise_key(options.key),
+                "erode": options.erode, "unmix": options.unmix, "despill_mode": options.despill_mode}
+    values: dict[str, Any] = {name: value for name, value in explicit.items() if value is not None}
     profile = None
     params = None
-    if args.matte_profile:
-        profile = load_matte_profile(args.matte_profile)
+    if options.profile:
+        profile = load_matte_profile(options.profile)
         deviations = []
         for attribute, _, flag in _PROFILE_FIELDS:
             pinned = profile["pinned"][attribute]
@@ -477,39 +503,41 @@ def matte_settings(args: argparse.Namespace, *,
                 values[attribute] = pinned
             elif explicit[attribute] != pinned:
                 deviations.append({"option": flag, "profile": pinned, "used": explicit[attribute]})
-                warn(f"warning: {flag} {explicit[attribute]} deviates from the matte profile ({pinned}); this "
-                     "clip's matte will differ from the character's other clips")
+                if warn:
+                    warn(f"{flag} {explicit[attribute]} deviates from the matte profile ({pinned}); this "
+                         "clip's matte will differ from the character's other clips")
         profile["deviations"] = deviations
         params = profile["params"]
     matte = values.get("matte", "soft")
     if matte != "binary":
-        for flag, value in (("--dist", args.dist), ("--despill", args.despill)):
+        for flag, value in (("--dist", options.dist), ("--despill", options.despill)):
             if value is not None:
                 raise ValueError(f"{flag} belongs to the cfed170 keyer (--matte binary); the {matte} matte "
                                  "cleans edges itself (see --despill-mode)")
     settings = MatteSettings(
-        **values, key_mode=args.key_mode, despill_radius=args.despill_radius, pockets=args.pockets,
-        protect_colors=tuple(_normalise_key(c) for c in args.protect_color or ()), protect_tol=args.protect_tol,
-        temporal=args.temporal_stability, local_background=args.local_background, params=params,
-        dist=55.0 if args.dist is None else args.dist, despill=0.0 if args.despill is None else args.despill,
-        strict=args.strict)
+        **values, key_mode=options.key_mode, despill_radius=options.despill_radius, pockets=options.pockets,
+        protect_colors=tuple(_normalise_key(c) for c in options.protect_colors), protect_tol=options.protect_tol,
+        temporal=options.temporal, local_background=options.local_background, params=params,
+        dist=55.0 if options.dist is None else options.dist,
+        despill=0.0 if options.despill is None else options.despill, strict=options.strict)
     settings.validate()
     return settings, profile
 
 
 # --------------------------------------------------------------------------- clip planning
 
-def _local_key_dominance(rgb: np.ndarray, key_rgb: Sequence[float]) -> np.ndarray:
+def _local_key_dominance(rgb: Array, key_rgb: Array) -> Array:
     """How far colours lean to the key's channels: min(key channels) - max(other channels)."""
     key = np.asarray(key_rgb, np.float32)
     high, low = np.flatnonzero(key > 127.5), np.flatnonzero(key <= 127.5)
     pixels = np.asarray(rgb, np.float32)
-    return pixels[..., high].min(axis=-1) - pixels[..., low].max(axis=-1)
+    dominance: Array = pixels[..., high].min(axis=-1) - pixels[..., low].max(axis=-1)
+    return dominance
 
 
-def _detect_key(frames: _FrameSequence, picks: Sequence[int]) -> tuple[str, dict]:
+def _detect_key(frames: Sequence[U8], picks: Sequence[int]) -> tuple[str, dict[str, Any]]:
     """The declared key (magenta, green or blue) whose border-ring estimate fits the sampled frames best."""
-    scores = {name: 0.0 for name in fm.DECLARED_KEYS}
+    scores = dict.fromkeys(fm.DECLARED_KEYS, 0.0)
     used = []
     for index in picks:
         pixels = frames[index]
@@ -521,7 +549,7 @@ def _detect_key(frames: _FrameSequence, picks: Sequence[int]) -> tuple[str, dict
                 scores[name] += info["ring_share"]
         else:
             used.append(int(index))
-    best = max(scores, key=scores.get)
+    best = max(scores, key=lambda name: scores[name])
     detection = {"frames": used, "ring_share": {name: round(score, 6) for name, score in scores.items()}}
     if scores[best] <= 0:
         return "", detection
@@ -531,23 +559,27 @@ def _detect_key(frames: _FrameSequence, picks: Sequence[int]) -> tuple[str, dict
 class _ClipPlan(NamedTuple):
     """Clip-wide decisions taken before any frame is keyed (_plan_clip)."""
 
-    paths: list
-    sha256: list
+    paths: list[Path]
+    sha256: list[str]
     declared: str
-    keys: list
-    passthrough: list
-    estimates: list
-    detection: dict | None
-    decision: dict | None
+    keys: list[F32]
+    passthrough: list[bool]
+    estimates: list[dict[str, Any]]
+    detection: dict[str, Any] | None
+    decision: dict[str, Any] | None
     despill_applied: str
     params: fm.KeyParams | None
-    warnings: list
-    at_risk: list
+    warnings: list[str]
+    at_risk: list[dict[str, Any]]
     temporal_active: bool
     temporal_reason: str | None
 
 
-def _estimate_frame(path: Path, declared: str, settings: MatteSettings) -> tuple:
+DespillSample = tuple[list[U8], list[int]]
+
+
+def _estimate_frame(path: Path, declared: str,
+                    settings: MatteSettings) -> tuple[str, tuple[int, ...], F32, dict[str, Any], bool]:
     """Per-frame plan facts (thread-safe): sha256, shape, the border-ring key estimate and passthrough."""
     pixels, info = _load_pixels(path)
     key_rgb, estimate = fm.estimate_key(pixels, declared)
@@ -562,8 +594,8 @@ def _estimate_frame(path: Path, declared: str, settings: MatteSettings) -> tuple
     return info["sha256"], pixels.shape, key_rgb, estimate, skip
 
 
-def _plan_clip(paths: list[Path], settings: MatteSettings, reference: np.ndarray | None,
-               despill_sample: tuple[list, list] | None = None, workers: int = 1) -> _ClipPlan:
+def _plan_clip(paths: list[Path], settings: MatteSettings, reference: U8 | None,
+               despill_sample: DespillSample | None = None, workers: int = 1) -> _ClipPlan:
     """Decide everything clip-wide before keying: the key per frame, native alpha, despill and params.
 
     ``despill_sample`` is ``(frames, source_indices)`` from the whole source clip; the
@@ -585,15 +617,19 @@ def _plan_clip(paths: list[Path], settings: MatteSettings, reference: np.ndarray
                 declared = "magenta"  # every sampled frame has native alpha: nothing to key
     explicit = declared.startswith("#")
     explicit_rgb = np.array([int(declared[i:i + 2], 16) for i in (1, 3, 5)], np.float32) if explicit else None
-    keys, passthrough, estimates, digests, shapes = [], [], [], [], set()
+    keys: list[F32] = []
+    passthrough: list[bool] = []
+    estimates: list[dict[str, Any]] = []
+    digests: list[str] = []
+    shapes: set[tuple[int, ...]] = set()
     estimate_one = functools.partial(_estimate_frame, declared=declared, settings=settings)
     with contextlib.closing(ordered_map(estimate_one, paths, workers)) as stream:  # threads end before we go on
         for digest, shape, key_rgb, estimate, skip in stream:
             digests.append(digest)
             shapes.add(shape)
-            keys.append(explicit_rgb.copy() if explicit else key_rgb)
+            keys.append(explicit_rgb.copy() if explicit_rgb is not None else key_rgb)
             passthrough.append(skip)
-            estimates.append(None if explicit else estimate)
+            estimates.append(estimate)  # unused for an explicit #rrggbb key (no key_estimate is reported)
     keyable = [i for i, skip in enumerate(passthrough) if not skip]
     if not explicit:
         valid = [keys[i] for i in keyable if estimates[i]["valid"]]
@@ -607,8 +643,8 @@ def _plan_clip(paths: list[Path], settings: MatteSettings, reference: np.ndarray
                 keys[i] = median
             warnings.append(f"the {declared} key estimate failed on {len(invalid)} frame(s) ({_short_list(invalid)}); "
                             f"they use the clip median key {_hex(median)}")
-    clip_key = (np.median(np.stack([keys[i] for i in keyable]), axis=0) if keyable
-                else np.asarray(keys[0], np.float32))
+    clip_key: Array = (np.median(np.stack([keys[i] for i in keyable]), axis=0) if keyable
+                       else np.asarray(keys[0], np.float32))
     pinned = (settings.params or {}).get("interior_despill")
     decision = None
     if keyable and (settings.matte == "soft" or settings.despill_mode == "auto"):
@@ -644,20 +680,20 @@ def _plan_clip(paths: list[Path], settings: MatteSettings, reference: np.ndarray
                         "matte also keys light colours near the key (for example #b43cc8 against magenta): review "
                         "the frames, pass --protect-color for design colours, or regenerate on the key that "
                         "key-plan recommends")
-    at_risk = []
-    master = None
+    at_risk: list[dict[str, Any]] = []
+    master: U8 | None = None
     if settings.matte == "soft" and keyable and reference is not None:
         master = reference
         if not (reference[..., 3] < 255).any():  # an input still on the key: key it with the still parameters
             keyed, still = fm.key_still(reference, quality="soft", key=declared)
-            master = None if still["quality"] == "native_alpha" else np.asarray(keyed)
+            master = None if still["quality"] == "native_alpha" else np.asarray(keyed, dtype=np.uint8)
     if master is not None and (master[..., 3] < 255).any():
-        _, risk = fm.protect_design_colours(master, clip_key, params=params)
+        _, risk = fm.protect_design_colours(master, clip_key, params=params or fm.DEFAULT_KEY_PARAMS)
         rows = sorted(risk["colors"], key=lambda row: -row["px"])
         if settings.protect_colors and rows:  # colours the run already protects are not at risk
             colours = np.array([[[int(row["from"][i:i + 2], 16) for i in (1, 3, 5)] for row in rows]], np.uint8)
             protected = fm.protect_mask(colours, list(settings.protect_colors), settings.protect_tol)[0]
-            rows = [row for row, kept in zip(rows, protected) if not kept]
+            rows = [row for row, kept in zip(rows, protected, strict=True) if not kept]
         at_risk = rows[:8]
         if at_risk:
             warnings.append("design colours of the reference within the video matte's reach of the key: "
@@ -681,7 +717,7 @@ class _LocalAlphaHysteresis:
 
     The library filters a whole clip held as float planes (about 0.5 GB for 145
     frames at 960^2); this keeps one frame of state and returns the same bytes
-    (tests/test_video2dsprite_matte.py compares them). Each pixel has a coverage
+    (tests/anim/test_clip_matte.py compares them). Each pixel has a coverage
     state that flips only when alpha leaves the (0.4, 0.6) band on the other
     side; while it holds, alpha moves at most ``max_step`` per frame; a decisive
     change passes at once and alpha 0 always passes.
@@ -693,22 +729,22 @@ class _LocalAlphaHysteresis:
     proves it) at about half the cost.
     """
 
-    def __init__(self, band: tuple[float, float] = HYSTERESIS_BAND, max_step: float = HYSTERESIS_MAX_STEP):
+    def __init__(self, band: tuple[float, float] = HYSTERESIS_BAND, max_step: float = HYSTERESIS_MAX_STEP) -> None:
         lo, hi = float(band[0]), float(band[1])
         if not 0.0 <= lo < hi <= 1.0 or not max_step > 0:
             raise ValueError("band needs 0 <= lo < hi <= 1 and max_step > 0.")
         self.lo, self.hi = lo, hi
         self.max_step = math.floor(max_step * 255 + 1e-6) / 255  # a held step stays on the 8-bit grid
-        self._step = int(math.floor(max_step * 255 + 1e-6))
+        self._step = math.floor(max_step * 255 + 1e-6)
         levels = np.arange(256, dtype=np.float32) / np.float32(255.0)  # the library's float32 planes
         self._on, self._off = levels >= hi, levels <= lo
-        self._previous: np.ndarray | None = None
-        self._state: np.ndarray | None = None
+        self._previous: NDArray[np.int16] | None = None
+        self._state: Mask | None = None
 
-    def push(self, alpha: np.ndarray) -> np.ndarray:
+    def push(self, alpha: Array) -> U8:
         """Filter the next uint8 alpha plane; the first frame passes unchanged."""
         source = np.asarray(alpha, np.uint8)
-        if self._previous is None:
+        if self._previous is None or self._state is None:
             self._previous, self._state = source.astype(np.int16), source >= 128  # plane >= 0.5
             return source.copy()
         decided = self._on[source] | (~self._off[source] & self._state)
@@ -720,17 +756,19 @@ class _LocalAlphaHysteresis:
         return result.astype(np.uint8)
 
 
-def _absdiff(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+def _absdiff(first: U8, second: U8) -> U8:
     """|first - second| of uint8 arrays without widening (max - min never wraps)."""
-    return np.maximum(first, second) - np.minimum(first, second)
+    difference: U8 = np.maximum(first, second) - np.minimum(first, second)
+    return difference
 
 
-def _local_still_mask(previous_rgb: np.ndarray, current_rgb: np.ndarray, tolerance: int = 20) -> np.ndarray:
+def _local_still_mask(previous_rgb: U8, current_rgb: U8, tolerance: int = 20) -> Mask:
     """Pixels whose raw colour changed by at most ``tolerance`` (max channel): forge_matte.flip_count's motion rule."""
-    return _absdiff(previous_rgb, current_rgb).max(-1) <= tolerance
+    still: Mask = _absdiff(previous_rgb, current_rgb).max(-1) <= tolerance
+    return still
 
 
-def _local_pair_flips(previous_alpha: np.ndarray, current_alpha: np.ndarray, still: np.ndarray) -> int:
+def _local_pair_flips(previous_alpha: U8, current_alpha: U8, still: Mask) -> int:
     """forge_matte.flip_count for one pair of 8-bit alpha planes: |a - b| / 255 > 0.25 is |a - b| >= 64.
 
     The library rebuilds the motion mask and float planes on every call; a clip
@@ -740,8 +778,8 @@ def _local_pair_flips(previous_alpha: np.ndarray, current_alpha: np.ndarray, sti
     return int(((_absdiff(previous_alpha, current_alpha) >= 64) & still).sum())
 
 
-def _local_pair_flip_counts(previous_rgb: np.ndarray, current_rgb: np.ndarray, previous_before: np.ndarray,
-                            before: np.ndarray, previous_after: np.ndarray, after: np.ndarray,
+def _local_pair_flip_counts(previous_rgb: U8, current_rgb: U8, previous_before: U8,
+                            before: U8, previous_after: U8, after: U8,
                             tolerance: int = 20) -> tuple[int, int]:
     """Flips of one frame pair before and after the hysteresis, as _local_pair_flips over _local_still_mask.
 
@@ -757,20 +795,20 @@ def _local_pair_flip_counts(previous_rgb: np.ndarray, current_rgb: np.ndarray, p
     return int((changed_before[rows, columns] & still).sum()), int((changed_after[rows, columns] & still).sum())
 
 
-def _visible_box(rgba: np.ndarray) -> tuple[int, int, int, int] | None:
+def _visible_box(rgba: U8) -> tuple[int, int, int, int] | None:
     """Box of the alpha > 0 pixels: matte_qa and pocket removal read and change only these and their
     transparent or off-canvas neighbours, so running them on this crop is exact (tests prove it)."""
     return raster.subject_bbox(rgba[..., 3], 0)
 
 
-def _local_matte_qa(rgba: np.ndarray, key_rgb: np.ndarray) -> dict:
+def _local_matte_qa(rgba: U8, key_rgb: Array) -> dict[str, Any]:
     """forge_matte.matte_qa on the alpha > 0 crop: the same numbers, about twice as fast on video frames."""
     box = _visible_box(rgba)
     crop = np.zeros((1, 1, 4), np.uint8) if box is None else rgba[box[1]:box[3], box[0]:box[2]]
     return fm.matte_qa(crop, key_rgb)
 
 
-def _local_remove_pockets(rgba: np.ndarray, key_rgb: np.ndarray) -> tuple[np.ndarray, int]:
+def _local_remove_pockets(rgba: U8, key_rgb: Array) -> tuple[U8, int]:
     """forge_matte.remove_enclosed_pockets on the alpha > 0 crop, pasted back: the same pixels and count
     (a pocket is made of visible pixels, all inside the box)."""
     box = _visible_box(rgba)
@@ -783,7 +821,7 @@ def _local_remove_pockets(rgba: np.ndarray, key_rgb: np.ndarray) -> tuple[np.nda
     return out, count
 
 
-def _local_erode_alpha(rgba: np.ndarray, steps: int) -> np.ndarray:
+def _local_erode_alpha(rgba: U8, steps: int) -> U8:
     """Shrink the matte ``steps`` px: alpha becomes the minimum of its 4-neighbourhood ``steps`` times
     (edge pixels repeat outward), as game-opus55 pixelate.py _erode does against compression halos."""
     alpha = rgba[..., 3]
@@ -797,17 +835,19 @@ def _local_erode_alpha(rgba: np.ndarray, steps: int) -> np.ndarray:
     return out
 
 
-def _key_frame(pixels: np.ndarray, key_rgb: np.ndarray, settings: MatteSettings, plan: _ClipPlan,
-               guard: np.ndarray | None) -> tuple[np.ndarray, dict]:
+def _key_frame(pixels: U8, key_rgb: F32, settings: MatteSettings, plan: _ClipPlan,
+               guard: Mask | None) -> tuple[U8, dict[str, int]]:
     """Matte, enclosed-pocket removal and erosion for one RGBA frame (``guard``: protected pixels)."""
     stats = {"pockets_removed": 0, "protected_px": 0 if guard is None else int(guard.sum())}
     if settings.matte == "binary":
-        keyed = np.array(fm.legacy_border_flood_key(pixels, settings.dist, settings.despill))
+        keyed = np.array(fm.legacy_border_flood_key(pixels, settings.dist, settings.despill), dtype=np.uint8)
         if guard is not None:
             keyed[guard] = pixels[guard]
     elif settings.matte == "dominance":
         keyed = fm.dominance_matte(pixels, key_rgb, protect=guard)
     else:
+        if plan.params is None:  # _plan_clip sets params for a soft matte with keyable frames
+            raise RuntimeError("the soft matte has no KeyParams")
         keyed = fm.soft_matte(pixels, plan.params, key_rgb, local_background=settings.local_background,
                               protect=guard)
     if settings.remove_pockets:
@@ -831,7 +871,7 @@ _FRAME_FIELDS = ("opaque_key_px", "outer_ring_spill_fraction", "semitransparent_
                  "key_hued_px", "visible_px")
 
 
-def _key_estimate_summary(plan: _ClipPlan) -> dict | None:
+def _key_estimate_summary(plan: _ClipPlan) -> dict[str, Any] | None:
     """The clip-wide key estimate: median of the valid per-frame border-ring estimates."""
     keyable = [i for i, skip in enumerate(plan.passthrough) if not skip]
     if plan.declared.startswith("#") or not keyable:
@@ -857,9 +897,9 @@ def _key_estimate_summary(plan: _ClipPlan) -> dict | None:
     return summary
 
 
-def _matte_report(settings: MatteSettings, plan: _ClipPlan, rows: list[dict], outputs: list[Path],
-                  output_sha256: list[str], flips: tuple[float, float] | None, profile: dict | None,
-                  base: Path, tool: str) -> dict:
+def _matte_report(settings: MatteSettings, plan: _ClipPlan, rows: list[dict[str, Any]], outputs: list[Path],
+                  output_sha256: list[str], flips: tuple[float, float] | None, profile: dict[str, Any] | None,
+                  base: Path, tool: str) -> dict[str, Any]:
     """matte_report.v1 for a keyed clip, as a QA envelope (method, notProven, checks, hashed files)."""
     keyable = [i for i, skip in enumerate(plan.passthrough) if not skip]
     clip_key = np.median(np.stack([plan.keys[i] for i in keyable]), axis=0) if keyable else plan.keys[0]
@@ -867,7 +907,7 @@ def _matte_report(settings: MatteSettings, plan: _ClipPlan, rows: list[dict], ou
               for name in ("opaque_key_px", "enclosed_key_pockets", "pockets_removed", "key_hued_px")}
     worst = {name: float(max(row[name] for row in rows))
              for name in ("outer_ring_spill_fraction", "semitransparent_fraction")}
-    checks = [
+    checks: list[dict[str, Any]] = [
         {"id": "opaque_key_px", "status": "pass" if totals["opaque_key_px"] == 0 else "fail",
          "value": totals["opaque_key_px"], "threshold": 0},
         {"id": "enclosed_key_pockets", "status": "pass" if totals["enclosed_key_pockets"] == 0 else "fail",
@@ -876,9 +916,9 @@ def _matte_report(settings: MatteSettings, plan: _ClipPlan, rows: list[dict], ou
          "status": "pass" if worst["outer_ring_spill_fraction"] <= RING_SPILL_MAX else "fail",
          "value": round(worst["outer_ring_spill_fraction"], 6), "threshold": RING_SPILL_MAX},
     ]
-    temporal = {"mode": "alpha" if settings.use_temporal else "off", "requested": settings.temporal,
-                "band": list(HYSTERESIS_BAND), "max_step": HYSTERESIS_MAX_STEP, "loop": False,
-                "active": plan.temporal_active}
+    temporal: dict[str, Any] = {"mode": "alpha" if settings.use_temporal else "off", "requested": settings.temporal,
+                                "band": list(HYSTERESIS_BAND), "max_step": HYSTERESIS_MAX_STEP, "loop": False,
+                                "active": plan.temporal_active}
     if plan.temporal_reason:
         temporal["skipped"] = plan.temporal_reason
     if flips is not None:
@@ -940,8 +980,8 @@ def _matte_report(settings: MatteSettings, plan: _ClipPlan, rows: list[dict], ou
     if plan.at_risk:
         report["design_colours_at_risk"] = plan.at_risk
     if profile is not None:
-        report["profile"] = {"file": files.file_ref(profile["path"], base, sha256=profile["sha256"]), "id": profile["id"],
-                             "pinned": profile["pinned"], "deviations": profile["deviations"]}
+        report["profile"] = {"file": files.file_ref(profile["path"], base, sha256=profile["sha256"]),
+                             "id": profile["id"], "pinned": profile["pinned"], "deviations": profile["deviations"]}
         if profile["params"] is not None:
             report["profile"]["params"] = profile["params"]
     report["frames"] = rows
@@ -950,24 +990,27 @@ def _matte_report(settings: MatteSettings, plan: _ClipPlan, rows: list[dict], ou
         "method": _QA_METHOD,
         "notProven": not_proven,
         "checks": checks,
-        "inputs": [files.file_ref(path, base, sha256=digest) for path, digest in zip(plan.paths, plan.sha256)],
-        "outputs": [files.file_ref(path, base, sha256=digest) for path, digest in zip(outputs, output_sha256)],
+        "inputs": [files.file_ref(path, base, sha256=digest)
+                   for path, digest in zip(plan.paths, plan.sha256, strict=True)],
+        "outputs": [files.file_ref(path, base, sha256=digest)
+                    for path, digest in zip(outputs, output_sha256, strict=True)],
         "tool": {"name": tool, "version": TOOL_VERSION},
     })
     return report
 
 
-def sample_source_frames(video: Path, total: int, sample: int = 16) -> tuple[list, list] | None:
-    """Up to ``sample`` evenly spaced frames of the whole clip (the spacing auto_interior_despill uses).
+def sample_source_frames(video: StrPath, total: int, sample: int = 16) -> DespillSample | None:
+    """从整段视频里等距取最多 `sample` 帧（auto_interior_despill 的取法），返回 (帧, 帧号)。
 
-    ``process`` passes them to key_frames when it trims the clip, so the
-    interior despill decision belongs to the clip, not to the trimmed window.
+    `process` 截取片段时把它交给 key_frames，于是内部去溢色按整段视频判断，而不是截下来的那一小段。
     """
     if total < 1:
         return None
     count, last = min(sample, total), total - 1
-    picks = sorted({int(math.floor(k * last / max(1, count - 1) + 0.5)) for k in range(count)})
-    wanted, frames, indices = set(picks), [], []
+    picks = sorted({math.floor(k * last / max(1, count - 1) + 0.5) for k in range(count)})
+    wanted = set(picks)
+    frames: list[U8] = []
+    indices: list[int] = []
     stream = fa.iter_rgba(video)
     try:
         for index, frame in enumerate(stream):
@@ -981,7 +1024,8 @@ def sample_source_frames(video: Path, total: int, sample: int = 16) -> tuple[lis
     return (frames, indices) if frames else None
 
 
-def _matte_one(index: int, paths: Sequence[Path], settings: MatteSettings, plan: _ClipPlan) -> tuple:
+def _matte_one(index: int, paths: Sequence[Path], settings: MatteSettings,
+               plan: _ClipPlan) -> tuple[U8, U8, dict[str, int], Mask | None]:
     """Decode and key one frame (thread-safe): pixels, keyed frame, stats and the protect guard."""
     pixels, _ = _load_pixels(paths[index])
     if plan.passthrough[index]:
@@ -993,26 +1037,21 @@ def _matte_one(index: int, paths: Sequence[Path], settings: MatteSettings, plan:
     return pixels, keyed, stats, guard
 
 
-def key_frames(raw_dir: Path, clean_dir: Path, settings: MatteSettings = MatteSettings(), *,
-               reference: np.ndarray | None = None, profile: dict | None = None,
-               despill_sample: tuple[list, list] | None = None, tool: str = "video2dsprite.py clean",
-               log: Callable[[str], None] | None = None, workers: int | None = None) -> dict:
-    """Key ``raw_dir/frame_*.png`` (or ``raw_*.png`` when there is no frame_*.png) into ``clean_dir/clean_0000.png`` onwards and write matte-report.json.
+def key_frames(raw_dir: StrPath, clean_dir: StrPath, settings: MatteSettings | None = None, *,
+               reference: U8 | None = None, profile: dict[str, Any] | None = None,
+               despill_sample: DespillSample | None = None, tool: str = "video2dsprite.py clean",
+               log: Log | None = None, workers: int | None = None) -> dict[str, Any]:
+    """把 `raw_dir/frame_*.png`（没有时用 `raw_*.png`）抠成 `clean_dir/clean_0000.png` 起的帧，写 matte-report.json。
 
-    The clip is planned first (key per frame, native alpha, the auto interior
-    despill rule), then keyed one frame at a time: matte, enclosed pockets,
-    erosion, alpha hysteresis, residue QA, then the despill pass of the
-    dominance and binary mattes, holding one frame plus the previous frame's
-    alpha. ``reference`` (an RGBA master) joins the auto despill rule and names
-    design colours the video matte would key out; ``despill_sample`` (frames
-    and indices of the whole source clip, see sample_source_frames) lets that
-    rule judge the clip, not a trimmed window. Returns the matte report
-    (video2dsprite.matte_report.v1, a QA envelope); a ``clean_dir`` that
-    already holds keyed frames is refused. ``workers`` threads decode,
-    estimate and matte frames (None or 0: min(4, CPUs), see frame_workers);
-    the hysteresis, QA and writing stay in order, so the bytes never depend
-    on it.
+    先给整段做计划（每帧的背景色、自带透明度、自动内部去溢色规则），再逐帧：抠图、清被围住的空洞、
+    收边、透明度迟滞、残留质检，dominance 和 binary 抠图最后再去溢色；同时只拿着一帧和上一帧的透明度。
+    `reference`（定稿图 RGBA 数组）参与自动去溢色的判断，并列出视频抠图会抠掉的设计色；
+    `despill_sample`（整段视频的帧和帧号，见 sample_source_frames）让这条规则按整段判断。
+    返回抠图报告（video2dsprite.matte_report.v1，QA 信封）；`clean_dir` 里已有抠好的帧时拒绝。
+    `workers` 个线程解码、估色、抠图（None 或 0：min(4, CPU 数)，见 frame_workers）；迟滞、质检和
+    写盘按顺序做，所以字节和线程数无关。直接写进 `clean_dir`，不经过暂存目录（要发布用 `clean`）。
     """
+    settings = settings or MatteSettings()
     settings.validate()
     raw_dir, clean_dir = Path(raw_dir), Path(clean_dir)
     paths = sorted(raw_dir.glob("frame_*.png")) or sorted(raw_dir.glob("raw_*.png"))
@@ -1027,15 +1066,18 @@ def key_frames(raw_dir: Path, clean_dir: Path, settings: MatteSettings = MatteSe
         for warning in plan.warnings:
             log(f"warning: {warning}")
     hysteresis = _LocalAlphaHysteresis() if plan.temporal_active else None
-    rows, outputs, digests = [], [], []
+    rows: list[dict[str, Any]] = []
+    outputs: list[Path] = []
+    digests: list[str] = []
     flips_before = flips_after = 0.0
     pairs = 0
-    previous = None
+    previous: tuple[U8, U8, U8] | None = None
     post_despill = settings.matte != "soft" and plan.despill_applied != "off"
     matte_one = functools.partial(_matte_one, paths=paths, settings=settings, plan=plan)
     # closing() stops the threads before an error leaves key_frames (and staged_output removes the stage)
     with contextlib.closing(ordered_map(matte_one, range(len(paths)), workers)) as stream:
-        for index, (pixels, keyed, stats, guard) in enumerate(stream):
+        for index, (pixels, matted, stats, guard) in enumerate(stream):
+            keyed = matted
             key_rgb = plan.keys[index]
             before = keyed[..., 3].copy()
             if hysteresis is not None:
@@ -1073,19 +1115,16 @@ def key_frames(raw_dir: Path, clean_dir: Path, settings: MatteSettings = MatteSe
 
 
 def clean_frames(
-    raw_dir: Path,
-    clean_dir: Path,
+    raw_dir: StrPath,
+    clean_dir: StrPath,
     dist: float = 55.0,
     key_mode: str = "auto",
     despill: float = 0.0,
 ) -> list[Path]:
-    """cfed170 API: key ``raw_dir`` into ``clean_dir`` in place with the legacy binary keyer.
+    """上游旧版（cfed170）的接口：用旧的二值抠图把 `raw_dir` 抠进 `clean_dir`（原地写）。
 
-    The pixels equal the cfed170 output (frames with native alpha pass through,
-    RGB zeroed under alpha 0). Keyed frames an earlier run left in
-    ``clean_dir`` are removed first and matte-report.json is written beside
-    the frames. The ``clean`` and ``process`` verbs use key_frames with the
-    soft-matte defaults instead.
+    像素和旧版输出相同（自带透明度的帧原样通过，透明度 0 处 RGB 清零）。`clean_dir` 里上次留下的
+    帧先删掉，旁边写 matte-report.json。`clean` 和 `process` 用的是 key_frames 加软边抠图的默认设置。
     """
     clean_dir = _ensure_dir(Path(clean_dir))
     for old in clean_dir.glob("clean_*.png"):
@@ -1095,17 +1134,17 @@ def clean_frames(
     return sorted(clean_dir.glob("clean_*.png"))
 
 
-def _check_matte_gate(report: dict, settings: MatteSettings) -> None:
-    """--strict refuses frames whose matte QA failed; otherwise they are published with a warning."""
+def _check_matte_gate(report: dict[str, Any], settings: MatteSettings) -> str | None:
+    """strict refuses frames whose matte QA failed; otherwise they are published with this warning."""
     failed = [f"{check['id']} {check['value']} (limit {check['threshold']})"
               for check in report["checks"] if check["status"] == "fail"]
     if not failed:
-        return
+        return None
     message = "matte QA failed: " + "; ".join(failed)
     if settings.strict:
         raise ValueError(message + "; nothing was published (fix the key or protect colours, or drop --strict "
                                    "to publish the frames for review)")
-    _log(f"warning: {message}; the frames are published for review (--strict refuses them)")
+    return f"{message}; the frames are published for review (--strict refuses them)"
 
 
 # --------------------------------------------------------------------------- sampling and previews
@@ -1115,20 +1154,18 @@ _LEGACY_PREVIEW_MS = ((40, 25), (20, 40), (12, 60), (0, 80))
 
 def preview_durations(count: int, duration: float | None = None,
                       requested: int | None = None) -> tuple[list[int], int]:
-    """Per-frame GIF delays in ms that sum exactly, plus the nominal per-frame ``gif_ms``.
+    """预览 GIF 每帧的时长（毫秒，加起来正好等于要求的总长），以及名义上的每帧 `gif_ms`。
 
-    GIF stores centiseconds, so ``duration`` seconds becomes round(duration *
-    100) centiseconds split with forge_core.frame_durations (at least 10 ms per
-    frame) instead of one rounded delay repeated. Without a duration the cfed170
-    preview speed applies (25, 40, 60 or 80 ms by the requested count), listed
-    as the whole centiseconds GIF actually stores.
+    GIF 按百分之一秒存，所以 `duration` 秒先变成 round(duration * 100) 个百分秒，再用
+    raster.frame_durations 分给各帧（每帧至少 10 毫秒），而不是把一个取整后的时长重复。没给时长时
+    沿用旧版的预览速度（按要的帧数取 25、40、60 或 80 毫秒），列出的是 GIF 实际存下的整百分秒。
     """
     if count < 1:
         raise ValueError("a preview needs at least one frame")
     if duration is not None:
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("playback-duration must be positive and finite")
-        centiseconds = int(math.floor(duration * 100 + 0.5))
+        centiseconds = math.floor(duration * 100 + 0.5)
         if centiseconds < count:
             raise ValueError(f"--playback-duration {duration:g} s is too short for {count} preview frames "
                              "(GIF frames last at least 10 ms)")
@@ -1145,7 +1182,11 @@ def build_exports(
     gif_ms: int | None = None,
     *,
     durations_ms: Sequence[int] | None = None,
-) -> dict:
+) -> dict[str, Any]:
+    """把一套精灵帧写成 `sprite_NN.png`、条图、网格图和预览 GIF（8 帧时另有 run-preview.gif）。
+
+    返回各文件的路径（字符串）、帧数和 GIF 每帧时长。
+    """
     _ensure_dir(out_sprite_dir)
     sub = _ensure_dir(out_sprite_dir / tag) if tag else out_sprite_dir
     for old in sub.glob("sprite_*.png"):
@@ -1166,7 +1207,7 @@ def build_exports(
     raster.save_png(strip, strip_path)
 
     cols = 8 if n_frames >= 16 else 4
-    rows = int(math.ceil(len(sprites) / cols))
+    rows = math.ceil(len(sprites) / cols)
     grid = Image.new("RGBA", (size * cols, size * rows), (0, 0, 0, 0))
     for i, sp in enumerate(sprites):
         r, c = divmod(i, cols)
@@ -1176,26 +1217,28 @@ def build_exports(
 
     if durations_ms is None:
         if gif_ms is None:
-            durations_ms, gif_ms = preview_durations(len(sprites), requested=n_frames)
+            delays, gif_ms = preview_durations(len(sprites), requested=n_frames)
         else:
-            durations_ms = [max(10, int(gif_ms) // 10 * 10)] * len(sprites)
-    elif gif_ms is None:
-        gif_ms = max(10, round(sum(durations_ms) / len(durations_ms)))
-    durations_ms = [int(ms) for ms in durations_ms]
-    if len(durations_ms) != len(sprites):
+            delays = [max(10, int(gif_ms) // 10 * 10)] * len(sprites)
+    else:
+        delays = list(durations_ms)
+        if gif_ms is None:
+            gif_ms = max(10, round(sum(delays) / len(delays)))
+    delays = [int(ms) for ms in delays]
+    if len(delays) != len(sprites):
         raise ValueError("durations_ms needs one duration per sprite")
 
     frames_gif = []
     for sp in sprites:
         bg = Image.new("RGBA", sp.size, (30, 30, 40, 255))
         bg.paste(sp, (0, 0), sp)
-        frames_gif.append(bg.convert("P", palette=Image.ADAPTIVE, colors=255))
+        frames_gif.append(bg.convert("P", palette=Image.Palette.ADAPTIVE, colors=255))
     gif_path = out_sprite_dir / f"run-preview-{n_frames}.gif"
     frames_gif[0].save(
         gif_path,
         save_all=True,
         append_images=frames_gif[1:],
-        duration=durations_ms,
+        duration=delays,
         loop=0,
         disposal=2,
     )
@@ -1213,13 +1256,13 @@ def build_exports(
         "grid": str(grid_path),
         "gif": str(gif_path),
         "gif_ms": gif_ms,
-        "gif_durations_ms": durations_ms,
+        "gif_durations_ms": delays,
     }
 
 
 def sample_and_export(
-    clean_dir: Path,
-    out_dir: Path,
+    clean_dir: StrPath,
+    out_dir: StrPath,
     frame_counts: Sequence[int],
     cell: int = 128,
     body_height: int = 100,
@@ -1227,8 +1270,13 @@ def sample_and_export(
     anchor: str = "feet",
     registration: str = "fixed",
     duration: float | None = None,
-) -> dict:
-    """Sample even-index frame sets from ``clean_dir`` into ``out_dir/sprite``; paths are output-relative."""
+    *,
+    log: Log | None = None,
+) -> dict[str, Any]:
+    """从 `clean_dir` 按每个帧数等距抽一套帧，写进 `out_dir/sprite`（直接写，不经暂存目录）。
+
+    返回的路径都相对 `out_dir`。`duration` 是预览总秒数，没给时用旧版预览速度。
+    """
     if duration is not None and (not math.isfinite(duration) or duration <= 0):
         raise ValueError("playback-duration must be positive and finite")
     cleans = sorted(Path(clean_dir).glob("clean_*.png"))
@@ -1238,9 +1286,11 @@ def sample_and_export(
     sprite_dir = _ensure_dir(out_dir / "sprite")
     n_total = len(cleans)
     original = [raster.load_rgba(path)[0] for path in cleans]
+    registration_info: dict[str, Any]
     if registration == "legacy-per-frame":
         normalized = [normalize_sprite(im, cell, body_height, foot_y, anchor) for im in original]
-        registration_info = {"mode": "legacy-per-frame", "warning": "Per-frame resize changes body scale and erases contact motion."}
+        registration_info = {"mode": "legacy-per-frame",
+                             "warning": "Per-frame resize changes body scale and erases contact motion."}
     else:
         normalized, registration_info = fixed_envelope(original, cell, body_height, foot_y, anchor)
     results = []
@@ -1265,13 +1315,15 @@ def sample_and_export(
         info["requestedCount"] = n_want
         info["count"] = len(sprites)
         results.append(info)
-        _log(f"exported {len(sprites)} frames (requested {n_want}) -> {info['gif']}")
+        if log:
+            log(f"exported {len(sprites)} frames (requested {n_want}) -> {info['gif']}")
     return {"total_clean": n_total, "registration": registration_info,
             "previewTiming": "specified-duration" if duration else "legacy-preview-only",
             "sets": results}
 
 
-def write_readme(out_dir: Path, meta: dict) -> None:
+def write_readme(out_dir: Path, meta: dict[str, Any]) -> None:
+    """在输出目录写一份 README.txt，列出目录里有什么。"""
     entries = [(f"{RAW_DIR}/", "decoded source frames, frame_000000.png onwards (0-based)"),
                (f"{CLEAN_DIR}/", f"keyed RGBA frames, clean_0000.png onwards, plus {MATTE_REPORT}"),
                ("sprite/", "sampled fixed-envelope sprites, strips, grids and preview GIFs"),
@@ -1293,7 +1345,7 @@ def write_readme(out_dir: Path, meta: dict) -> None:
 
 # --------------------------------------------------------------------------- triage
 
-def _border_subject(frame: np.ndarray, key_rgb: np.ndarray | None, ring: int) -> dict[str, int]:
+def _border_subject(frame: U8, key_rgb: F32 | None, ring: int) -> dict[str, int]:
     """Subject pixels on each border strip: alpha >= 16 on a transparent frame; on a keyed frame the pixels
     farther than 48 (RGB) from the key that lean less than half as far to its channels as the key (not haze)."""
     height, width = frame.shape[:2]
@@ -1312,7 +1364,7 @@ def _border_subject(frame: np.ndarray, key_rgb: np.ndarray | None, ring: int) ->
     return counts
 
 
-def _thumbnail(frame: np.ndarray, size: int = 240) -> Image.Image:
+def _thumbnail(frame: U8, size: int = 240) -> Image.Image:
     backdrop = Image.new("RGBA", (frame.shape[1], frame.shape[0]), (128, 128, 128, 255))
     backdrop.alpha_composite(Image.fromarray(frame))
     thumb = backdrop.convert("RGB")
@@ -1340,18 +1392,17 @@ def _contact_sheet(thumbs: dict[int, Image.Image], flagged: set[int], fps: Fract
         draw.text((x, y), f"f{index:04d} {float(index / fps):.2f}s{' BORDER' if touching else ''}",
                   fill=(255, 96, 96) if touching else (225, 228, 235), font=font)
         if touching:
-            draw.rectangle([x, y + label, x + thumb.width - 1, y + label + thumb.height - 1],
+            draw.rectangle((x, y + label, x + thumb.width - 1, y + label + thumb.height - 1),
                            outline=(255, 64, 64), width=2)
     return sheet
 
 
-def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int = 1,
-                border_min_px: int = BORDER_MIN_PX, log: Callable[[str], None] | None = None) -> dict:
-    """Write raw-triage.json (video2dsprite.raw_triage.v1) and triage-sheet.png for a raw clip.
+def triage_clip(video: StrPath, out_dir: StrPath, *, key: str = "auto", border_px: int = 1,
+                border_min_px: int = BORDER_MIN_PX, log: Log | None = None) -> dict[str, Any]:
+    """给原始视频写 raw-triage.json（video2dsprite.raw_triage.v1）和 triage-sheet.png（直接写进 `out_dir`）。
 
-    Reports size, rational fps, decoded frames, audio and cover-art streams, the
-    frames whose subject touches the border (a cropped limb or prop: regenerate
-    the clip, never pad it) and the backdrop's drift from the declared key.
+    报告尺寸、有理帧率、解出的帧数、音轨和封面图、主体碰到边框的帧（被裁掉的手脚或道具：要重新生成
+    视频，不能补边），以及背景色相对声明底色的偏移。要发布到新目录、带 strict 时用 `triage`。
     """
     video, out_dir = Path(video), Path(out_dir)
     if not video.is_file():
@@ -1359,9 +1410,12 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
     if border_px < 1 or border_min_px < 1:
         raise ValueError("--border-px and --border-min-px must be at least 1")
     info = fa.probe(video)
-    declared, detection = _normalise_key(key), None
+    declared = _normalise_key(key)
+    detection: dict[str, Any] | None = None
     thumbs_at = set(sample_indices(info["nb_frames"] or 0, TRIAGE_THUMBS))
-    touching, estimates, thumbs = [], [], {}
+    touching: list[dict[str, Any]] = []
+    estimates: list[tuple[int, dict[str, Any]]] = []
+    thumbs: dict[int, Image.Image] = {}
     count = native_frames = 0
     stream = fa.iter_rgba(video)
     try:
@@ -1391,7 +1445,7 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
         raise FrameInputError(f"no frames decoded from {video.name}")
     fps_text = info["fps_rational"]
     if fps_text is None and info["duration"]:
-        fps_text = raster.rational_fps(count, max(1, int(round(info["duration"] * 1000))))
+        fps_text = raster.rational_fps(count, max(1, round(info["duration"] * 1000)))
     if fps_text is None:
         raise ValueError(f"{video.name} reports no frame rate or duration")
     drift = None
@@ -1408,7 +1462,7 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
         if detection is not None:
             drift["detected"] = detection
     flagged = [row["index"] for row in touching]
-    checks = [
+    checks: list[dict[str, Any]] = [
         {"id": "border_touch_frames", "status": "warn" if flagged else "pass", "value": flagged, "threshold": []},
         {"id": "audio_streams", "status": "warn" if info["audio_streams"] else "pass",
          "value": info["audio_streams"], "threshold": 0},
@@ -1429,7 +1483,7 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
         sheet = out_dir / TRIAGE_SHEET
         raster.save_png(_contact_sheet(thumbs, set(flagged), Fraction(fps_text)), sheet)
         outputs.append(files.file_ref(sheet, out_dir))
-    report = {
+    report: dict[str, Any] = {
         "schema": TRIAGE_SCHEMA,
         "size": [info["width"], info["height"]],
         "fps": fps_text,
@@ -1474,7 +1528,7 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
 
 # --------------------------------------------------------------------------- key plan
 
-def _keyed_master(pixels: np.ndarray) -> tuple[np.ndarray | None, dict]:
+def _keyed_master(pixels: U8) -> tuple[U8 | None, dict[str, Any]]:
     """The master with its backdrop removed, for listing design colours at risk (D33).
 
     A master with transparency is used as it is. An opaque master is keyed first, as ``clean
@@ -1487,7 +1541,7 @@ def _keyed_master(pixels: np.ndarray) -> tuple[np.ndarray | None, dict]:
     """
     if (pixels[..., 3] < 255).any():
         return pixels, {"method": "alpha"}
-    best = None
+    best: tuple[str, dict[str, Any]] | None = None
     for name in fm.DECLARED_KEYS:
         _, estimate = fm.estimate_key(pixels, name)
         if estimate["valid"] and estimate["ring_share"] >= 0.5 and (
@@ -1496,8 +1550,8 @@ def _keyed_master(pixels: np.ndarray) -> tuple[np.ndarray | None, dict]:
     if best is not None:
         keyed, info = fm.key_still(pixels, quality="soft", key=best[0])
         if info["quality"] != "native_alpha":
-            return np.asarray(keyed), {"method": "soft matte (forge_matte.key_still)", "backdrop": best[0],
-                                       "backdrop_rgb": _round_key(best[1]["key"])}
+            return np.asarray(keyed, dtype=np.uint8), {"method": "soft matte (forge_matte.key_still)",
+                                                       "backdrop": best[0], "backdrop_rgb": _round_key(best[1]["key"])}
     height, width = pixels.shape[:2]
     ring = min(8, max(1, height // 2), max(1, width // 2))
     border = np.ones((height, width), bool)
@@ -1510,29 +1564,30 @@ def _keyed_master(pixels: np.ndarray) -> tuple[np.ndarray | None, dict]:
     inside = raster.distance_to(near, 2) > 2
     if not inside.any():
         return None, {"method": "none", "reason": "the master is all backdrop"}
-    keyed = pixels.copy()
-    keyed[~inside] = 0
-    return keyed, {"method": "backdrop distance", "backdrop_rgb": _round_key(backdrop)}
+    keyed_pixels = pixels.copy()
+    keyed_pixels[~inside] = 0
+    return keyed_pixels, {"method": "backdrop distance", "backdrop_rgb": _round_key(backdrop)}
 
 
-def key_plan(master: Path, candidates: Sequence[str] = KEY_PLAN_CANDIDATES) -> dict:
-    """Recommend the chroma key for an approved master before generation (Dusk prepare-actors.py L18).
+def key_plan(master: StrPath, candidates: Sequence[str] = KEY_PLAN_CANDIDATES, *,
+             strict: bool = False) -> dict[str, Any]:
+    """出视频之前，按定稿图推荐抠图底色（Dusk prepare-actors.py L18）。
 
-    A key is rejected when more than 0.5% of the master's subject pixels lean
-    to it by 40 or more (forge_matte.choose_key_color): a purple, violet or pink
-    design rejects magenta. Also returns the background sentence for the
-    video prompt and the design colours the video soft matte would still key
-    out with the recommended key; an opaque master is keyed on its own backdrop
-    first (D33, see _keyed_master), so its backdrop is never listed.
+    定稿图主体里超过 0.5% 的像素对某个底色的偏向度达到 40 时，这个底色被否掉（matte.choose_key_color）：
+    紫色、紫罗兰、粉色的设计会否掉品红。返回推荐的底色（`key`、`hex`、`rgb`、`process_key`）、写进视频
+    提示词的背景句（`background_sentence`）、每个候选的判定（`candidates`），以及用推荐底色时视频软边抠图
+    仍会抠掉的设计色（`design_colours_at_risk`，每条 `{"from", "px", ...}`；定稿图不透明且没有均匀背景时
+    为 None 并附 `note`）。不透明的定稿图先按它自己的背景抠掉（D33，见 _keyed_master），所以背景色不会被列出。
+    所有候选都和设计撞色时 `status` 是 conflict：`strict` 时抛 ValueError，否则在 `warnings` 里说明。
     """
     names = [_normalise_key(candidate) for candidate in candidates]
     if not names or "auto" in names:
         raise ValueError("--candidates lists magenta, green, blue or #rrggbb keys")
     image, info = raster.load_rgba(master)
-    pixels = np.asarray(image)
+    pixels = np.asarray(image, dtype=np.uint8)
     choice = fm.choose_key_color(pixels, names)
     name = choice["key"] if choice["key"] in fm.DECLARED_KEYS else "key"
-    plan = {
+    plan: dict[str, Any] = {
         "master": {"path": Path(master).name, "sha256": info["sha256"]},
         "key": choice["key"], "hex": choice["hex"], "rgb": choice["rgb"], "status": choice["status"],
         "background_sentence": (f"Keep everything behind the subject a {choice['prompt_background']}: no floor, "
@@ -1553,108 +1608,238 @@ def key_plan(master: Path, candidates: Sequence[str] = KEY_PLAN_CANDIDATES) -> d
         plan["design_colours_at_risk"] = None
         plan["note"] = f"{keying['reason']}; pass a keyed (RGBA) master to list design colours at risk"
     plan["master_keying"] = keying
+    warnings = []
+    if plan["status"] != "ok":
+        message = (f"every candidate key fights the master's colours; {plan['key']} overlaps least "
+                   "(protect or recolour the overlapping design colours)")
+        if strict:
+            raise ValueError(message)
+        warnings.append(message)
+    plan["warnings"] = warnings
     return plan
 
 
-# --------------------------------------------------------------------------- commands
+# --------------------------------------------------------------------------- publishing verbs
 
-def _summary(**fields: Any) -> None:
-    """The one-line ASCII JSON summary every verb prints on success."""
-    print(json.dumps(fields, ensure_ascii=True))
+@dataclass(frozen=True)
+class SampleOptions:
+    """`sample` / `process` 的抽帧选项。
+
+    - `frame_counts`：要抽的几套帧数（每个至少 1）。
+    - `cell_size`、`body_height`、`foot_y`：格子边长、身体高度、脚底线（像素）。
+    - `anchor`：feet（按脚底对齐）或 center。
+    - `registration`：fixed（整段共用一个缩放，默认）或 legacy-per-frame（逐帧缩放，旧做法）。
+    - `playback_duration`：预览 GIF 的总秒数，按帧精确分配；None 时用旧版预览速度。
+    """
+
+    frame_counts: tuple[int, ...] = (8, 16, 24, 48)
+    cell_size: int = 128
+    body_height: int = 100
+    foot_y: int = 118
+    anchor: str = "feet"
+    registration: str = "fixed"
+    playback_duration: float | None = None
+
+    def validate(self) -> None:
+        """检查选项；不合法时抛 ValueError。"""
+        if not self.frame_counts:
+            raise ValueError("at least one frame count required")
+        for n in self.frame_counts:
+            if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+                raise ValueError(f"frame count must be >= 1, got {n}")
+        if self.anchor not in ANCHORS:
+            raise ValueError(f"anchor must be one of {', '.join(ANCHORS)}, got {self.anchor!r}")
+        if self.registration not in REGISTRATIONS:
+            raise ValueError(f"registration must be one of {', '.join(REGISTRATIONS)}, got {self.registration!r}")
+
+
+@dataclass(frozen=True)
+class _Warnings:
+    """Collects warnings for the returned summary and forwards them to an optional log."""
+
+    log: Log | None = None
+    messages: list[str] = field(default_factory=list)
+
+    def __call__(self, message: str) -> None:
+        self.messages.append(message)
+        if self.log:
+            self.log(f"warning: {message}")
 
 
 def _published(path: Path) -> str:
     return str(Path(path).resolve())
 
 
-def _load_reference(path: Path | None) -> np.ndarray | None:
+def _refuse_existing(final: Path) -> None:
+    """Runs never overwrite: an existing output directory is refused and left exactly as it was."""
+    if os.path.lexists(final):
+        raise FileExistsError(f"{final} already exists; choose a new output directory (runs never overwrite)")
+
+
+def _load_reference(path: Path | None) -> U8 | None:
     return None if path is None else _load_pixels(Path(path))[0]
 
 
-def _fps_label(fps: str) -> str:
+def _fps_label(fps: float | str) -> str:
     rate = Fraction(str(fps).strip())
     return "passthrough" if rate == 0 else f"{rate.numerator}/{rate.denominator}"
 
 
-def cmd_extract(args: argparse.Namespace) -> int:
-    final = Path(args.output_dir)
+def triage(video: StrPath, output_dir: StrPath, *, key: str = "auto", border_px: int = 1,
+           border_min_px: int = BORDER_MIN_PX, strict: bool = False, log: Log | None = None) -> dict[str, Any]:
+    """原始视频体检，发布到新目录 `output_dir`（raw-triage.json 和 triage-sheet.png，见 triage_clip）。
+
+    主体碰边时记一条警告；`strict` 时抛 ValueError、什么也不发布。返回摘要：`output`、`metadata`
+    （报告文件）、`sheet`（总览图或 None）、`status`、`size`、`fps`、`frames`、`audioStreams`、
+    `borderTouchFrames`（碰边的帧数）、`keyDistance`（背景色偏移，没有时 None）、`warnings`。
+    """
+    final = Path(output_dir)
+    _refuse_existing(final)
+    warn = _Warnings(log)
     with files.staged_output(final) as stage:
-        frames = extract_frames(Path(args.video), stage, fps=args.fps, start=args.start, duration=args.duration,
-                                decoder=args.decoder, alpha=args.alpha)
-    _summary(output=_published(final), metadata=None, frames=len(frames), first=frames[0].name,
-             last=frames[-1].name)
-    return 0
+        report = triage_clip(video, stage, key=key, border_px=border_px, border_min_px=border_min_px, log=log)
+        touching = report["borderTouchFrames"]
+        if touching:
+            message = (f"the subject touches the border in {len(touching)} frame(s) ({_short_list(touching)}): "
+                       "a cropped limb or prop; regenerate the clip if it is inside the action you need, never pad it")
+            if strict:
+                raise ValueError(message + "; nothing was published")
+            warn(message)
+    return {"output": _published(final), "metadata": _published(final / TRIAGE_REPORT),
+            "sheet": _published(final / TRIAGE_SHEET) if "overview" in report else None, "status": report["status"],
+            "size": report["size"], "fps": report["fps"], "frames": report["frames"],
+            "audioStreams": report["audioStreams"], "borderTouchFrames": len(touching),
+            "keyDistance": report["keyDrift"]["distance"] if "keyDrift" in report else None,
+            "warnings": warn.messages}
 
 
-def cmd_clean(args: argparse.Namespace) -> int:
-    settings, profile = matte_settings(args)
-    reference = _load_reference(args.reference)
-    final = Path(args.output_dir)
+def extract(video: StrPath, output_dir: StrPath, *, fps: float | str = 0, start: float = 0.0,
+            duration: float | None = None, decoder: str = "default", alpha: str = "auto") -> dict[str, Any]:
+    """把视频解成帧，发布到新目录 `output_dir`（参数见 extract_frames）。
+
+    返回摘要：`output`、`metadata`（None）、`frames`（帧数）、`first`、`last`（首尾文件名）。
+    """
+    final = Path(output_dir)
+    _refuse_existing(final)
+    with files.staged_output(final) as stage:
+        frames = extract_frames(video, stage, fps=fps, start=start, duration=duration, decoder=decoder, alpha=alpha)
+    return {"output": _published(final), "metadata": None, "frames": len(frames), "first": frames[0].name,
+            "last": frames[-1].name}
+
+
+def clean(raw_dir: StrPath, output_dir: StrPath, options: MatteOptions | None = None, *,
+          log: Log | None = None) -> dict[str, Any]:
+    """把 `raw_dir` 里的帧抠图，发布到新目录 `output_dir`（clean_0000.png 起的帧和 matte-report.json）。
+
+    抠图质检不过时：`options.strict` 抛 ValueError、什么也不发布；否则照常发布并记警告。返回摘要：
+    `output`、`metadata`（抠图报告文件）、`frames`、`matte`、`key`、`status`、`flips_per_frame_pair`、
+    `seconds_per_frame`、`warnings`（档案偏离、抠图计划和质检的警告）。
+    """
+    options = options or MatteOptions()
+    warn = _Warnings(log)
+    settings, profile = matte_settings(options, warn=warn)
+    reference = _load_reference(options.reference)
+    final = Path(output_dir)
+    _refuse_existing(final)
     started = time.perf_counter()
     with files.staged_output(final) as stage:
-        report = key_frames(Path(args.raw_dir), stage, settings, reference=reference, profile=profile,
-                            tool="video2dsprite.py clean", log=_log, workers=args.workers)
-        _check_matte_gate(report, settings)
-    _summary(output=_published(final), metadata=_published(final / MATTE_REPORT), frames=report["frames_total"],
-             matte=report["mode"], key=report["key"], status=report["status"],
-             flips_per_frame_pair=report.get("flips_per_frame_pair"),
-             seconds_per_frame=round((time.perf_counter() - started) / report["frames_total"], 3))
-    return 0
+        report = key_frames(raw_dir, stage, settings, reference=reference, profile=profile,
+                            tool="video2dsprite.py clean", log=log, workers=options.workers)
+        warn.messages.extend(report["warnings"])
+        gate = _check_matte_gate(report, settings)
+        if gate:
+            warn(gate)
+    return {"output": _published(final), "metadata": _published(final / MATTE_REPORT),
+            "frames": report["frames_total"], "matte": report["mode"], "key": report["key"],
+            "status": report["status"], "flips_per_frame_pair": report.get("flips_per_frame_pair"),
+            "seconds_per_frame": round((time.perf_counter() - started) / report["frames_total"], 3),
+            "warnings": warn.messages}
 
 
-def cmd_sample(args: argparse.Namespace) -> int:
-    counts = _parse_counts(args.frame_counts)
-    clean_dir = Path(args.clean_dir)
-    final = Path(args.output_dir)
+def sample(clean_dir: StrPath, output_dir: StrPath, options: SampleOptions | None = None, *,
+           log: Log | None = None) -> dict[str, Any]:
+    """从抠好的帧等距抽几套精灵帧，发布到新目录 `output_dir`（sprite/、pipeline-meta.json、README.txt）。
+
+    pipeline-meta.json 里的路径都相对输出目录。返回摘要：`output`、`metadata`、`sets`（每套的 `count`、`gif`）。
+    """
+    options = options or SampleOptions()
+    options.validate()
+    clean_dir = Path(clean_dir)
+    final = Path(output_dir)
+    _refuse_existing(final)
     with files.staged_output(final) as stage:
-        meta = sample_and_export(clean_dir, stage, counts, cell=args.cell_size, body_height=args.body_height,
-                                 foot_y=args.foot_y, anchor=args.anchor, registration=args.registration,
-                                 duration=args.playback_duration)
+        meta = sample_and_export(clean_dir, stage, options.frame_counts, cell=options.cell_size,
+                                 body_height=options.body_height, foot_y=options.foot_y, anchor=options.anchor,
+                                 registration=options.registration, duration=options.playback_duration, log=log)
         full = {"mode": "sample", "tool": {"name": "video2dsprite.py sample", "version": TOOL_VERSION},
                 "clean_dir": files.manifest_path(clean_dir, stage), **meta}
         if (clean_dir / MATTE_REPORT).is_file():
             full["matte_report"] = files.file_ref(clean_dir / MATTE_REPORT, stage)
         files.write_json(stage / PIPELINE_META, full)
         write_readme(stage, full)
-    _summary(output=_published(final), metadata=_published(final / PIPELINE_META),
-             sets=[{"count": s["count"], "gif": s["gif"]} for s in meta["sets"]])
-    return 0
+    return {"output": _published(final), "metadata": _published(final / PIPELINE_META),
+            "sets": [{"count": s["count"], "gif": s["gif"]} for s in meta["sets"]]}
 
 
-def cmd_process(args: argparse.Namespace) -> int:
-    settings, profile = matte_settings(args)
-    counts = _parse_counts(args.frame_counts)
-    video = Path(args.video)
+def process(video: StrPath, output_dir: StrPath, *, name: str = "clip", fps: float | str = 0, start: float = 0.0,
+            duration: float | None = None, alpha: str = "auto", decoder: str = "default",
+            matte: MatteOptions | None = None, sampling: SampleOptions | None = None,
+            log: Log | None = None) -> dict[str, Any]:
+    """视频 → 抠好的帧：解帧、抠图、抽帧一步做完，发布到新目录 `output_dir`。
+
+    目录里有 frames-raw/（解出的帧）、frames-clean/（抠好的帧和 matte-report.json）、sprite/（抽出的几套帧）、
+    pipeline-meta.json（它的 matte 一块就是抠图报告）和 README.txt。`fps`、`start`、`duration`、`alpha`、
+    `decoder` 是解帧参数（见 extract_frames）；截取了片段时，自动内部去溢色仍按整段视频判断。`matte` 是抠图
+    选项（软边抠图、保护颜色、角色抠图档案等，见 MatteOptions），`sampling` 是抽帧选项。抠图质检不过时
+    `matte.strict` 抛 ValueError、什么也不发布，否则照常发布并记警告。
+
+    返回摘要：`output`、`metadata`、`outputs`（各部分的绝对路径）、`frames`、`matte`（mode、status、key、
+    opaque_key_px、enclosed_key_pockets、flips_per_frame_pair）、`sets`、`key_seconds_per_frame`、`warnings`。
+    """
+    matte = matte or MatteOptions()
+    sampling = sampling or SampleOptions()
+    warn = _Warnings(log)
+    settings, profile = matte_settings(matte, warn=warn)
+    sampling.validate()
+    video = Path(video)
     if not video.is_file():
         raise FileNotFoundError(video)
-    reference = _load_reference(args.reference)
-    final = Path(args.output_dir)
+    reference = _load_reference(matte.reference)
+    final = Path(output_dir)
+    _refuse_existing(final)
     with files.staged_output(final) as stage:
         probe = fa.probe(video)
-        _log(f"extract {video.name}")
-        frames = extract_frames(video, stage / RAW_DIR, fps=args.fps, start=args.start, duration=args.duration,
-                                decoder=args.decoder, alpha=args.alpha)
-        trimmed = bool(args.start) or args.duration is not None
+        if log:
+            log(f"extract {video.name}")
+        frames = extract_frames(video, stage / RAW_DIR, fps=fps, start=start, duration=duration,
+                                decoder=decoder, alpha=alpha)
+        trimmed = bool(start) or duration is not None
         wants_rule = settings.key_mode != "none" and (settings.matte == "soft" or settings.despill_mode == "auto")
         despill_sample = sample_source_frames(video, probe["nb_frames"] or 0) if trimmed and wants_rule else None
-        _log(f"key {len(frames)} frames ({settings.matte} matte)")
+        if log:
+            log(f"key {len(frames)} frames ({settings.matte} matte)")
         started = time.perf_counter()
         report = key_frames(stage / RAW_DIR, stage / CLEAN_DIR, settings, reference=reference, profile=profile,
-                            despill_sample=despill_sample, tool="video2dsprite.py process", log=_log,
-                            workers=args.workers)
+                            despill_sample=despill_sample, tool="video2dsprite.py process", log=log,
+                            workers=matte.workers)
         key_seconds = time.perf_counter() - started
-        _check_matte_gate(report, settings)
-        _log(f"sample counts={counts}")
+        warn.messages.extend(report["warnings"])
+        gate = _check_matte_gate(report, settings)
+        if gate:
+            warn(gate)
+        if log:
+            log(f"sample counts={list(sampling.frame_counts)}")
         meta_sample = sample_and_export(
             clean_dir=stage / CLEAN_DIR,
             out_dir=stage,
-            frame_counts=counts,
-            cell=args.cell_size,
-            body_height=args.body_height,
-            foot_y=args.foot_y,
-            anchor=args.anchor,
-            registration=args.registration,
-            duration=args.playback_duration,
+            frame_counts=sampling.frame_counts,
+            cell=sampling.cell_size,
+            body_height=sampling.body_height,
+            foot_y=sampling.foot_y,
+            anchor=sampling.anchor,
+            registration=sampling.registration,
+            duration=sampling.playback_duration,
+            log=log,
         )
         outputs = {"frames_raw": RAW_DIR, "frames_clean": CLEAN_DIR, "matte_report": f"{CLEAN_DIR}/{MATTE_REPORT}",
                    "sprite": "sprite", "readme": "README.txt"}
@@ -1662,19 +1847,19 @@ def cmd_process(args: argparse.Namespace) -> int:
             "skill": "video2dsprite",
             "platform": "provider-independent offline processor",
             "tool": {"name": "video2dsprite.py process", "version": TOOL_VERSION},
-            "name": args.name,
+            "name": name,
             "video": files.file_ref(video, stage),
-            "probe": {name: probe[name] for name in ("codec", "width", "height", "pix_fmt", "fps_rational",
-                                                     "nb_frames", "duration", "has_alpha", "audio_streams",
-                                                     "attached_pics")},
-            "extract": {"fps": _fps_label(args.fps), "start": args.start, "duration": args.duration,
-                        "alpha": "auto" if args.decoder == "libvpx-vp9" else args.alpha,
+            "probe": {key: probe[key] for key in ("codec", "width", "height", "pix_fmt", "fps_rational",
+                                                  "nb_frames", "duration", "has_alpha", "audio_streams",
+                                                  "attached_pics")},
+            "extract": {"fps": _fps_label(fps), "start": start, "duration": duration,
+                        "alpha": "auto" if decoder == "libvpx-vp9" else alpha,
                         "naming": "frame_000000.png onwards (0-based)"},
             "raw_frames": len(frames),
-            "cell_size": args.cell_size,
-            "body_height": args.body_height,
-            "foot_y": args.foot_y,
-            "anchor": args.anchor,
+            "cell_size": sampling.cell_size,
+            "body_height": sampling.body_height,
+            "foot_y": sampling.foot_y,
+            "anchor": sampling.anchor,
             "matte": {**{key: value for key, value in report.items() if key not in ("inputs", "outputs")},
                       "report_file": outputs["matte_report"]},
             **meta_sample,
@@ -1682,234 +1867,11 @@ def cmd_process(args: argparse.Namespace) -> int:
         }
         files.write_json(stage / PIPELINE_META, meta)
         write_readme(stage, meta)
-    _summary(output=_published(final), metadata=_published(final / PIPELINE_META),
-             outputs={name: _published(final / relative) for name, relative in outputs.items()},
-             frames=len(frames),
-             matte={name: report.get(name) for name in ("mode", "status", "key", "opaque_key_px",
-                                                        "enclosed_key_pockets", "flips_per_frame_pair")},
-             sets=[{"count": s["count"], "gif": s["gif"]} for s in meta_sample["sets"]],
-             key_seconds_per_frame=round(key_seconds / len(frames), 3))
-    return 0
-
-
-def cmd_triage(args: argparse.Namespace) -> int:
-    final = Path(args.output_dir)
-    with files.staged_output(final) as stage:
-        report = triage_clip(Path(args.video), stage, key=args.key or "auto", border_px=args.border_px,
-                             border_min_px=args.border_min_px, log=_log)
-        touching = report["borderTouchFrames"]
-        if touching:
-            message = (f"the subject touches the border in {len(touching)} frame(s) ({_short_list(touching)}): "
-                       "a cropped limb or prop; regenerate the clip if it is inside the action you need, never pad it")
-            if args.strict:
-                raise ValueError(message + "; nothing was published")
-            _log(f"warning: {message}")
-    _summary(output=_published(final), metadata=_published(final / TRIAGE_REPORT),
-             sheet=_published(final / TRIAGE_SHEET) if "overview" in report else None, status=report["status"],
-             size=report["size"], fps=report["fps"], frames=report["frames"], audioStreams=report["audioStreams"],
-             borderTouchFrames=len(touching),
-             keyDistance=report["keyDrift"]["distance"] if "keyDrift" in report else None)
-    return 0
-
-
-def cmd_key_plan(args: argparse.Namespace) -> int:
-    plan = key_plan(Path(args.master), [part.strip() for part in args.candidates.split(",") if part.strip()])
-    if plan["status"] != "ok":
-        message = (f"every candidate key fights the master's colours; {plan['key']} overlaps least "
-                   "(protect or recolour the overlapping design colours)")
-        if args.strict:
-            raise ValueError(message)
-        _log(f"warning: {message}")
-    _summary(**plan)
-    return 0
-
-
-@functools.lru_cache(maxsize=1)
-def engine_module():
-    """The sibling engine_export.py (same skill), loaded once: package and verify are its verbs (D20)."""
-    return importlib.import_module("galley.anim.export")
-
-
-def cmd_package(args: argparse.Namespace) -> int:
-    """engine_export package (D20): every 3.0 flag, the residue gate and its legacy switch; the one-line
-    summary names the output folder and the metadata file (animation.json)."""
-    return engine_module().cmd_package(args)
-
-
-def cmd_verify(args: argparse.Namespace) -> int:
-    """engine_export verify (D20): decode every encoded file of a package against its atlas."""
-    return engine_module().cmd_verify(args)
-
-
-def cmd_doctor(args: argparse.Namespace) -> int:
-    info = fa.ffmpeg_info()
-    functional = info.get("functional", {})
-    _summary(**info, webm=bool(functional.get("vp9_alpha")), packed=bool(functional.get("libx264")), png=True)
-    return 0
-
-
-# --------------------------------------------------------------------------- parser
-
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        description="Video -> dense 2D sprite postprocessor (offline and deterministic; never generates).",
-        epilog="Keying defaults: the soft matte with enclosed-pocket removal, auto despill and alpha "
-               "hysteresis. The cfed170 keyer is --matte binary --despill-mode off. Outputs go to a new "
-               "--output-dir and are published only when the run succeeds.")
-    sub = p.add_subparsers(dest="command", required=True)
-
-    def add_output(sp: argparse.ArgumentParser, what: str) -> None:
-        sp.add_argument("--output-dir", "--out-dir", dest="output_dir", type=Path, required=True,
-                        help=f"new directory for {what}; it must not exist (--out-dir is the old name)")
-
-    def add_common_sample(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--frame-counts", default="8,16,24,48")
-        sp.add_argument("--cell-size", type=int, default=128)
-        sp.add_argument("--body-height", type=int, default=100)
-        sp.add_argument("--foot-y", type=int, default=118)
-        sp.add_argument("--anchor", choices=("feet", "center"), default="feet")
-        sp.add_argument("--registration", choices=("fixed", "legacy-per-frame"), default="fixed")
-        sp.add_argument("--playback-duration", type=float,
-                        help="preview seconds, split into exact per-frame GIF delays; otherwise legacy preview timing")
-
-    def add_trim(sp: argparse.ArgumentParser) -> None:
-        sp.add_argument("--fps", default="0", help="0 = every source frame (passthrough); else a number or N/D")
-        sp.add_argument("--start", type=float, default=0.0, help="trim start in source seconds")
-        sp.add_argument("--duration", type=float, help="trim length in seconds; frames in [start, start+duration)")
-        sp.add_argument("--alpha", choices=fa.ALPHA_MODES, default="auto",
-                        help="auto keeps WebM alpha (decoded with libvpx), on requires it, off drops it")
-        sp.add_argument("--decoder", choices=DECODERS, default="default",
-                        help="old spelling: libvpx-vp9 equals --alpha auto")
-
-    def add_matte(sp: argparse.ArgumentParser) -> None:
-        group = sp.add_argument_group("keying (references/matte.md)")
-        group.add_argument("--matte", choices=MATTES, help="soft (default), dominance or binary (the cfed170 keyer)")
-        group.add_argument("--key", type=_key_argument,
-                           help="auto (default: detect magenta, green or blue on the border ring), magenta, green, "
-                                "blue (estimated per frame) or #rrggbb (used as given)")
-        group.add_argument("--key-mode", choices=KEY_MODES, default="auto",
-                           help="auto keeps frames with native alpha, always keys every frame, magenta is the old "
-                                "spelling of always with the magenta key, none copies frames")
-        group.add_argument("--despill-mode", choices=fm.DESPILL_MODES,
-                           help="auto (default) decides interior despill once per clip; edge, all or off")
-        group.add_argument("--despill-radius", type=int, default=1,
-                           help="edge despill reach in px for the dominance and binary mattes (default 1)")
-        group.add_argument("--pockets", choices=POCKET_MODES, default="auto",
-                           help="remove enclosed key-coloured holes; auto removes them except with --matte binary")
-        group.add_argument("--protect-color", action="append", metavar="HEX",
-                           help="design colour that is never keyed or despilled (repeatable, #rrggbb)")
-        group.add_argument("--protect-tol", type=float, default=0.03, help="OKLab distance for --protect-color")
-        group.add_argument("--erode", type=int, help="shrink the matte by this many px (default 0)")
-        group.add_argument("--unmix", action=argparse.BooleanOptionalAction,
-                           help="soft matte only: un-mix edge luma from the key (default on); --no-unmix takes "
-                                "edge colour from the neighbouring subject only")
-        group.add_argument("--temporal-stability", choices=TEMPORAL_MODES, default="auto",
-                           help="alpha damps matte flicker with an alpha hysteresis, off keys frames alone; auto "
-                                "(default) is alpha for soft and dominance, off for binary")
-        group.add_argument("--local-background", type=int, nargs="?", const=fm.LOCAL_BACKGROUND_RADIUS, default=0,
-                           metavar="PX", help="soft matte against the local backdrop mean (default radius 12 px)")
-        group.add_argument("--matte-profile", type=Path,
-                           help="character profile JSON whose matte block pins mode, key, erode, unmix and despill")
-        group.add_argument("--reference", type=Path,
-                           help="approved master still: joins the auto despill rule and names design colours at risk")
-        group.add_argument("--strict", action="store_true",
-                           help="fail and publish nothing when matte QA finds key residue")
-        group.add_argument("--workers", type=_workers_argument, default=0, metavar="N",
-                           help="threads that decode and matte frames (default 0: min(4, CPUs); 1 = one at a "
-                                "time); the output bytes do not depend on it")
-        group.add_argument("--dist", type=float, help="binary only: flood key distance (default 55)")
-        group.add_argument("--despill", type=float, help="binary only: first-ring despill strength 0..1")
-
-    pt = sub.add_parser("triage", help="report on a raw clip before processing")
-    pt.add_argument("--video", required=True, type=Path)
-    add_output(pt, "raw-triage.json and triage-sheet.png")
-    pt.add_argument("--key", type=_key_argument, help="declared key (default auto)")
-    pt.add_argument("--border-px", type=int, default=1, help="width of the border ring that is checked")
-    pt.add_argument("--border-min-px", type=int, default=BORDER_MIN_PX,
-                    help="subject pixels on the ring that make a frame touch the border")
-    pt.add_argument("--strict", action="store_true",
-                    help="fail and publish nothing when the subject touches the border")
-    pt.set_defaults(func=cmd_triage)
-
-    pkp = sub.add_parser("key-plan", help="recommend the chroma key for a master before generation")
-    pkp.add_argument("--master", required=True, type=Path, help="approved master still (RGBA preferred)")
-    pkp.add_argument("--candidates", default=",".join(KEY_PLAN_CANDIDATES),
-                     help="keys to try in order (default magenta,green,blue; #rrggbb allowed)")
-    pkp.add_argument("--strict", action="store_true", help="exit 1 when every candidate fights the design")
-    pkp.set_defaults(func=cmd_key_plan)
-
-    pe = sub.add_parser("extract", help="ffmpeg extract frames")
-    pe.add_argument("--video", required=True)
-    add_output(pe, "frame_000000.png onwards")
-    add_trim(pe)
-    pe.set_defaults(func=cmd_extract)
-
-    pc = sub.add_parser("clean", help="chroma-key raw frames (frame_*.png or raw_*.png; one frame keys a still)")
-    pc.add_argument("--raw-dir", required=True, help="folder of frame_*.png (extract output) or raw_*.png, in name order")
-    add_output(pc, "clean_0000.png onwards and matte-report.json")
-    add_matte(pc)
-    pc.set_defaults(func=cmd_clean)
-
-    ps = sub.add_parser("sample", help="sample cleaned frames into sprite sets")
-    ps.add_argument("--clean-dir", required=True)
-    add_output(ps, "sprite sets and pipeline-meta.json")
-    add_common_sample(ps)
-    ps.set_defaults(func=cmd_sample)
-
-    pp = sub.add_parser("process", help="extract + clean + sample")
-    pp.add_argument("--video", required=True)
-    add_output(pp, "frames-raw, frames-clean, sprite and pipeline-meta.json")
-    pp.add_argument("--name", default="clip")
-    add_trim(pp)
-    add_matte(pp)
-    add_common_sample(pp)
-    pp.set_defaults(func=cmd_process)
-
-    engine = engine_module()
-    pk = sub.add_parser("package", help="animation.json 3.0 package (engine_export package; same flags)",
-                        description="engine_export.py package: PNG poster and atlas, optional WebM, packed MP4 and "
-                                    "mobile tiers behind the key-residue gate (--allow-key-residue records an "
-                                    "override). --out-dir is the old name of --output-dir.")
-    engine.add_package_arguments(pk)
-    pk.set_defaults(func=cmd_package)
-
-    pv = sub.add_parser("verify", help="decode a package's video files against its atlas (engine_export verify)",
-                        description="engine_export.py verify: decode every encoded file completely, compare it with "
-                                    "the PNG atlas and write verify-qa.json only when every gate passes.")
-    engine.add_verify_arguments(pv)
-    pv.set_defaults(func=cmd_verify)
-
-    pd = sub.add_parser("doctor", help="prove which ffmpeg encoders and decoders really work")
-    pd.set_defaults(func=cmd_doctor)
-
-    return p
-
-
-def _workers_argument(text: str) -> int:
-    try:
-        value = int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"--workers needs a whole number >= 0, got {text!r}") from None
-    if value < 0:
-        raise argparse.ArgumentTypeError(f"--workers needs a whole number >= 0, got {text!r}")
-    return value
-
-
-def _run(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    try:
-        return int(args.func(args))
-    except FileExistsError as exc:
-        target = exc.filename or exc
-        raise FileExistsError(f"{target} already exists; choose a new --output-dir (runs never overwrite)") from None
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Usage errors exit 2 (argparse); refused input and failed gates print ``error: ...`` and exit 1; anything
-    unexpected prints ``error: internal error (...)`` and exits 1 (D26, D27; forge_core.run_cli)."""
-    expected = _cli_legacy.CLI_EXPECTED_ERRORS + (FrameInputError, fa.ForgeAVError, engine_module().PackageError)
-    return _cli_legacy.run_cli(_run, argv, expected=expected)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return {"output": _published(final), "metadata": _published(final / PIPELINE_META),
+            "outputs": {key: _published(final / relative) for key, relative in outputs.items()},
+            "frames": len(frames),
+            "matte": {key: report.get(key) for key in ("mode", "status", "key", "opaque_key_px",
+                                                       "enclosed_key_pockets", "flips_per_frame_pair")},
+            "sets": [{"count": s["count"], "gif": s["gif"]} for s in meta_sample["sets"]],
+            "key_seconds_per_frame": round(key_seconds / len(frames), 3),
+            "warnings": warn.messages}
