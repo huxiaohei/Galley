@@ -42,12 +42,14 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
-from galley.image import raster as forge_core
+from galley.core import files as core_files
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.anim import matte as forge_matte
 from galley.anim import prepare as prep
 
 TOOL_NAME = "register_clip"
-TOOL_VERSION = forge_core.FORGE_PACKAGE_VERSION  # QA envelopes record the package version (D29)
+TOOL_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 REGISTRATION_SCHEMA = "video2dsprite.registration.v1"
 PROFILE_SCHEMA = "video2dsprite.character_profile.v1"
 TAKE_SCHEMA = "video2dsprite.take.v1"
@@ -58,7 +60,7 @@ PALETTE_REPAIR_FILE = "palette-repair.json"
 FITS = ("auto", "stretch", "cover", "contain")
 LOCKS = ("feet", "x", "hip")
 PROFILES = ("actor", "fx")
-THRESHOLD = forge_core.ALPHA_GEOMETRY_THRESHOLD   # subject pixels: alpha > 16 (edge and overflow checks)
+THRESHOLD = raster.ALPHA_GEOMETRY_THRESHOLD   # subject pixels: alpha > 16 (edge and overflow checks)
 CONTOUR = 127   # body measurements compared with the crisp master use the 50% alpha contour,
                 # which resampling blur leaves in place (alpha > 16 grows a resampled body by ~1 px a side)
 
@@ -80,7 +82,7 @@ DEFAULT_MAX_DRIFT = 2.0           # source px
 DEFAULT_MIN_LANDMARK_NCC = 0.6
 DEFAULT_MIN_IDENTITY_NCC = 0.5
 DEFAULT_MAX_EDGE_IMPURE = 0.0005  # share of the border band
-HYGIENE_FLOOR = 4                 # D18: registered frames lose alpha <= 4 (forge_core.alpha_hygiene floor)
+HYGIENE_FLOOR = 4                 # D18: registered frames lose alpha <= 4 (raster.alpha_hygiene floor)
 MATTE_MODES = ("soft", "dominance", "binary")
 
 
@@ -91,10 +93,10 @@ class RegistrationQAError(ValueError):
 # --------------------------------------------------------------------------- small helpers
 
 def _ascii(text: Any) -> str:
-    return forge_core.ascii_text(str(text))
+    return core_files.ascii_text(str(text))
 
 
-_round_half_up = forge_core.round_half_up  # floor(value + 1/2), never banker's rounding (D30)
+_round_half_up = core_files.round_half_up  # floor(value + 1/2), never banker's rounding (D30)
 
 
 def _natural_key(path: Path) -> list:
@@ -113,17 +115,17 @@ def list_frames(directory: str | Path, pattern: str = "*.png") -> list[Path]:
 
 def ref_path(path: str | Path, base: str | Path) -> str:
     """Manifest-relative POSIX path, or just the file name when no relative path exists
-    (another drive): manifests never hold absolute paths (forge_core.manifest_path, D30)."""
-    return forge_core.manifest_path(path, base)
+    (another drive): manifests never hold absolute paths (core_files.manifest_path, D30)."""
+    return core_files.manifest_path(path, base)
 
 
 def _file_ref(path: Path, base: Path, digest: str | None = None) -> dict[str, Any]:
-    """A common fileRef {path, sha256, bytes} (forge_core.file_ref, D30)."""
-    return forge_core.file_ref(path, base, sha256=digest)
+    """A common fileRef {path, sha256, bytes} (core_files.file_ref, D30)."""
+    return core_files.file_ref(path, base, sha256=digest)
 
 
 def _load_pixels(path: Path) -> tuple[np.ndarray, str]:
-    image, info = forge_core.load_rgba(path)
+    image, info = raster.load_rgba(path)
     return np.asarray(image), info["sha256"]
 
 
@@ -241,7 +243,7 @@ def load_job(path: str | Path) -> Job:
     path = Path(path)
     raw = path.read_bytes()
     try:
-        data = forge_core.parse_json(raw)  # UTF-8 with or without a BOM (D28)
+        data = core_files.parse_json(raw)  # UTF-8 with or without a BOM (D28)
     except ValueError:
         raise ValueError(f"{path.name} is not valid JSON") from None
     if not isinstance(data, dict) or data.get("schema") != prep.JOB_SCHEMA:
@@ -287,7 +289,7 @@ def load_job(path: str | Path) -> Job:
     returns = bool(returns) if isinstance(returns, bool) else bool(template and template.returns_to_rest)
     master_path = (path.parent / master["path"]).resolve()
     margin = data.get("margin", prep.DEFAULT_MARGIN)
-    return Job(path=path.resolve(), sha256=forge_core.sha256_bytes(raw), data=data, master_path=master_path,
+    return Job(path=path.resolve(), sha256=core_files.sha256_bytes(raw), data=data, master_path=master_path,
                master_sha256=master["sha256"], master_size=master_size, view_box=view_box,
                source_size=source_size, source_anchor=source_anchor, canvas=canvas, scale=float(scale),
                offset=offset, key=key, key_rgb=prep.key_rgb(key), padding=tuple(padding), action=action,
@@ -311,7 +313,7 @@ def load_master_view(job: Job) -> np.ndarray:
 
 def measure_mode(job: Job) -> str:
     """The anchor measurement used for rest checks (explicit anchors are compared in stance mode)."""
-    return job.anchor_mode if job.anchor_mode in forge_core.ANCHOR_MODES else "stance"
+    return job.anchor_mode if job.anchor_mode in raster.ANCHOR_MODES else "stance"
 
 
 # --------------------------------------------------------------------------- the transform
@@ -379,7 +381,7 @@ _LOCAL_FILTERS = {"box": (Image.Resampling.BOX, 0.5), "lanczos": (Image.Resampli
 def _local_resample_anisotropic(pixels: np.ndarray, scale_xy: Sequence[float], resampler: str,
                                 anchor_src: Sequence[float], anchor_dst: Sequence[float],
                                 out_size: Sequence[int]) -> np.ndarray:
-    """forge_core.resample_rgba's anchor-pinned path with separate x and y scales.
+    """raster.resample_rgba's anchor-pinned path with separate x and y scales.
 
     Needed only for --fit stretch with a provider that changed the aspect ratio
     (handoff section 6 asks to promote it as resample_rgba(scale=(sx, sy))). Same
@@ -423,7 +425,7 @@ def register_frame(pixels: np.ndarray, job: Job, fit: VideoFit, padding: Sequenc
     source = anchor_in_video(job, fit)
     target = (job.source_anchor[0] + padding[0] + shift[0], job.source_anchor[1] + padding[1] + shift[1])
     if scale_x == scale_y:
-        return np.asarray(forge_core.resample_rgba(pixels, scale_x, resampler, anchor_src=source, anchor_dst=target,
+        return np.asarray(raster.resample_rgba(pixels, scale_x, resampler, anchor_src=source, anchor_dst=target,
                                                    out_size=tuple(out_size)))
     return _local_resample_anisotropic(pixels, (scale_x, scale_y), resampler, source, target, out_size)
 
@@ -435,7 +437,7 @@ def place_in_video(view: np.ndarray, job: Job, fit: VideoFit) -> np.ndarray:
     if scale[0] == scale[1]:
         integral = all(float(value).is_integer() for value in (scale[0], *target))
         resampler = "nearest" if job.pixel_art and integral else "lanczos"
-        return np.asarray(forge_core.resample_rgba(view, scale[0], resampler, anchor_src=(0.0, 0.0),
+        return np.asarray(raster.resample_rgba(view, scale[0], resampler, anchor_src=(0.0, 0.0),
                                                    anchor_dst=target, out_size=fit.size))
     return _local_resample_anisotropic(view, scale, "lanczos", (0.0, 0.0), target, fit.size)
 
@@ -463,7 +465,7 @@ def silhouette(alpha: np.ndarray, min_run: int) -> Silhouette | None:
     if box is None:
         return None
     try:
-        ground = forge_core.ground_row(mask, min_run=min_run)
+        ground = raster.ground_row(mask, min_run=min_run)
     except ValueError:
         ground = box[3]
     columns = np.nonzero(mask)[1]
@@ -531,7 +533,7 @@ def identity_mismatches(expected: dict[str, Any], actual: dict[str, Any], scale_
 def _load_document(path: str | Path, schema: str) -> dict[str, Any]:
     path = Path(path)
     try:
-        data = forge_core.read_json(path)  # UTF-8 with or without a BOM (D28)
+        data = core_files.read_json(path)  # UTF-8 with or without a BOM (D28)
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot read {path.name}: {error}") from None
     if not isinstance(data, dict) or data.get("schema") != schema:
@@ -604,7 +606,7 @@ def _contact_sheet(samples: Sequence[np.ndarray], padding: Sequence[int], base_s
     count = min(columns, len(samples))
     sheet = Image.new("RGB", (count * (tile_w + 8) + 8, rows * (tile_h + 8) + 8), (24, 30, 38))
     for index, frame in enumerate(samples):
-        small = (forge_core.resample_rgba(frame, factor, "box", out_size=(tile_w, tile_h)) if factor < 1
+        small = (raster.resample_rgba(frame, factor, "box", out_size=(tile_w, tile_h)) if factor < 1
                  else Image.fromarray(frame))
         cell = Image.new("RGB", (tile_w, tile_h), (58, 66, 76))
         cell.paste(small, (0, 0), small)
@@ -655,7 +657,7 @@ def _plan_apply(args: argparse.Namespace, character: dict[str, Any] | None) -> A
     fit_name = args.fit or inherited.get("fit") or "auto"
     resampler = args.resampler or inherited.get("resampler") or "lanczos"
     min_run = args.ground_min_run or inherited.get("groundMinRun") or DEFAULT_GROUND_MIN_RUN
-    if fit_name not in FITS or resampler not in forge_core.RESAMPLERS:
+    if fit_name not in FITS or resampler not in raster.RESAMPLERS:
         raise ValueError(f"The profile's fit {fit_name!r} or resampler {resampler!r} is unknown")
     fx = args.profile == "fx"
     if fx and args.lock:
@@ -704,7 +706,7 @@ def _rest_pass(plan: ApplyPlan, mode: str, band: int) -> list[dict[str, Any]]:
         sil = silhouette(registered[..., 3], plan.min_run)
         if sil is None:
             continue
-        measures.append({"frame": index, "anchor": forge_core.anchor_from_mask(sil.mask, mode, band_rows=band),
+        measures.append({"frame": index, "anchor": raster.anchor_from_mask(sil.mask, mode, band_rows=band),
                          "ground": sil.ground, "height": sil.height, "area": sil.area, "x": sil.centroid_x,
                          "hip": hip_x(sil.mask, sil.ground, sil.height)})
     return measures
@@ -790,7 +792,7 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("The master has no visible pixels (alpha > 16)")
     band = anchor_band(master_sil.height)
     mode = measure_mode(job)
-    master_anchor = forge_core.anchor_from_mask(master_sil.mask, mode, band_rows=band)
+    master_anchor = raster.anchor_from_mask(master_sil.mask, mode, band_rows=band)
     master_hip = hip_x(master_sil.mask, master_sil.ground, master_sil.height)
     rest_measures = _rest_pass(plan, mode, band)
     locks = args.lock or []
@@ -814,11 +816,11 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
     video_edge, overflow_frames, empty_frames, clipped_locks = [], [], [], []
     needed = [0.0, 0.0, 0.0, 0.0]
     hygiene = {"floor_px": 0, "max_removed_alpha": 0, "frames": []}
-    with forge_core.staged_output(output) as stage:
+    with core_files.staged_output(output) as stage:
         (stage / "frames").mkdir()
         for index, path in enumerate(plan.files):
             pixels, digest = _load_frame(plan, path)
-            source_box = forge_core.subject_bbox(pixels[..., 3])
+            source_box = raster.subject_bbox(pixels[..., 3])
             if source_box is not None and (min(source_box[:2]) == 0 or source_box[2] == plan.fit.size[0]
                                            or source_box[3] == plan.fit.size[1]):
                 video_edge.append(index)
@@ -836,17 +838,17 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
                     needed = [max(need, value) for need, value in zip(needed, over)]
             if plan.fx:
                 registered = _scale_alpha(registered, fade * _fx_time_fade(index, count, args.fade_in_frames, tail))
-            # D18: lanczos resampling (forge_core.resample_rgba) rings just outside edges and unpremultiplying
+            # D18: lanczos resampling (raster.resample_rgba) rings just outside edges and unpremultiplying
             # alpha 1-4 invents saturated, often key-leaning colours; they are invisible but read as key spill.
-            cleaned, floor = forge_core.alpha_hygiene(registered, mode="floor", floor=HYGIENE_FLOOR)
+            cleaned, floor = raster.alpha_hygiene(registered, mode="floor", floor=HYGIENE_FLOOR)
             if floor["floor_px"]:
                 registered = np.asarray(cleaned)
                 hygiene["floor_px"] += floor["floor_px"]
                 hygiene["max_removed_alpha"] = max(hygiene["max_removed_alpha"], floor["max_removed_alpha"])
                 hygiene["frames"].append(index)
             name = f"frames/frame_{index:06d}.png"
-            forge_core.save_png(registered, stage / name)
-            records.append({"file": name, "sha256": forge_core.sha256_file(stage / name),
+            raster.save_png(registered, stage / name)
+            records.append({"file": name, "sha256": core_files.sha256_file(stage / name),
                             "sourceIndex": plan.start + index, "sourceFile": path.name, "sourceSha256": digest,
                             "shift": list(shift), "nativeFootBottom": native})
             if index in contact:
@@ -855,19 +857,19 @@ def cmd_apply(args: argparse.Namespace) -> dict[str, Any]:
                                          clipped_locks, plan.rest_frames, rest_measures, master_anchor, master_sil)
         if failures:
             raise RegistrationQAError("registration QA failed, nothing was written: " + "; ".join(failures))
-        forge_core.save_png(np.asarray(_contact_sheet(samples, padding, job.source_size, plan.out_anchor)),
+        raster.save_png(np.asarray(_contact_sheet(samples, padding, job.source_size, plan.out_anchor)),
                             stage / "review-contact.png")
         document = _registration_document(args, plan, final, records, checks, master_sil, master_hip, master_anchor,
                                           band, rest_measures, targets, contact, character)
         document["hygiene"] = {"mode": "floor", "floor": HYGIENE_FLOOR, "floor_px": hygiene["floor_px"],
                                "max_removed_alpha": hygiene["max_removed_alpha"],
                                "frames_changed": len(hygiene["frames"]),
-                               "method": "forge_core.alpha_hygiene(mode='floor', floor=4) after resampling, locks and "
+                               "method": "raster.alpha_hygiene(mode='floor', floor=4) after resampling, locks and "
                                          "fx fades: pixels with 0 < alpha <= 4 become (0, 0, 0, 0) (D18)"}
         if plan.fx:
             document["fx"] = {"edgeFadePx": fade_px, "fadeRect": fade_rect, "fadeInFrames": args.fade_in_frames,
                               "dissolveTailFrames": tail}
-        forge_core.write_json(stage / REGISTRATION_FILE, document)
+        core_files.write_json(stage / REGISTRATION_FILE, document)
     warnings = [f"{check['id']}: {check['value']}" for check in checks if check["status"] == "warn"]
     for warning in warnings:
         print("warning: " + _ascii(warning), file=sys.stderr)
@@ -944,7 +946,7 @@ def _registration_document(args: argparse.Namespace, plan: ApplyPlan, final: Pat
         "qa": {
             "status": "needs-visual-review",
             "method": "register_clip apply v1: one inverse transform from registration_job.v1 (registration by "
-                      "construction), forge_core.resample_rgba anchor-pinned premultiplied resampling, then the "
+                      "construction), raster.resample_rgba anchor-pinned premultiplied resampling, then the "
                       "alpha hygiene floor (alpha <= 4 cleared, D18); subject = alpha > 16; edge, overflow and "
                       "rest-pose checks on the source and registered alpha",
             "notProven": ["identity, contact and pose quality (look at review-contact.png and the frames)",
@@ -961,7 +963,7 @@ def _registration_document(args: argparse.Namespace, plan: ApplyPlan, final: Pat
         document["displayScale"] = display_scale
     if character:
         document["characterProfile"] = {"path": ref_path(Path(args.character_profile).resolve(), final),
-                                        "sha256": forge_core.sha256_file(args.character_profile),
+                                        "sha256": core_files.sha256_file(args.character_profile),
                                         "id": character.get("id")}
     return document
 
@@ -1055,7 +1057,7 @@ def cmd_profile(args: argparse.Namespace) -> dict[str, Any]:
         clips[doc["clip"]] = {
             "padding": doc["padding"], "sourceSize": doc["sourceSize"], "sourceAnchor": doc["sourceAnchor"],
             "registration": {"path": ref_path(path.resolve(), output.parent.resolve()),
-                             "sha256": forge_core.sha256_file(path)},
+                             "sha256": core_files.sha256_file(path)},
             "jobSha256": doc.get("jobSha256"),
             "nativeFootBottom": (doc.get("rest") or {}).get("nativeFootBottom"),
         }
@@ -1082,7 +1084,7 @@ def cmd_profile(args: argparse.Namespace) -> dict[str, Any]:
     if args.world_scale is not None:
         profile["worldScale"] = args.world_scale
     output.parent.mkdir(parents=True, exist_ok=True)
-    forge_core.write_json(output, profile, no_clobber=True)
+    core_files.write_json(output, profile, no_clobber=True)
     final = output.resolve()
     return {"output": str(final), "metadata": str(final), "id": args.id, "clips": sorted(clips),
             "nativeFootBottomRange": profile["nativeFootBottomRange"]}
@@ -1224,7 +1226,7 @@ def _subject_stats(mask: np.ndarray, band: int) -> dict[str, Any] | None:
     if box is None:
         return None
     return {"area": int(mask.sum()), "box": box,
-            "anchor": forge_core.anchor_from_mask(mask, "stance", band_rows=band)}
+            "anchor": raster.anchor_from_mask(mask, "stance", band_rows=band)}
 
 
 def _take_ids(path: Path) -> set[str]:
@@ -1252,7 +1254,7 @@ def cmd_qc(args: argparse.Namespace) -> dict[str, Any]:
             from galley.anim import video as forge_av  # optional: needs ffmpeg
             fps = _fps_value(forge_av.probe(args.video)["fps_rational"])
             files = forge_av.extract_frames(args.video, Path(scratch) / "frames", alpha="off")
-            source = {"kind": "video", "name": Path(args.video).name, "sha256": forge_core.sha256_file(args.video)}
+            source = {"kind": "video", "name": Path(args.video).name, "sha256": core_files.sha256_file(args.video)}
         else:
             files = list_frames(args.frames, args.pattern)
             fps = args.fps
@@ -1613,7 +1615,7 @@ def cmd_palette_repair(args: argparse.Namespace) -> dict[str, Any]:
         master = load_master_view(job)
         palette_source = job.master_path
     else:
-        image, _info = forge_core.load_rgba(args.master)
+        image, _info = raster.load_rgba(args.master)
         master = np.asarray(image)
         palette_source = Path(args.master)
     palette = build_palette(master, args.palette_box, args.hue, args.min_saturation, args.min_value, args.palette_size)
@@ -1629,7 +1631,7 @@ def cmd_palette_repair(args: argparse.Namespace) -> dict[str, Any]:
     union = np.zeros((height, width), bool)
     rows, inputs, outputs = [], [], []
     worst = 0.0
-    with forge_core.staged_output(output) as stage:
+    with core_files.staged_output(output) as stage:
         frames_dir = stage / "frames"
         frames_dir.mkdir()
         for path in files:
@@ -1651,13 +1653,13 @@ def cmd_palette_repair(args: argparse.Namespace) -> dict[str, Any]:
             if not np.array_equal(repaired[..., 3], pixels[..., 3]):
                 raise RegistrationQAError("palette-repair changed alpha; nothing was written")
             union |= selected
-            forge_core.save_png(repaired, frames_dir / path.name)
-            after = forge_core.sha256_file(frames_dir / path.name)
+            raster.save_png(repaired, frames_dir / path.name)
+            after = core_files.sha256_file(frames_dir / path.name)
             rows.append({"file": f"frames/{path.name}", "changedPx": int(selected.sum()), "regionVisiblePx": visible,
                          "beforeSha256": digest, "afterSha256": after})
             inputs.append({"path": ref_path(path, final), "sha256": digest})
             outputs.append({"path": f"frames/{path.name}", "sha256": after})
-        forge_core.save_png((union * 255).astype(np.uint8), stage / "changed-mask.png")
+        raster.save_png((union * 255).astype(np.uint8), stage / "changed-mask.png")
         total = sum(row["changedPx"] for row in rows)
         report = {
             "schema": PALETTE_REPAIR_SCHEMA,
@@ -1679,7 +1681,7 @@ def cmd_palette_repair(args: argparse.Namespace) -> dict[str, Any]:
             "rule": {"hueRange": list(args.hue), "minSaturation": args.min_saturation, "minValue": args.min_value,
                      "minAlpha": args.min_alpha},
             "regions": [list(box) for box in args.region],
-            "paletteSource": {"path": ref_path(palette_source, final), "sha256": forge_core.sha256_file(palette_source),
+            "paletteSource": {"path": ref_path(palette_source, final), "sha256": core_files.sha256_file(palette_source),
                               "box": None if args.palette_box is None else list(args.palette_box)},
             "palette": ["#" + "".join(f"{int(v):02x}" for v in colour) for colour in palette],
             "frames": rows,
@@ -1687,7 +1689,7 @@ def cmd_palette_repair(args: argparse.Namespace) -> dict[str, Any]:
             "alphaUnchanged": True,
             "changedMask": "changed-mask.png",
         }
-        forge_core.write_json(stage / PALETTE_REPAIR_FILE, report)
+        core_files.write_json(stage / PALETTE_REPAIR_FILE, report)
     return {"output": str(final), "metadata": str(final / PALETTE_REPAIR_FILE), "frames": len(rows),
             "totalChangedPx": total, "palette": len(palette)}
 
@@ -1728,7 +1730,7 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--action-padding", type=prep.parse_padding,
                     help="L,T,R,B source px; grows the canvas and shifts the anchor (default: the job's padding)")
     pa.add_argument("--fit", choices=FITS, help="provider canvas to video: auto (default), stretch, cover, contain")
-    pa.add_argument("--resampler", choices=forge_core.RESAMPLERS,
+    pa.add_argument("--resampler", choices=raster.RESAMPLERS,
                     help="lanczos (default; box for 2x+ reductions), box, or nearest (exact 1/N pixel art only)")
     pa.add_argument("--lock", type=parse_locks, help="feet, x or hip (comma list): whole-pixel shifts to the master")
     pa.add_argument("--lock-max", type=_non_negative_int, help="largest lock shift in output px (default unlimited)")
@@ -1852,10 +1854,10 @@ def _run(argv: Sequence[str] | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """Usage errors exit 2; refused input, failed registration QA, a failed profile validation and a take
     rejected under --strict exit 1 with ``error: ...``; anything unexpected prints ``error: internal error
-    (...)`` (D26, D27; forge_core.run_cli). qc is an append-only verdict log, not a verify tool: a rejected
+    (...)`` (D26, D27; _cli_legacy.run_cli). qc is an append-only verdict log, not a verify tool: a rejected
     take is recorded and exits 0 unless --strict."""
     from galley.anim import video as forge_av  # qc --video decodes with ffmpeg: its errors are refused input, not internal errors
-    return forge_core.run_cli(_run, argv, expected=forge_core.CLI_EXPECTED_ERRORS + (forge_av.ForgeAVError,))
+    return _cli_legacy.run_cli(_run, argv, expected=_cli_legacy.CLI_EXPECTED_ERRORS + (forge_av.ForgeAVError,))
 
 
 if __name__ == "__main__":

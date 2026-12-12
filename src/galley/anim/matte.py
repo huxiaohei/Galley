@@ -47,9 +47,9 @@ import numpy as np
 from PIL import Image
 
 _HERE = str(Path(__file__).resolve().parent)
-from galley.image import raster as forge_core
+from galley.image import raster
 
-_CORE_API = str(getattr(forge_core, "FORGE_CORE_API_VERSION", "")).split(".")
+_CORE_API = str(raster.UPSTREAM_CORE_API).split(".")
 if _CORE_API[0] != "1" or len(_CORE_API) < 2 or not _CORE_API[1].isdigit() or int(_CORE_API[1]) < 1:
     raise ImportError("forge_matte needs forge_core API version 1.1 or a later 1.x next to it; "
                       "run tools/vendor_sync.py --write.")
@@ -243,8 +243,8 @@ def _grow(mask: np.ndarray) -> np.ndarray:
     return result
 
 
-# Distances and dilations: forge_core.distance_to(mask, cap) (Chebyshev, capped at cap + 1, uint8 here) and
-# forge_core.dilate_square(mask, radius) (clipped windows, Pillow MaxFilter(2r+1) on a mask), promoted from
+# Distances and dilations: raster.distance_to(mask, cap) (Chebyshev, capped at cap + 1, uint8 here) and
+# raster.dilate_square(mask, radius) (clipped windows, Pillow MaxFilter(2r+1) on a mask), promoted from
 # this module's former _distance_to and _dilate with identical results (D30).
 
 
@@ -297,7 +297,7 @@ def _disk(radius: int) -> np.ndarray:
 
 def _border_connected(mask: np.ndarray, connectivity: int) -> np.ndarray:
     """True pixels whose ``connectivity``-connected component touches the canvas edge."""
-    labels, count = forge_core.label_components(mask, connectivity)
+    labels, count = raster.label_components(mask, connectivity)
     touching = np.zeros(count + 1, bool)
     if count:
         for edge in (labels[0], labels[-1], labels[:, 0], labels[:, -1]):
@@ -412,7 +412,7 @@ def estimate_key(rgb: Any, declared: Any = "magenta", ring: int = 8) -> tuple[np
 
 def _material_share(rgb: np.ndarray, subject: np.ndarray, model: _KeyModel, min_excess: float) -> float:
     """Share of deep-interior subject pixels (more than 6 px from non-subject) with dominance >= min_excess."""
-    deep = subject & (forge_core.distance_to(~subject, 6) > 6)
+    deep = subject & (raster.distance_to(~subject, 6) > 6)
     if not deep.any():
         return 0.0
     return float((_dominance(rgb, model)[deep] >= min_excess).mean())
@@ -491,7 +491,7 @@ def _subject_pixels(master: np.ndarray, alpha: np.ndarray | None) -> np.ndarray:
     backdrop = np.median(samples, axis=0)
     if np.mean(np.sqrt(((samples - backdrop) ** 2).sum(-1)) <= KEY_TOLERANCE) >= 0.5:
         near = np.sqrt(((master.astype(np.float32) - backdrop) ** 2).sum(-1)) <= KEY_TOLERANCE
-        inside = forge_core.distance_to(near, 2) > 2
+        inside = raster.distance_to(near, 2) > 2
         if inside.any():
             return master[inside]
     return master.reshape(-1, 3)
@@ -715,7 +715,7 @@ def soft_matte(rgb: Any, params: KeyParams = KeyParams(), key: Any = None, *,
         bg = (dW <= p.t_bg) | ((m_C >= p.keylike * _dominance(local, model)) & (dW < p.t_fg))
     if guard is not None:
         bg &= ~guard
-    dist = forge_core.distance_to(bg, max(p.r_c, p.r_a + p.radius))
+    dist = raster.distance_to(bg, max(p.r_c, p.r_a + p.radius))
     zone_a = (~bg) & ((dist <= p.r_a) | (dW < p.t_fg))
     if guard is not None:
         zone_a &= ~guard
@@ -855,7 +855,7 @@ def _float32_sums_exact(colour: np.ndarray, content: np.ndarray, model: _KeyMode
         return True  # a crop never holds more content than the sheet
     positive = np.zeros(content.shape, np.int16)
     positive[content] = dominance
-    deep_bound = content & ~forge_core.dilate_square(~content, params.r_c)
+    deep_bound = content & ~raster.dilate_square(~content, params.r_c)
     if (int(positive[deep_bound].sum(dtype=np.int64)) > _FLOAT32_EXACT_SUM
             or np.count_nonzero(deep_bound) > _FLOAT32_EXACT_SUM):
         return False
@@ -902,7 +902,7 @@ def soft_matte_regions(rgb: Any, params: KeyParams = KeyParams(), key: Any = Non
     tile_mask = padded.reshape(tiles_y, tile, tiles_x, tile).any(axis=(1, 3))
     if not tile_mask.any():
         return np.zeros((height, width, 4), np.uint8)
-    labels, count = forge_core.label_components(tile_mask, 8)
+    labels, count = raster.label_components(tile_mask, 8)
     if count > _REGION_MAX_GROUPS:
         return soft_matte(pixels, p, K)
     groups = []
@@ -974,7 +974,7 @@ def _key_pockets(rgba: np.ndarray, key_rgb: np.ndarray, min_area: int, max_dist:
     visible = rgba[..., 3] > 0
     distance = np.sqrt(((rgba[..., :3].astype(np.float32) - key_rgb) ** 2).sum(-1))
     loose = visible & (distance <= 2 * max_dist)
-    labels, count = forge_core.label_components(loose, 8)
+    labels, count = raster.label_components(loose, 8)
     if count == 0:
         return np.zeros(visible.shape, bool), 0
     seeds = np.bincount(labels[visible & (distance <= max_dist)], minlength=count + 1)
@@ -1040,7 +1040,7 @@ def despill(rgba: Any, mode: str = "edge", radius: int = 1, margin: int = 12, pr
         transparent = alpha == 0
         if radius == 0 or not transparent.any():
             return pixels, report
-        region = forge_core.dilate_square(transparent, int(radius)) & (alpha > 0)
+        region = raster.dilate_square(transparent, int(radius)) & (alpha > 0)
     else:
         region = alpha > 0
     channels = pixels[..., :3].astype(np.int16)
@@ -1388,8 +1388,8 @@ def key_still(rgba: Any, quality: str = "auto", key: Any = "auto", resampler_hin
     """
     if quality not in KEY_QUALITIES:
         raise ValueError(f"Unknown key quality {quality!r}; use one of {', '.join(KEY_QUALITIES)}.")
-    if resampler_hint not in forge_core.RESAMPLERS:
-        raise ValueError(f"Unknown resampler {resampler_hint!r}; use one of {', '.join(forge_core.RESAMPLERS)}.")
+    if resampler_hint not in raster.RESAMPLERS:
+        raise ValueError(f"Unknown resampler {resampler_hint!r}; use one of {', '.join(raster.RESAMPLERS)}.")
     pixels = _rgba(rgba)
     resolved = quality if quality != "auto" else ("hard" if resampler_hint == "nearest" else "soft")
     named = isinstance(key, str) and key.strip().lower() in (*DECLARED_KEYS, "auto")

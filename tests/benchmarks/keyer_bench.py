@@ -37,6 +37,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from galley.image import raster
+
 ROOT = Path(__file__).resolve().parents[2]
 METHODS = ("legacy", "soft", "soft+hysteresis", "soft-local", "dominance")
 DEF_BG, DEF_FG, BAND_R, REF_R = 24.0, 180.0, 4, 6
@@ -221,7 +223,7 @@ def run_bench(clip: Path, window: range, reference: Path | None = None,
             seconds[method] = seconds["soft"] + (time.perf_counter() - start) / len(window)
     summary = {}
     for method in methods:
-        rows = [frame_metrics(raws[index], rgba, fm.forge_core) for index, rgba in zip(window, outputs[method])]
+        rows = [frame_metrics(raws[index], rgba, raster) for index, rgba in zip(window, outputs[method])]
         alphas = [rgba[..., 3].astype(np.float32) / 255.0 for rgba in outputs[method]]
         flips = [pair_flips(raws[a], raws[b], alphas[k], alphas[k + 1])
                  for k, (a, b) in enumerate(zip(window, window[1:]))]

@@ -20,8 +20,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_testutils import (SKILLS_DIR, assert_cli_help, assert_valid_contract, load_script, require_ffmpeg,
+from tests.forge_testutils import (SKILLS_DIR, assert_cli_help, assert_valid_contract, load_script, require_ffmpeg,
                              run_cli, script_path)
+from galley.image import raster
 
 E = load_script("video2dsprite", "engine_export")
 AV = load_script("video2dsprite", "forge_av")
@@ -1035,7 +1036,7 @@ def test_canonical_chain(tmp_path):
     job = read(tmp_path / "jobs" / "hero-run" / "registration_job.json")
     frames = []
     for t in range(64):
-        placed = np.asarray(E.forge_core.resample_rgba(_runner(t), job["referenceScale"], "lanczos",
+        placed = np.asarray(raster.resample_rgba(_runner(t), job["referenceScale"], "lanczos",
                                                         anchor_src=(0.0, 0.0), anchor_dst=tuple(job["referenceOffset"]),
                                                         out_size=tuple(job["referenceCanvas"])))
         alpha = placed[..., 3:].astype(np.float64) / 255

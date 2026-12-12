@@ -13,9 +13,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw
 
-from forge_testutils import assert_cli_help, assert_valid_contract
+from tests.forge_testutils import assert_cli_help, assert_valid_contract
 
 from galley.anim import review as R
+from galley.core import files
 
 
 def make_frames(directory, count=12):
@@ -150,7 +151,7 @@ class ReviewTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertFalse([value for value in absolute if value in text], path.name)
             off_drive = lambda path, base: Path(path).resolve().as_posix()  # what portable_path gives across drives
-            with mock.patch.object(R.forge_core, "portable_path", off_drive):
+            with mock.patch.object(files, "portable_path", off_drive):
                 report = R.review(root / "src", root / "review-2", 24, 3, 5, 96)
                 cut = R.cut(root / "src", root / "cut-2", 2, 6, 24)
             self.assertEqual((report["sourceDirectory"], cut["sourceDirectory"]), ("src", "src"))

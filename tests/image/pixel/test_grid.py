@@ -8,9 +8,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from forge_pixel_fixtures import (COLOURS, HEAD_ROWS, KEY, LINE, fake_picture, lattice_picture, on_canvas, toy_sprite, video_frame,
+from tests.forge_pixel_fixtures import (COLOURS, HEAD_ROWS, KEY, LINE, fake_picture, lattice_picture, on_canvas, toy_sprite, video_frame,
                                   with_arm, with_blade)
-from forge_testutils import load_shared
+from tests.forge_testutils import load_shared
 
 pg = load_shared("forge_pixelgrid")
 

@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_testutils import (assert_cli_help, assert_valid_contract, load_script, require_ffmpeg, run_cli,
+from tests.forge_testutils import (assert_cli_help, assert_valid_contract, load_script, require_ffmpeg, run_cli,
                              script_path)
 
 V = load_script("video2dsprite", "video2dsprite")

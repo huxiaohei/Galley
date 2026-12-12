@@ -6,6 +6,9 @@ paint of it (squares that are not all the same size, soft cell edges, a flat key
 from __future__ import annotations
 
 import numpy as np
+import numpy.typing as npt
+
+type RGBA = npt.NDArray[np.uint8]
 
 KEY = (255, 0, 255)
 LINE = (24, 16, 12)
@@ -13,7 +16,7 @@ COLOURS = ((226, 178, 132), (118, 62, 40), (200, 44, 52), (44, 92, 188), (238, 2
 HEAD_ROWS = 9             # of the default 16 x 24 sprite
 
 
-def toy_sprite(width: int = 16, height: int = 24) -> np.ndarray:
+def toy_sprite(width: int = 16, height: int = 24) -> RGBA:
     """A figure with a head, a body and two legs that fills ``width`` x ``height``: a closed outline in LINE and
     six flat colours in small clusters."""
     y, x = np.mgrid[0:height, 0:width]
@@ -30,7 +33,8 @@ def toy_sprite(width: int = 16, height: int = 24) -> np.ndarray:
     sprite[figure & ~inner, :3] = LINE
     sprite[figure, 3] = 255
     rows, cols = np.where(figure)
-    assert (cols.min(), cols.max(), rows.min(), rows.max()) == (0, width - 1, 0, height - 1), "the figure fills the sprite"
+    assert (cols.min(), cols.max(), rows.min(), rows.max()) == (0, width - 1, 0, height - 1), \
+        "the figure fills the sprite"
     return sprite
 
 
@@ -39,8 +43,8 @@ def cell_sizes(count: int, base: int, spread: int) -> list[int]:
     return [base + ((i * 7) % (2 * spread + 1)) - spread for i in range(count)] if spread else [base] * count
 
 
-def fake_picture(sprite: np.ndarray, base: int = 22, spread: int = 2, margin: int = 60, soften: bool = True,
-                 tall: int | None = None) -> np.ndarray:
+def fake_picture(sprite: RGBA, base: int = 22, spread: int = 2, margin: int = 60, soften: bool = True,
+                 tall: int | None = None) -> RGBA:
     """The picture an image model paints of ``sprite``: RGB uint8 on the key colour. Its blocks are about ``base`` px
     wide and ``tall`` px high (``base`` when not given: square blocks)."""
     widths, heights = cell_sizes(sprite.shape[1], base, spread), cell_sizes(sprite.shape[0], tall or base, spread)
@@ -53,18 +57,22 @@ def fake_picture(sprite: np.ndarray, base: int = 22, spread: int = 2, margin: in
                 picture[ys[row]:ys[row + 1], xs[col]:xs[col + 1]] = sprite[row, col, :3]
     if soften:                                        # soft cell edges: a 3 x 3 box
         padded = np.pad(picture, ((1, 1), (1, 1), (0, 0)), mode="edge")
-        picture = sum(padded[dy:dy + picture.shape[0], dx:dx + picture.shape[1]] for dy in range(3) for dx in range(3)) / 9.0
+        total = np.zeros_like(picture)
+        for dy in range(3):
+            for dx in range(3):
+                total += padded[dy:dy + picture.shape[0], dx:dx + picture.shape[1]]
+        picture = total / 9.0
     return np.clip(picture + 0.5, 0, 255).astype(np.uint8)
 
 
-def on_canvas(sprite: np.ndarray, size: tuple[int, int], at: tuple[int, int]) -> np.ndarray:
+def on_canvas(sprite: RGBA, size: tuple[int, int], at: tuple[int, int]) -> RGBA:
     """``sprite`` on a transparent canvas of ``size`` (cols, rows) with its corner at ``at`` (x, y)."""
     canvas = np.zeros((size[1], size[0], 4), dtype=np.uint8)
     canvas[at[1]:at[1] + sprite.shape[0], at[0]:at[0] + sprite.shape[1]] = sprite
     return canvas
 
 
-def with_arm(canvas: np.ndarray, at: tuple[int, int]) -> np.ndarray:
+def with_arm(canvas: RGBA, at: tuple[int, int]) -> RGBA:
     """A small outlined block (an arm held out) with its corner at ``at`` (x, y): the outline stays closed."""
     out = canvas.copy()
     x, y = at
@@ -73,7 +81,8 @@ def with_arm(canvas: np.ndarray, at: tuple[int, int]) -> np.ndarray:
     return out
 
 
-def video_frame(cells: np.ndarray, scale: int, corner: tuple[int, int], size: tuple[int, int], key=KEY) -> np.ndarray:
+def video_frame(cells: RGBA, scale: int, corner: tuple[int, int], size: tuple[int, int],
+                key: tuple[int, int, int] = KEY) -> RGBA:
     """A 1x RGBA picture enlarged by ``scale`` with its corner at ``corner`` on an opaque ``size`` (w, h) frame."""
     frame = np.empty((size[1], size[0], 4), dtype=np.uint8)
     frame[...] = (*key, 255)
@@ -84,7 +93,7 @@ def video_frame(cells: np.ndarray, scale: int, corner: tuple[int, int], size: tu
     return frame
 
 
-def with_blade(sprite: np.ndarray, reach: int = 8) -> np.ndarray:
+def with_blade(sprite: RGBA, reach: int = 8) -> RGBA:
     """``sprite`` on a canvas ``reach`` cells wider on the left, holding a blade two cells wide that runs from its
     side down to the ground, away from the feet: the sprite's own cells are at x + ``reach``."""
     height, width = sprite.shape[:2]
@@ -95,8 +104,8 @@ def with_blade(sprite: np.ndarray, reach: int = 8) -> np.ndarray:
     return out
 
 
-def lattice_picture(cells: np.ndarray, cell: int, size: tuple[int, int], key=KEY, shift: tuple[int, int] = (0, 0),
-                    soften: bool = True) -> np.ndarray:
+def lattice_picture(cells: RGBA, cell: int, size: tuple[int, int], key: tuple[int, int, int] = KEY,
+                    shift: tuple[int, int] = (0, 0), soften: bool = True) -> RGBA:
     """The picture an image model gives back for "reproduce the attached image": ``cells`` (RGBA, one a sprite
     pixel, the whole lattice of a reference) at ``cell`` px on an RGB picture of ``size`` (w, h), moved by ``shift``
     px, with soft cell edges."""
@@ -105,15 +114,20 @@ def lattice_picture(cells: np.ndarray, cell: int, size: tuple[int, int], key=KEY
     moved[...] = key
     dx, dy = shift
     h, w = frame.shape[:2]
-    moved[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)] = frame[max(0, -dy):h - max(0, dy), max(0, -dx):w - max(0, dx)]
+    moved[max(0, dy):h + min(0, dy), max(0, dx):w + min(0, dx)] = \
+        frame[max(0, -dy):h - max(0, dy), max(0, -dx):w - max(0, dx)]
     if soften:
         padded = np.pad(moved, ((1, 1), (1, 1), (0, 0)), mode="edge")
-        moved = sum(padded[y:y + h, x:x + w] for y in range(3) for x in range(3)) / 9.0
+        total = np.zeros_like(moved)
+        for y in range(3):
+            for x in range(3):
+                total += padded[y:y + h, x:x + w]
+        moved = total / 9.0
     return np.clip(moved + 0.5, 0, 255).astype(np.uint8)
 
 
 def walk_frames(steps: int = 6, pairs: int = 4, still: int = 4, facing: str = "right", twice: bool = False,
-                pole: bool = False) -> tuple[list, np.ndarray, tuple[int, int]]:
+                pole: bool = False) -> tuple[list[RGBA], RGBA, tuple[int, int]]:
     """A walk in place as a clip gives it, on a canvas with room around the sprite: the toy sprite's head and body
     stand still above two feet. Each foot stands on the ground for ``steps`` frames and travels back one cell a
     frame, then is carried forward, lifted out of the ground rows, and is put down in front. With ``pole`` a
@@ -127,10 +141,10 @@ def walk_frames(steps: int = 6, pairs: int = 4, still: int = 4, facing: str = "r
     foot[...] = (*LINE, 255)
     foot[1, 1:3] = (*COLOURS[1], 255)
 
-    def frame(first: int | None, second: int | None) -> np.ndarray:
+    def frame(first: int | None, second: int | None) -> RGBA:
         """The body and a foot at each given offset from the middle (None: that foot is in the air, lifted)."""
         canvas = on_canvas(body, size, at)
-        for offset, lifted in ((first, False), (second, False)):
+        for offset, _lifted in ((first, False), (second, False)):
             if offset is not None:
                 x = at[0] + 6 + offset
                 canvas[at[1] + 21:at[1] + 24, x:x + 4] = foot
@@ -144,7 +158,8 @@ def walk_frames(steps: int = 6, pairs: int = 4, still: int = 4, facing: str = "r
     for n in range(2 * pairs * steps):
         phase = n % steps
         standing = 3 - phase                                  # the standing foot: from +3 back, one cell a frame
-        moving.append(frame(standing, None) if phase else frame(standing, -3))    # the other foot leaves the ground at a footfall
+        # the other foot leaves the ground at a footfall
+        moving.append(frame(standing, None) if phase else frame(standing, -3))
     frames = [rest] * still + moving + [rest] * still
     if facing == "left":
         frames = [np.ascontiguousarray(f[:, ::-1]) for f in frames]

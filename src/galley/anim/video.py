@@ -21,9 +21,9 @@ replacement. Failures raise ForgeAVError (a RuntimeError) carrying an ASCII
 tail of ffmpeg's stderr. Encoders write deterministic bytes, never replace an
 existing file and never leave a partial one behind. Requires ffmpeg 5.1+.
 
-Frame files are read with forge_core.load_rgba (16-bit, indexed and LA PNGs
+Frame files are read with raster.load_rgba (16-bit, indexed and LA PNGs
 are converted correctly; animated files are refused) and finished encodes
-are published with forge_core.publish_file_no_replace (D30): forge_core is
+are published with files.publish_file_no_replace (D30): forge_core is
 vendored next to this file in every skill that ships it.
 
 Canonical source: shared/forge_av.py. Skills vendor byte-identical copies
@@ -54,9 +54,10 @@ import numpy as np
 from PIL import Image
 
 _HERE = str(Path(__file__).resolve().parent)
-from galley.image import raster as forge_core
+from galley.core import files
+from galley.image import raster
 
-if str(getattr(forge_core, "FORGE_CORE_API_VERSION", "")).split(".")[0] != "1":
+if str(raster.UPSTREAM_CORE_API).split(".")[0] != "1":
     raise ImportError("forge_av needs forge_core API version 1.x next to it; run tools/vendor_sync.py --write.")
 
 FORGE_AV_API_VERSION = "1"
@@ -587,7 +588,7 @@ def encode_vp9_alpha(frames_or_dir, out, fps_rational, crf: int = 28, *, keyint=
 
     ``frames_or_dir``: a directory of PNG frames (natural sort) or a sequence
     of (H, W, 3|4) uint8 arrays, PIL images or image paths, all one size;
-    resize beforehand (forge_core.resample_rgba). Transparent colour is edge
+    resize beforehand (raster.resample_rgba). Transparent colour is edge
     bled (see EDGE_BLEED_PX). Output is yuva420p tagged BT.709 limited range;
     decode it with libvpx-vp9 (decode_rgba does). ``keyint`` must divide the
     frame count so keyframes land on the loop wrap. Rates above ``max_fps``
@@ -723,7 +724,7 @@ def _encode_file(out, muxer: str, argv: list[str], chunks: Iterable[bytes], fram
         if keyint and keyframes != list(range(0, frames, keyint)):
             raise ForgeAVError(f"keyframes at {keyframes} do not follow keyint {keyint}")
         try:
-            forge_core.publish_file_no_replace(partial, target)  # fsynced copy, hard-linked into place
+            files.publish_file_no_replace(partial, target)  # fsynced copy, hard-linked into place
         except FileExistsError:
             raise FileExistsError(f"{target} appeared during encoding; refusing to replace it") from None
     finally:
@@ -818,12 +819,12 @@ def _frame_sources(frames) -> list:
 def _load_frame(item) -> np.ndarray:
     """One frame as a C-contiguous (H, W, 4) uint8 array; RGB input is opaque.
 
-    A path goes through forge_core.load_rgba, so 16-bit grey keeps its high
+    A path goes through raster.load_rgba, so 16-bit grey keeps its high
     byte instead of clipping to white, palette and LA files get their alpha,
     and an animated file is refused (ValueError).
     """
     if isinstance(item, (str, os.PathLike)):
-        array = np.asarray(forge_core.load_rgba(item)[0])
+        array = np.asarray(raster.load_rgba(item)[0])
     elif isinstance(item, Image.Image):
         array = np.asarray(item.convert("RGBA"))
     else:

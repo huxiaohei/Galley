@@ -1,199 +1,46 @@
-"""Tests for shared/forge_core.py (module A1-forge-core).
+"""image/raster.py：读写图片、连通块、透明度清理、对位点和格子、重采样、帧时长和接缝。
 
-Audit finding and repro ids (2026-10-05) are named in the docstrings. All
-fixtures are synthetic except the fox sheet, which is used only when A0's
-provenance-tracked copy exists.
+上游测试：agent-sprite-forge 0.7.0 的 tests/test_forge_core.py（像素的那一半；文件工具的测试在
+tests/core/test_files.py）。docstring 里的 S16、MAP-19、DOC-04 之类是上游的审计和复现编号。除了狐狸序列图
+（只在 tests/fixtures/anim/real 里有登记过的副本时才用），所有输入都是合成的。
 """
 from __future__ import annotations
 
-import errno
 import functools
 import hashlib
-import importlib.util
-import json
 import math
-import os
 import struct
-import subprocess
-import sys
 import time
 import zlib
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from PIL import Image
 
+from galley.image import raster as fc
 
 ROOT = Path(__file__).resolve().parents[2]
-CANONICAL = ROOT / "shared" / "forge_core.py"
-VENDORED_SKILLS = ("generate2dsprite", "generate2dmap", "video2dsprite", "codeart2d")
 FOX_FIXTURE = ROOT / "tests" / "fixtures" / "anim" / "real" / "raw-fox-run-v1.png"
 
-
-
-
-from galley.image import raster as fc
+type UInt8Array = npt.NDArray[np.uint8]
+type BoolArray = npt.NDArray[np.bool_]
+type LoadCase = tuple[UInt8Array, str | None, int, str]
 
 
 @pytest.fixture(params=["scipy", "numpy"])
-def backend(request, monkeypatch):
+def backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
     """Run a test once with scipy.ndimage and once with the forced numpy fallback."""
     if request.param == "numpy":
         monkeypatch.setenv("FORGE_CORE_NO_SCIPY", "1")
     else:
         pytest.importorskip("scipy")
         monkeypatch.delenv("FORGE_CORE_NO_SCIPY", raising=False)
-    return request.param
-
-
-# --------------------------------------------------------------------------- A1-T1 publishing
-
-def _make_tree(stage: Path) -> None:
-    (stage / "frames").mkdir()
-    (stage / "frames" / "f0.png").write_bytes(b"frame-0")
-    (stage / "pipeline-meta.json").write_text('{"ok": true}\n', encoding="utf-8")
-
-
-def _snapshot(directory: Path) -> list[tuple[str, bytes | None]]:
-    return sorted((path.relative_to(directory).as_posix(), path.read_bytes() if path.is_file() else None)
-                  for path in directory.rglob("*"))
-
-
-def _unsupported(code: int):
-    def rename(source, target):
-        raise OSError(code, os.strerror(code), str(target))
-    return rename
-
-
-@pytest.mark.parametrize("code", [errno.EINVAL, errno.ENOTSUP, errno.ENOSYS])
-def test_publish_falls_back_on_einval(tmp_path, monkeypatch, code):
-    """F-03: WSL drvfs rejects renameat2(RENAME_NOREPLACE) with EINVAL; publish must still succeed."""
-    stage = tmp_path / ".out.stage-test"
-    stage.mkdir()
-    _make_tree(stage)
-    expected = _snapshot(stage)
-    monkeypatch.setattr(fc, "_rename_noreplace", _unsupported(code))
-    final = tmp_path / "out"
-    fc.publish_directory_no_replace(stage, final)
-    assert _snapshot(final) == expected
-    assert not stage.exists()
-
-
-def test_publish_propagates_other_rename_errors(tmp_path, monkeypatch):
-    stage = tmp_path / ".out.stage-test"
-    stage.mkdir()
-    _make_tree(stage)
-    expected = _snapshot(stage)
-    monkeypatch.setattr(fc, "_rename_noreplace", _unsupported(errno.EACCES))
-    with pytest.raises(PermissionError):
-        fc.publish_directory_no_replace(stage, tmp_path / "out")
-    assert _snapshot(stage) == expected and not (tmp_path / "out").exists()
-
-
-def test_publish_refuses_existing_and_racing_empty_dir(tmp_path, monkeypatch):
-    """F-03: an existing output, even an empty directory created by a racing process, is never replaced."""
-    stage = tmp_path / ".out.stage-test"
-    stage.mkdir()
-    _make_tree(stage)
-    expected = _snapshot(stage)
-    final = tmp_path / "out"
-    final.mkdir()
-    occupied = tmp_path / "occupied"
-    occupied.write_text("theirs", encoding="utf-8")
-    for target in (final, occupied):
-        with pytest.raises(FileExistsError):
-            fc.publish_directory_no_replace(stage, target)
-    # The destination appears after the existence check: both publish paths must still refuse it.
-    monkeypatch.setattr(fc.os.path, "lexists", lambda path: False)
-    with pytest.raises(FileExistsError):
-        fc.publish_directory_no_replace(stage, final)
-    monkeypatch.setattr(fc, "_rename_noreplace", _unsupported(errno.EINVAL))
-    with pytest.raises(FileExistsError):
-        fc.publish_directory_no_replace(stage, final)
-    monkeypatch.undo()
-    assert _snapshot(stage) == expected
-    assert list(final.iterdir()) == []
-    assert occupied.read_text(encoding="utf-8") == "theirs"
-
-
-def test_publish_fallback_restores_stage_on_failure(tmp_path, monkeypatch):
-    stage = tmp_path / ".out.stage-test"
-    stage.mkdir()
-    _make_tree(stage)
-    expected = _snapshot(stage)
-    monkeypatch.setattr(fc, "_rename_noreplace", _unsupported(errno.EINVAL))
-    real_rmdir = os.rmdir
-
-    def failing_rmdir(path):
-        if Path(path) == stage:
-            raise OSError(errno.EBUSY, "busy", str(path))
-        real_rmdir(path)
-
-    monkeypatch.setattr(fc.os, "rmdir", failing_rmdir)
-    with pytest.raises(OSError):
-        fc.publish_directory_no_replace(stage, tmp_path / "out")
-    monkeypatch.undo()
-    assert _snapshot(stage) == expected
-    assert not (tmp_path / "out").exists()
-
-
-@pytest.mark.parametrize("links", ["available", "oserror", "missing"])
-def test_file_publish_without_hardlinks(tmp_path, monkeypatch, links):
-    """F-03 sidecars: FAT/exFAT and some WSL or network mounts have no hard links; fall back to open('xb')."""
-    source = tmp_path / "stage" / "scale-profile.json"
-    source.parent.mkdir()
-    source.write_bytes(b'{"version": 2}\n')
-    if links == "oserror":
-        monkeypatch.setattr(fc.os, "link", _unsupported(errno.EPERM))
-    elif links == "missing":
-        monkeypatch.delattr(fc.os, "link")
-    target = tmp_path / "out" / "scale-profile.json"
-    fc.publish_file_no_replace(source, target)
-    assert target.read_bytes() == b'{"version": 2}\n'
-    assert [path.name for path in target.parent.iterdir()] == ["scale-profile.json"]
-    source.write_bytes(b"newer")
-    with pytest.raises(FileExistsError):
-        fc.publish_file_no_replace(source, target)
-    assert target.read_bytes() == b'{"version": 2}\n'
-    assert [path.name for path in target.parent.iterdir()] == ["scale-profile.json"]
-
-
-def test_staged_output_cleans_on_exception(tmp_path):
-    """Appendix D / roadmap P0-2: a strict-QC failure (any exception) publishes nothing and leaves no stage."""
-    final = tmp_path / "out"
-    with pytest.raises(RuntimeError, match="strict QC failed"):
-        with fc.staged_output(final) as stage:
-            (stage / "idle-1.png").write_bytes(b"partial")
-            raise RuntimeError("strict QC failed")
-    assert list(tmp_path.iterdir()) == []
-    # A destination that appears while the job runs is left alone and the stage is removed.
-    with pytest.raises(FileExistsError):
-        with fc.staged_output(final) as stage:
-            (stage / "ours.txt").write_text("ours", encoding="utf-8")
-            final.mkdir()
-            (final / "theirs.txt").write_text("theirs", encoding="utf-8")
-    assert [path.name for path in tmp_path.iterdir()] == ["out"]
-    assert [path.name for path in final.iterdir()] == ["theirs.txt"]
-
-
-def test_staged_output_publishes_with_stable_relative_paths(tmp_path):
-    source = tmp_path / "inputs" / "sheet.png"
-    source.parent.mkdir()
-    source.write_bytes(b"png")
-    final = tmp_path / "runs" / "out"
-    with fc.staged_output(final, prefix="sprite-") as stage:
-        assert stage.parent == final.parent.resolve()
-        assert stage.name.startswith(".sprite-out.stage-")
-        fc.write_json(stage / "manifest.json", {"source": fc.portable_path(source, stage)})
-    manifest = json.loads((final / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["source"] == "../../inputs/sheet.png"
-    assert (final / manifest["source"]).resolve() == source.resolve()
-    assert [path.name for path in final.parent.iterdir()] == ["out"]
-    with pytest.raises(FileExistsError):
-        with fc.staged_output(final):
-            pass
+    return str(request.param)
 
 
 # --------------------------------------------------------------------------- A1-T2 image I/O
@@ -225,74 +72,74 @@ PALETTE_ALPHA = [0, 128, 255, 255]
 
 
 def _rgba_of_palette(alphas: list[int]) -> np.ndarray:
-    lookup = np.array([colour + (alpha,) for colour, alpha in zip(PALETTE, alphas)], np.uint8)
+    lookup = np.array([(*colour, alpha) for colour, alpha in zip(PALETTE, alphas, strict=True)], np.uint8)
     return lookup[INDICES]
 
 
-def _case_rgba8(path: Path):
+def _case_rgba8(path: Path) -> LoadCase:
     pixels = np.array([[[10, 20, 30, 255], [99, 98, 97, 0]], [[1, 2, 3, 4], [250, 0, 250, 128]]], np.uint8)
     Image.fromarray(pixels).save(path)
     return pixels, "RGBA", 8, "none"
 
 
-def _case_rgb8(path: Path):
+def _case_rgb8(path: Path) -> LoadCase:
     rgb = np.array([[[10, 20, 30], [40, 50, 60]]], np.uint8)
     Image.fromarray(rgb).save(path)
     return np.dstack([rgb, np.full((1, 2), 255, np.uint8)]), "RGB", 8, "RGB -> RGBA"
 
 
-def _case_rgb_trns(path: Path):
+def _case_rgb_trns(path: Path) -> LoadCase:
     rgb = np.array([[[10, 20, 30], [4, 5, 6]]], np.uint8)
     Image.fromarray(rgb).save(path, transparency=(4, 5, 6))
     return np.array([[[10, 20, 30, 255], [4, 5, 6, 0]]], np.uint8), "RGB", 8, "RGB+tRNS -> RGBA"
 
 
-def _case_palette_index_trns(path: Path):
+def _case_palette_index_trns(path: Path) -> LoadCase:
     _palette_image(INDICES, PALETTE).save(path, transparency=0)
     return _rgba_of_palette([0, 255, 255, 255]), "P", 8, "P+tRNS -> RGBA"
 
 
-def _case_palette_alpha_table(path: Path):
+def _case_palette_alpha_table(path: Path) -> LoadCase:
     _palette_image(INDICES, PALETTE).save(path, transparency=bytes(PALETTE_ALPHA))
     return _rgba_of_palette(PALETTE_ALPHA), "P", 8, "P+tRNS -> RGBA"
 
 
-def _case_palette_2bit(path: Path):
+def _case_palette_2bit(path: Path) -> LoadCase:
     _palette_image(INDICES, PALETTE).save(path, transparency=0, bits=2)
     return _rgba_of_palette([0, 255, 255, 255]), "P", 2, "P (2-bit)+tRNS -> RGBA"
 
 
-def _case_palette_4bit(path: Path):
+def _case_palette_4bit(path: Path) -> LoadCase:
     _palette_image(INDICES, PALETTE).save(path, bits=4)
     return _rgba_of_palette([255, 255, 255, 255]), "P", 4, "P (4-bit) -> RGBA"
 
 
-def _case_grey(path: Path):
+def _case_grey(path: Path) -> LoadCase:
     grey = np.array([[0, 100, 200]], np.uint8)
     Image.fromarray(grey).save(path)
     return np.dstack([grey, grey, grey, np.full_like(grey, 255)]), "L", 8, "L -> RGBA"
 
 
-def _case_grey_trns(path: Path):
+def _case_grey_trns(path: Path) -> LoadCase:
     grey = np.array([[0, 100, 200]], np.uint8)
     Image.fromarray(grey).save(path, transparency=100)
     return np.dstack([grey, grey, grey, np.array([[255, 0, 255]], np.uint8)]), "L", 8, "L+tRNS -> RGBA"
 
 
-def _case_grey_alpha(path: Path):
+def _case_grey_alpha(path: Path) -> LoadCase:
     pair = np.array([[[0, 0], [90, 128], [255, 255]]], np.uint8)
     Image.fromarray(pair).save(path)
     grey, alpha = pair[..., 0], pair[..., 1]
     return np.dstack([grey, grey, grey, alpha]), "LA", 8, "LA -> RGBA"
 
 
-def _case_bilevel(path: Path):
+def _case_bilevel(path: Path) -> LoadCase:
     Image.fromarray(np.array([[0, 255, 0, 255]], np.uint8)).convert("1").save(path)
     grey = np.array([[0, 255, 0, 255]], np.uint8)
     return np.dstack([grey, grey, grey, np.full_like(grey, 255)]), "1", 1, "1 -> RGBA"
 
 
-def _case_grey16_ramp(path: Path):
+def _case_grey16_ramp(path: Path) -> LoadCase:
     """S16 / r10: a 16-bit grey PNG became pure white; the ramp must come back as its high bytes."""
     ramp = (np.arange(256, dtype=np.uint16) * 257).reshape(1, 256)
     values = np.vstack([ramp, np.full((1, 256), 8000, np.uint16)])
@@ -302,35 +149,35 @@ def _case_grey16_ramp(path: Path):
     return np.dstack([grey, grey, grey, np.full_like(grey, 255)]), None, 16, ">> 8"
 
 
-def _case_rgba16(path: Path):
+def _case_rgba16(path: Path) -> LoadCase:
     """r10b: 16-bit RGBA keeps its colours (high byte)."""
     samples = np.array([[[0x2A80, 0x5AFF, 0x9600, 0xFFFF], [0x00FF, 0x0100, 0xFF00, 0x7FFF]]], np.uint16)
     _png16(path, samples, 6)
     return (samples >> 8).astype(np.uint8), "RGBA", 16, ">> 8"
 
 
-def _case_rgb16(path: Path):
+def _case_rgb16(path: Path) -> LoadCase:
     samples = np.array([[[0x2A80, 0x5AFF, 0x9600], [0x00FF, 0x0100, 0xFF00]]], np.uint16)
     _png16(path, samples, 2)
     rgb = (samples >> 8).astype(np.uint8)
     return np.dstack([rgb, np.full((1, 2), 255, np.uint8)]), "RGB", 16, ">> 8"
 
 
-def _case_grey_alpha16(path: Path):
+def _case_grey_alpha16(path: Path) -> LoadCase:
     samples = np.array([[[0x2A80, 0xFFFF], [0x9600, 0x7FFF]]], np.uint16)
     _png16(path, samples, 4)
     grey, alpha = (samples[..., 0] >> 8).astype(np.uint8), (samples[..., 1] >> 8).astype(np.uint8)
     return np.dstack([grey, grey, grey, alpha]), None, 16, ">> 8"
 
 
-def _case_cmyk(path: Path):
+def _case_cmyk(path: Path) -> LoadCase:
     cmyk = np.array([[[0, 255, 255, 0], [0, 0, 0, 255], [0, 0, 0, 0]]], np.uint8)
     Image.frombytes("CMYK", (3, 1), cmyk.tobytes()).save(path.with_suffix(".tif"))
     path.with_suffix(".tif").replace(path)
     return np.array([[[255, 0, 0, 255], [0, 0, 0, 255], [255, 255, 255, 255]]], np.uint8), "CMYK", 8, "CMYK"
 
 
-LOAD_CASES = {
+LOAD_CASES: dict[str, Callable[[Path], LoadCase]] = {
     "rgba8": _case_rgba8, "rgb8": _case_rgb8, "rgb_trns": _case_rgb_trns,
     "palette_index_trns": _case_palette_index_trns, "palette_alpha_table": _case_palette_alpha_table,
     "palette_2bit": _case_palette_2bit, "palette_4bit": _case_palette_4bit,
@@ -341,7 +188,7 @@ LOAD_CASES = {
 
 
 @pytest.mark.parametrize("case", sorted(LOAD_CASES))
-def test_load_rgba_matrix(tmp_path, case):
+def test_load_rgba_matrix(tmp_path: Path, case: str) -> None:
     """S23 / S16 / MAP-19: palette, low-bit, grey, 16-bit and CMYK inputs load as exact 8-bit RGBA."""
     path = tmp_path / f"{case}.png"
     expected, source_mode, bit_depth, conversion = LOAD_CASES[case](path)
@@ -359,7 +206,7 @@ def test_load_rgba_matrix(tmp_path, case):
     assert conversion in info["conversion"]
 
 
-def test_animated_rejected(tmp_path):
+def test_animated_rejected(tmp_path: Path) -> None:
     """S16 / r10: animated PNG and GIF used to load frame 0 silently."""
     first = Image.new("RGBA", (8, 8), (40, 90, 150, 255))
     second = Image.new("RGBA", (8, 8), (200, 40, 40, 255))
@@ -383,7 +230,7 @@ def _png_chunks(data: bytes) -> list[bytes]:
     return tags
 
 
-def test_save_png_deterministic_without_metadata(tmp_path):
+def test_save_png_deterministic_without_metadata(tmp_path: Path) -> None:
     from PIL import PngImagePlugin
 
     pixels = np.array([[[10, 20, 30, 255], [99, 98, 97, 0]], [[1, 2, 3, 4], [250, 0, 250, 128]]], np.uint8)
@@ -446,7 +293,7 @@ def _reference_masks() -> list[tuple[np.ndarray, dict[int, tuple[np.ndarray, int
     return cases
 
 
-def test_components_match_reference_bfs(backend):
+def test_components_match_reference_bfs(backend: str) -> None:
     """S03 / S04 / MAP-06: 400 random masks x {4, 8}-connectivity match a BFS exactly, labels included."""
     for index, (mask, references) in enumerate(_reference_masks()):
         for connectivity, (expected, count) in references.items():
@@ -468,7 +315,7 @@ def test_components_match_reference_bfs(backend):
                 assert np.array_equal(item["mask"], expected[box[1]:box[3], box[0]:box[2]] == item["label"])
 
 
-def test_diagonal_stroke_is_one_component_8conn(backend):
+def test_diagonal_stroke_is_one_component_8conn(backend: str) -> None:
     """S04 / r01, MAP-06 / repro_04: 1-px diagonal strokes stay whole under 8-connectivity."""
     sword = np.zeros((40, 40), np.uint8)
     sword[10:20, 10:20] = 255
@@ -508,7 +355,7 @@ def _sheet_alpha(size: int = 2048) -> np.ndarray:
 
 
 @pytest.mark.perf
-def test_components_perf_2048(backend):
+def test_components_perf_2048(backend: str) -> None:
     """S03 / MAP-13: a 2048^2 sheet labels in <= 0.5 s with scipy, <= 3 s with the numpy fallback."""
     budget = 0.5 if backend == "scipy" else 3.0
     alpha = _sheet_alpha()
@@ -519,7 +366,7 @@ def test_components_perf_2048(backend):
         assert time.perf_counter() - started <= budget
 
 
-def test_subject_mask_and_bbox_threshold_semantics():
+def test_subject_mask_and_bbox_threshold_semantics() -> None:
     """S01: geometry counts alpha > threshold; threshold 0 is the legacy alpha > 0 rule."""
     alpha = np.array([[0, 1, 16, 17], [0, 0, 32, 33]], np.uint8)
     assert fc.subject_mask(alpha).tolist() == [[False, False, False, True], [False, False, True, True]]
@@ -535,13 +382,13 @@ def test_subject_mask_and_bbox_threshold_semantics():
     boolean[1, 1] = True
     assert fc.subject_bbox(boolean) == (1, 1, 2, 2)
     # API 1.1 is additive (D30): the 1.0 constants keep their values.
-    assert (fc.ALPHA_GEOMETRY_THRESHOLD, fc.BODY_ALPHA_THRESHOLD, fc.FORGE_CORE_API_VERSION) == (16, 32, "1.1")
+    assert (fc.ALPHA_GEOMETRY_THRESHOLD, fc.BODY_ALPHA_THRESHOLD, fc.UPSTREAM_CORE_API) == (16, 32, "1.1")
 
 
 # --------------------------------------------------------------------------- A1-T4 hygiene
 
 @pytest.mark.skipif(not FOX_FIXTURE.exists(), reason="fox fixture arrives with A0-contracts (A0-T7)")
-def test_hygiene_on_fox_fixture():
+def test_hygiene_on_fox_fixture() -> None:
     """DOC-04: the host fox sheet carries 67,907 alpha 1-4 haze pixels; floor 4 removes exactly those."""
     image, _ = fc.load_rgba(FOX_FIXTURE)
     before = np.asarray(image)
@@ -582,17 +429,17 @@ def _hygiene_scene() -> tuple[np.ndarray, dict[str, np.ndarray]]:
     return rgba, parts
 
 
-def test_hygiene_preserves_visible_pixels():
+def test_hygiene_preserves_visible_pixels() -> None:
     """report v2 P1-4: floor and detached removal touch only haze and faint islands, never visible art."""
     rgba, parts = _hygiene_scene()
-    floored, report = fc.alpha_hygiene(rgba, mode="floor", floor=4)
-    floored = np.asarray(floored)
+    floored_image, report = fc.alpha_hygiene(rgba, mode="floor", floor=4)
+    floored = np.asarray(floored_image)
     assert report["floor_px"] == int(parts["haze"].sum()) and report["detached_px"] == 0
     assert np.array_equal(floored[~parts["haze"]], rgba[~parts["haze"]])
     assert not floored[parts["haze"]].any()
 
-    cleaned, report = fc.alpha_hygiene(rgba, mode="both", floor=4, solid_min=32, attach_radius=2)
-    cleaned = np.asarray(cleaned)
+    cleaned_image, report = fc.alpha_hygiene(rgba, mode="both", floor=4, solid_min=32, attach_radius=2)
+    cleaned = np.asarray(cleaned_image)
     removed = parts["haze"] | parts["island"]
     assert report["detached_components"] == 1 and report["detached_px"] == 9
     assert report["max_removed_alpha"] == 20
@@ -622,7 +469,7 @@ def _walk_frame(phase: int) -> np.ndarray:
     return mask
 
 
-def test_ground_row_bottom_edge():
+def test_ground_row_bottom_edge() -> None:
     """S14 / r20: the ground is the bottom edge of the lowest stable row, 239 -> 240, with no jitter."""
     frames = [_walk_frame(phase) for phase in range(4)]
     assert [fc.ground_row(mask) for mask in frames] == [240, 240, 240, 240]
@@ -647,7 +494,7 @@ def _caped_character() -> np.ndarray:
     return mask
 
 
-def test_stance_anchor_zero_turn_slide():
+def test_stance_anchor_zero_turn_slide() -> None:
     """study exp_anchor_turnslide: a stance anchor mirrors with the feet, so turning slides 0 px."""
     mask = _caped_character()
     mirrored = mask[:, ::-1]
@@ -662,7 +509,7 @@ def test_stance_anchor_zero_turn_slide():
     assert slides["bbox"] > 2 and slides["center"] > 2 and slides["centroid"] > 2
 
 
-def test_anchor_modes_and_subject_bbox():
+def test_anchor_modes_and_subject_bbox() -> None:
     """S15 / r14: a spear held low drags the feet anchor unless it is restricted to the subject box."""
     cell = np.zeros((128, 128), bool)
     cell[30:110, 4:24] = True
@@ -680,7 +527,7 @@ def test_anchor_modes_and_subject_bbox():
         fc.anchor_from_mask(np.zeros((5, 5), bool))
 
 
-def test_rounded_grid_boxes_1254_4x4():
+def test_rounded_grid_boxes_1254_4x4() -> None:
     """MAP-04 / DOC-03 / repro_09: a 1254^2 host sheet slices 4x4 with no dropped or repeated pixel."""
     boxes = fc.rounded_grid_boxes(1254, 1254, 4, 4)
     assert len(boxes) == 16
@@ -698,7 +545,7 @@ def test_rounded_grid_boxes_1254_4x4():
         fc.rounded_grid_boxes(3, 3, 4, 4)
 
 
-def test_pad_to_grid_records_offset():
+def test_pad_to_grid_records_offset() -> None:
     """DOC-03: lossless padding instead of rejecting a sheet whose size does not divide."""
     sheet = Image.new("RGBA", (1254, 941), (255, 0, 255, 255))
     sheet.putpixel((0, 0), (1, 2, 3, 255))
@@ -710,7 +557,7 @@ def test_pad_to_grid_records_offset():
     assert same.size == (1252, 940) and offset == (0, 0)
 
 
-def test_integer_scale():
+def test_integer_scale() -> None:
     """S06: nearest-neighbour scaling is only defined for whole-pixel factors."""
     assert fc.integer_scale(3) == 3 and fc.integer_scale(2.0000001) == 2
     for bad in (2.5, 0.5, 0, -2, math.nan, math.inf):
@@ -738,7 +585,7 @@ def _embed(frame: np.ndarray, size: tuple[int, int], offset: tuple[int, int]) ->
     return canvas
 
 
-def test_same_rest_frame_identical_through_two_clips():
+def test_same_rest_frame_identical_through_two_clips() -> None:
     """S05 / r07: the rest pose cropped differently by two clips resamples to identical bytes."""
     rest = _striped_character()
     raised = rest.copy()
@@ -761,11 +608,11 @@ def _disk(colour: tuple[int, int, int]) -> np.ndarray:
     """The Dusk premult_check fixture: a hard-edged disk of radius 20 that resampling makes soft."""
     yy, xx = np.mgrid[:64, :64]
     rgba = np.zeros((64, 64, 4), np.uint8)
-    rgba[(xx - 32) ** 2 + (yy - 32) ** 2 < 20 ** 2] = colour + (255,)
+    rgba[(xx - 32) ** 2 + (yy - 32) ** 2 < 20 ** 2] = (*colour, 255)
     return rgba
 
 
-def test_no_double_premultiply():
+def test_no_double_premultiply() -> None:
     """Dusk premult_check / game-opus55 resize_rgba: soft edges keep their colour, neither darker nor brighter."""
     colour = (120, 90, 60)
     disk = _disk(colour)
@@ -790,7 +637,7 @@ def test_no_double_premultiply():
         fc.resample_rgba(Image.fromarray(disk).convert("RGBa"), 0.5)
 
 
-def test_nearest_rejects_fractional():
+def test_nearest_rejects_fractional() -> None:
     """S06 / r08: nearest only at whole factors; reductions sample logical-pixel centres exactly."""
     rng = np.random.default_rng(7)
     palette = rng.integers(0, 256, (8, 4), dtype=np.uint8)
@@ -810,7 +657,7 @@ def test_nearest_rejects_fractional():
         fc.resample_rgba(shifted, 1 / 8, "nearest")
 
 
-def test_lanczos_uses_box_filter_for_large_reductions():
+def test_lanczos_uses_box_filter_for_large_reductions() -> None:
     rgba = _striped_character()
     for scale in (0.5, 0.25):
         assert fc.resample_rgba(rgba, scale, "lanczos").tobytes() == fc.resample_rgba(rgba, scale, "box").tobytes()
@@ -821,7 +668,7 @@ def test_lanczos_uses_box_filter_for_large_reductions():
 
 # --------------------------------------------------------------------------- A1-T7 timing and seams
 
-def test_frame_durations_sum_exact():
+def test_frame_durations_sum_exact() -> None:
     """video2dsprite.py:386 rounding drifted; durations must sum exactly with <= 0.5 ms playhead error."""
     for count in range(1, 61):
         totals = np.arange(count, 5001)
@@ -837,11 +684,12 @@ def test_frame_durations_sum_exact():
         with pytest.raises(ValueError):
             fc.frame_durations(count - 1, count)
     assert fc.frame_durations(1000, 7) == [143, 143, 143, 142, 143, 143, 143]
+    not_an_int: Any = 1000.0
     with pytest.raises(TypeError):
-        fc.frame_durations(1000.0, 7)
+        fc.frame_durations(not_an_int, 7)
 
 
-def test_rational_fps():
+def test_rational_fps() -> None:
     assert fc.rational_fps(8, 452) == "2000/113"
     assert fc.rational_fps(16, 1000) == "16/1"
     assert fc.rational_fps(24, 1001) == "24000/1001"
@@ -861,7 +709,7 @@ def _orbit_frames(positions: list[tuple[float, float]]) -> list[np.ndarray]:
     return frames
 
 
-def test_seam_ratio_flags_non_cyclic():
+def test_seam_ratio_flags_non_cyclic() -> None:
     """MAP-14 / repro_16: normalised seam metric separates seamless loops, wrap pops and held duplicates."""
     circle = [(32 + 10 * math.cos(2 * math.pi * k / 16), 24 + 10 * math.sin(2 * math.pi * k / 16)) for k in range(16)]
     cyclic = fc.seam_report(_orbit_frames(circle))
@@ -881,7 +729,7 @@ def test_seam_ratio_flags_non_cyclic():
         fc.seam_report(frames[:1])
 
 
-def test_transition_mae_is_premultiplied():
+def test_transition_mae_is_premultiplied() -> None:
     a = np.zeros((2, 2, 4), np.uint8)
     b = a.copy()
     b[0, 0, :3] = (255, 255, 255)  # colour hidden under alpha 0 does not count
@@ -892,52 +740,3 @@ def test_transition_mae_is_premultiplied():
     weights = np.zeros((2, 2), np.uint8)
     weights[1, 1] = 255
     assert fc.transition_mae(a, b, mask=weights) == pytest.approx(200 * 128 / 255 / 4)
-
-
-# --------------------------------------------------------------------------- A1-T8 utilities
-
-
-
-def test_ascii_text():
-    assert fc.ascii_text("4\u00d74 cells \u2192 frames \u2014 ok \u00b7 done") == "4x4 cells -> frames - ok . done"
-    assert fc.ascii_text("\u6e2c\u8a66") == "\\u6e2c\\u8a66"
-    assert fc.ascii_text("plain") == "plain"
-
-
-def test_require_modules_message(capsys):
-    fc.require_modules(["json", "math"])
-    assert capsys.readouterr().err == ""
-    with pytest.raises(SystemExit) as excinfo:
-        fc.require_modules(["json", "forge_missing_module_for_tests", "PIL.forge_missing_plugin"])
-    assert excinfo.value.code == 1
-    message = capsys.readouterr().err
-    assert message.startswith("error: missing Python module(s): forge_missing_module_for_tests, PIL.forge_missing_plugin")
-    assert "python -m pip install forge_missing_module_for_tests Pillow" in message
-    assert message.isascii()
-
-
-def test_write_json_and_hashes(tmp_path):
-    """MAP-24: manifests hold UTF-8 JSON with manifest-relative POSIX paths and sha256 values."""
-    target = tmp_path / "manifest.json"
-    data = {"label": "\u72d0\u72f8", "area": np.int64(111), "scale": np.float32(0.5), "box": np.arange(4)}
-    fc.write_json(target, data)
-    assert target.read_bytes() == (
-        '{\n  "label": "\u72d0\u72f8",\n  "area": 111,\n  "scale": 0.5,\n  "box": [\n    0,\n    1,\n'
-        '    2,\n    3\n  ]\n}\n').encode("utf-8")
-    with pytest.raises(FileExistsError):
-        fc.write_json(target, {"replaced": True})
-    fc.write_json(target, {"replaced": True}, no_clobber=False)
-    assert json.loads(target.read_text(encoding="utf-8")) == {"replaced": True}
-    for bad in ({"value": float("nan")}, {"path": tmp_path}):
-        with pytest.raises((ValueError, TypeError)):
-            fc.write_json(tmp_path / "bad.json", bad)
-    assert not (tmp_path / "bad.json").exists()
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["manifest.json"]
-    assert fc.sha256_file(target) == hashlib.sha256(target.read_bytes()).hexdigest()
-    assert fc.sha256_bytes(b"abc") == hashlib.sha256(b"abc").hexdigest()
-    assert fc.portable_path(tmp_path / "frames" / "f0.png", tmp_path) == "frames/f0.png"
-    assert fc.portable_path(tmp_path / "f0.png", tmp_path / "bundle") == "../f0.png"
-
-
-# --------------------------------------------------------------------------- A1-T9 vendoring
-

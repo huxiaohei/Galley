@@ -42,11 +42,12 @@ from typing import Any, Sequence
 import numpy as np
 
 _HERE = Path(__file__).resolve().parent
-from galley.image import raster as forge_core
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.image.pixel import palette as fp
 
 TOOL_NAME = "colour_lock"
-TOOL_VERSION = forge_core.FORGE_PACKAGE_VERSION
+TOOL_VERSION = raster.UPSTREAM_VERSION
 BANDS = 5                   # height bands of the master palette (feet to head), overlapping
 BAND_COLOURS = 12           # colours learned per band
 BAND_OVERLAP = 0.5          # each band also learns from half a band above and below
@@ -83,7 +84,7 @@ class ColourLockError(ValueError):
 
 def _rgba(image: Any) -> np.ndarray:
     if isinstance(image, (str, Path)):
-        return np.asarray(forge_core.load_rgba(Path(image))[0], np.uint8)
+        return np.asarray(raster.load_rgba(Path(image))[0], np.uint8)
     array = np.asarray(image)
     if array.ndim != 3 or array.shape[2] not in (3, 4):
         raise ColourLockError(f"expected an RGB(A) image, got shape {array.shape}")
@@ -444,7 +445,7 @@ def _frames_of(folder: Path) -> list[np.ndarray]:
     files = sorted(path for path in folder.glob("*.png") if path.is_file())
     if not files:
         raise ColourLockError(f"no PNG frames in {folder}")
-    return [np.asarray(forge_core.load_rgba(path)[0], np.uint8) for path in files]
+    return [np.asarray(raster.load_rgba(path)[0], np.uint8) for path in files]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -473,8 +474,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Usage errors exit 2; refused input exits 1 with error: ... (forge_core.run_cli)."""
-    return forge_core.run_cli(_run, argv)
+    """Usage errors exit 2; refused input exits 1 with error: ... (_cli_legacy.run_cli)."""
+    return _cli_legacy.run_cli(_run, argv)
 
 
 if __name__ == "__main__":

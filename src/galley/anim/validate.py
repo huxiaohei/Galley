@@ -49,10 +49,12 @@ import numpy as np
 _HERE = str(Path(__file__).resolve().parent)
 from galley.anim import export as engine_export
 from galley.anim import video as forge_av
-from galley.image import raster as forge_core
+from galley.core import files
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.anim import schema as forge_schema
 
-VALIDATOR_VERSION = forge_core.FORGE_PACKAGE_VERSION  # QA envelopes record the package version (D29)
+VALIDATOR_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 VALIDATION_SCHEMA = "video2dsprite.validation.v1"
 SCHEMA_DIR = Path(__file__).resolve().parent / "schemas"
 RULES = ("schema", "paths", "files", "timing", "anchor", "impact-hold", "events", "loop-flag", "states", "poster",
@@ -163,7 +165,7 @@ def _frame_at(durations: Sequence[int], at_ms: int) -> int:
 
 def _label(path: Path) -> str:
     try:
-        name = forge_core.read_json(path).get("name")
+        name = files.read_json(path).get("name")
     except (OSError, ValueError, AttributeError):
         name = None
     return str(name) if isinstance(name, str) and name else path.parent.name
@@ -267,13 +269,13 @@ class _Context:
         self._sha: dict[str, str | None] = {}
 
     def fail(self, rule: str, message: str, status: str = "fail") -> None:
-        self.findings.append(Finding(rule, self.label, forge_core.ascii_text(message), status))
+        self.findings.append(Finding(rule, self.label, files.ascii_text(message), status))
 
     def sha(self, name: str) -> str | None:
         """sha256 of a packaged file now; None when it is missing or its name is unsafe."""
         if name not in self._sha:
             path = self.folder / name
-            self._sha[name] = None if name in self.unsafe or not path.is_file() else forge_core.sha256_file(path)
+            self._sha[name] = None if name in self.unsafe or not path.is_file() else files.sha256_file(path)
         return self._sha[name]
 
 
@@ -435,7 +437,7 @@ def _check_poster(ctx: _Context) -> None:
     path = ctx.folder / str(poster.get("file"))
     if not path.is_file():
         return  # the files rule reports it
-    image = np.asarray(forge_core.load_rgba(path)[0])
+    image = np.asarray(raster.load_rgba(path)[0])
     size = ctx.manifest.get("encodedSize")
     if [image.shape[1], image.shape[0]] != size:
         ctx.fail("poster", f"poster is {image.shape[1]}x{image.shape[0]}, the encoded canvas is {size}")
@@ -614,7 +616,7 @@ def _check_qa(ctx: _Context, options: Options) -> None:
             ctx.fail("verify", f"no {engine_export.VERIFY_FILE}; run engine_export.py verify --package <folder>")
         return
     try:
-        report = forge_core.read_json(report_path, strict=True)
+        report = files.read_json(report_path, strict=True)
     except ValueError as exc:
         ctx.fail("qa-incomplete", f"{engine_export.VERIFY_FILE} is not valid JSON: {exc}")
         return
@@ -623,7 +625,7 @@ def _check_qa(ctx: _Context, options: Options) -> None:
         return
     encoded = {str(r.get("file")): str(r.get("sha256")) for role, r in media if role not in ("poster", "atlas")}
     for rule, message in qa_errors(report, expected_outputs=encoded, current={name: ctx.sha(name) for name in encoded},
-                                   expected_inputs={engine_export.MANIFEST_FILE: forge_core.sha256_file(ctx.path)},
+                                   expected_inputs={engine_export.MANIFEST_FILE: files.sha256_file(ctx.path)},
                                    accept=("pass", "warn")):
         ctx.fail(rule, f"{engine_export.VERIFY_FILE}: {message}")
 
@@ -632,9 +634,9 @@ def validate_manifest(path: Path, options: Options = Options(), *, validator: An
                       ffprobe: bool | None = None) -> list[Finding]:
     """Every per-package rule for one animation.json (``states`` is checked across packages)."""
     try:
-        manifest = forge_core.read_json(path, strict=True)  # BOM-tolerant (D28)
+        manifest = files.read_json(path, strict=True)  # BOM-tolerant (D28)
     except (OSError, ValueError) as exc:
-        return [Finding("schema", path.parent.name, forge_core.ascii_text(f"unreadable animation.json: {exc}"))]
+        return [Finding("schema", path.parent.name, files.ascii_text(f"unreadable animation.json: {exc}"))]
     if not isinstance(manifest, dict) or manifest.get("schemaVersion") not in ("2.0", "3.0"):
         return [Finding("schema", path.parent.name, "animation.json must be an object with schemaVersion 3.0 or 2.0")]
     ctx = _Context(path, manifest)
@@ -685,7 +687,7 @@ def validation_report(result: Mapping, report_path: Path) -> dict:
             hits = [f for f in result["findings"] if f.rule == rule and f.package in (label, "*")]
             checks.append({"id": f"{label}.{rule}", "status": "skipped" if hits else "pass", "value": None,
                            "threshold": None})
-    inputs = [{"path": engine_export.relative_dir(p, base) or p.name, "sha256": forge_core.sha256_file(p),
+    inputs = [{"path": engine_export.relative_dir(p, base) or p.name, "sha256": files.sha256_file(p),
                "bytes": p.stat().st_size} for p in result["manifests"]]
     return {
         "schema": VALIDATION_SCHEMA, "status": "pass",
@@ -717,7 +719,7 @@ def options_from_args(args: argparse.Namespace) -> Options:
         raise ValueError("use --static-sprite or --static-size, not both")
     static_size = None
     if args.static_sprite:
-        static_size = forge_core.load_rgba(args.static_sprite)[0].size
+        static_size = raster.load_rgba(args.static_sprite)[0].size
     elif args.static_size:
         static_size = engine_export.pair(args.static_size, (), True)
     if (static_size is None) != (args.static_anchor is None):
@@ -741,8 +743,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
     if report_path is not None:
         stage = report_path.with_name(f".{report_path.name}.{os.getpid()}.tmp")
         try:
-            forge_core.write_json(stage, validation_report(result, report_path))
-            forge_core.publish_file_no_replace(stage, report_path)
+            files.write_json(stage, validation_report(result, report_path))
+            files.publish_file_no_replace(stage, report_path)
         finally:
             stage.unlink(missing_ok=True)
     written = str(report_path.resolve()) if report_path else None
@@ -755,8 +757,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """A failed rule prints its findings and exits 1 with no report written; usage errors exit 2; anything
-    unexpected prints ``error: internal error (...)`` (D26, D27; forge_core.run_cli)."""
-    return forge_core.run_cli(_run, argv, expected=engine_export.CLI_ERRORS)
+    unexpected prints ``error: internal error (...)`` (D26, D27; _cli_legacy.run_cli)."""
+    return _cli_legacy.run_cli(_run, argv, expected=engine_export.CLI_ERRORS)
 
 
 if __name__ == "__main__":

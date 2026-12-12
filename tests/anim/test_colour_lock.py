@@ -11,7 +11,7 @@ import json
 import numpy as np
 import pytest
 
-from forge_testutils import load_script, run_cli, script_path
+from tests.forge_testutils import load_script, run_cli, script_path
 
 CL = load_script("video2dsprite", "colour_lock")
 FP = load_script("video2dsprite", "forge_palette")

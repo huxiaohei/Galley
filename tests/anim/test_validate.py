@@ -23,7 +23,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_testutils import (FIXTURES_DIR, assert_cli_help, assert_valid_contract, load_script, require_ffmpeg,
+from tests.forge_testutils import (FIXTURES_DIR, assert_cli_help, assert_valid_contract, load_script, require_ffmpeg,
                              run_cli, script_path)
 
 E = load_script("video2dsprite", "engine_export")

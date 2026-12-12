@@ -56,11 +56,12 @@ from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
 from galley.anim import video as forge_av
-from galley.image import raster as forge_core
+from galley.core import files as core_files
+from galley.image import raster
 from galley.image.pixel import grid as pg
 
 TOOL_NAME = "pixel_motion"
-TOOL_VERSION = forge_core.FORGE_PACKAGE_VERSION
+TOOL_VERSION = raster.UPSTREAM_VERSION
 JOB_SCHEMA = "video2dsprite.registration_job.v1"
 FRAMES_SCHEMA = "video2dsprite.pixel_frames.v1"
 MOTION_SCHEMA = "video2dsprite.pixel_motion.v1"
@@ -171,7 +172,7 @@ def fitting_scale(job: dict) -> int:
     rx, ry = job["referenceRoot"]
     left, top, right, bottom = job["padding"]
     for scale in range(int(job["referenceScale"]), 1, -1):
-        ox, oy = forge_core.round_half_up(rx - scale * ax), forge_core.round_half_up(ry - scale * ay)
+        ox, oy = core_files.round_half_up(rx - scale * ax), core_files.round_half_up(ry - scale * ay)
         if (ox - scale * left >= margin and oy - scale * top >= margin and ox + scale * (w + right) <= width - margin
                 and oy + scale * (h + bottom) <= height - margin):
             return scale
@@ -236,7 +237,7 @@ def cmd_prepare(o: argparse.Namespace) -> dict:
     if scale is None:
         with tempfile.TemporaryDirectory() as scratch:
             _run_json(base + ["--output-dir", str(Path(scratch) / "job")])
-            job = forge_core.read_json(Path(scratch) / "job" / JOB_FILE)
+            job = core_files.read_json(Path(scratch) / "job" / JOB_FILE)
         reaches = any(int(v) for v in job["padding"])      # the template pads the figure: an action that reaches out
         room = action_room(job) if reaches else None
         scale = room["scale"] if room else fitting_scale(job)
@@ -252,7 +253,7 @@ def cmd_prepare(o: argparse.Namespace) -> dict:
         elif reaches:
             notes.append("no scale leaves half the sprite's height free above it: a raised weapon may leave the picture")
     result = _run_json(base + ["--scale", str(scale), *placed, "--output-dir", o.output_dir])
-    job = forge_core.read_json(Path(result["metadata"]))
+    job = core_files.read_json(Path(result["metadata"]))
     warnings = [str(w) for w in job.get("warnings") or []] + notes
     if scale < SMALL_CELL:
         warnings.append(f"a sprite pixel is only {scale} px of the video: video models blur cells this small; use a "
@@ -280,7 +281,7 @@ def read_job(path: str | Path) -> tuple[dict, np.ndarray, Path]:
         job_path = job_path / JOB_FILE
     if not job_path.is_file():
         raise MotionError(f"{job_path} does not exist (the job folder of pixel_motion.py prepare)")
-    job = forge_core.read_json(job_path)
+    job = core_files.read_json(job_path)
     if not isinstance(job, dict) or job.get("schema") != JOB_SCHEMA:
         raise MotionError(f"{job_path.name} is not a {JOB_SCHEMA}")
     if not job.get("pixelArt"):
@@ -318,7 +319,7 @@ def default_room(job: dict, frame_size: Sequence[int]) -> tuple[int, int, int, i
     x0, y0, x1, y1 = job["workRegion"]
     region = (math.ceil((ox - x0) / scale), math.ceil((oy - y0) / scale), math.ceil((x1 - ox - w * scale) / scale),
               math.ceil((y1 - oy - h * scale) / scale))
-    share = (max(w, h), math.ceil(0.5 * h), max(w, h), forge_core.round_half_up(0.15 * h))
+    share = (max(w, h), math.ceil(0.5 * h), max(w, h), core_files.round_half_up(0.15 * h))
     return tuple(max(0, min(limit, max(a, b))) for a, b, limit in zip(region, share, room_limits(job, frame_size)))
 
 
@@ -405,7 +406,7 @@ def cmd_frames(o: argparse.Namespace) -> dict:
                 shift = min(tries)[2]
             elif o.refit:                # the cells stay the first frame's: of this frame's phases, the one nearest the last
                 phase = pg.lattice_shift(rgb, x0, y0, cols, rows, scale, key)
-                shift = tuple(p + scale * forge_core.round_half_up((s - p) / float(scale)) for p, s in zip(phase, shift))
+                shift = tuple(p + scale * core_files.round_half_up((s - p) / float(scale)) for p, s in zip(phase, shift))
             frame, cells = read(shift)
             opaque = frame[..., 3] > 0
             touches = bool(opaque[0].any() or opaque[-1].any() or opaque[:, 0].any() or opaque[:, -1].any())
@@ -441,12 +442,12 @@ def cmd_frames(o: argparse.Namespace) -> dict:
                         f"percent of its cells on average (lost, added or visibly recoloured; worst frame "
                         f"{drift['worstFrame']}); breath keeps every cell, or make a new take")
     record = {"schema": FRAMES_SCHEMA, "tool": {"name": TOOL_NAME, "version": TOOL_VERSION},
-              "clip": {"path": str(clip), "sha256": forge_core.sha256_file(clip), "size": list(size), "fps": fps,
+              "clip": {"path": str(clip), "sha256": core_files.sha256_file(clip), "size": list(size), "fps": fps,
                        "frames": len(frames)},
-              "job": {"path": str(job_dir / JOB_FILE), "sha256": forge_core.sha256_file(job_dir / JOB_FILE),
+              "job": {"path": str(job_dir / JOB_FILE), "sha256": core_files.sha256_file(job_dir / JOB_FILE),
                       "action": job.get("action"), "actionKind": job.get("actionKind")},
               "sprite": {"path": "sprite.png", "size": [w, h], "colours": int(len(palette)), "keyTintedCells": int(tinted),
-                         "sha256": forge_core.sha256_file(out / "sprite.png")},
+                         "sha256": core_files.sha256_file(out / "sprite.png")},
               "scale": scale, "canvas": [cols, rows], "spriteAt": [left, top], "anchor": [ax + left, ay + top],
               "key": [int(round(float(v))) for v in key], "keyColor": job.get("keyColor"),
               "lattice": "fitted per frame" if o.refit else "the first frame's for every frame",
@@ -472,7 +473,7 @@ def load_frames(folder: Path) -> tuple[dict, list[np.ndarray], np.ndarray]:
     record_path = folder / FRAMES_FILE
     if not record_path.is_file():
         raise MotionError(f"{folder} holds no {FRAMES_FILE} (the output folder of pixel_motion.py frames)")
-    record = forge_core.read_json(record_path)
+    record = core_files.read_json(record_path)
     if not isinstance(record, dict) or record.get("schema") != FRAMES_SCHEMA:
         raise MotionError(f"{record_path.name} is not a {FRAMES_SCHEMA}")
     files = sorted((folder / "frames").glob("frame_*.png"))
@@ -701,7 +702,7 @@ def durations_of(o: argparse.Namespace, n: int, how: dict, fps: float) -> list[i
         return values
     if o.total_ms is not None:
         try:
-            return forge_core.frame_durations(o.total_ms, n)
+            return raster.frame_durations(o.total_ms, n)
         except ValueError as error:
             raise MotionError(str(error)) from None
     if o.ms is not None:
@@ -709,7 +710,7 @@ def durations_of(o: argparse.Namespace, n: int, how: dict, fps: float) -> list[i
             raise MotionError("--ms is at least 1")
         return [o.ms] * n
     if how["mode"] == "cycle":
-        return forge_core.frame_durations(max(n, forge_core.round_half_up(1000.0 * how["period"] / fps)), n)
+        return raster.frame_durations(max(n, core_files.round_half_up(1000.0 * how["period"] / fps)), n)
     return [ONESHOT_MS] * n
 
 
@@ -847,7 +848,7 @@ def cmd_finish(o: argparse.Namespace) -> dict:
     locks = [r["head"] for r in reports if "head" in r]
     bodies = [r["body"] for r in reports if "body" in r]
     residue = own_colours_only(picked, sprite, line, record.get("keyColor") or "magenta")
-    fields = {"frames": {"path": str(folder), "sha256": forge_core.sha256_file(folder / FRAMES_FILE)},
+    fields = {"frames": {"path": str(folder), "sha256": core_files.sha256_file(folder / FRAMES_FILE)},
               "picked": how, "videoFrames": [int(i) for i in indices], "flipped": bool(o.flip), "trimmedTo": trimmed,
               "headRows": o.head_rows or None, "headBox": o.head_box or None, "line": _hex(line) if line is not None else None,
               "closedOutline": bool(o.closed_outline or o.line),
@@ -886,7 +887,7 @@ def write_set(out: Path, name: str, drawings: Sequence[np.ndarray], durations: S
     for n, frame in enumerate(drawings):
         strip.paste(Image.fromarray(frame, "RGBA"), (n * cols, 0))
     strip.save(out / "strip.png")
-    hashes = [forge_core.sha256_file(out / "clean" / f"frame_{n:03d}.png") for n in range(len(drawings))]
+    hashes = [core_files.sha256_file(out / "clean" / f"frame_{n:03d}.png") for n in range(len(drawings))]
     selection = {"schema": SELECTION_SCHEMA, "sourceDirectory": "clean", "sourceHashes": hashes, "start": 0,
                  "endExclusive": len(drawings), "sourceIndices": list(range(len(drawings))), "durations_ms": durations,
                  "loopPolicy": loop, "events": list(events), "status": "selected", "method": method}
@@ -1118,7 +1119,7 @@ def measure_walk(frames: Sequence[np.ndarray], feet: Sequence[float], width: int
     holds = [b - a for a, b in zip(picks, picks[1:] + [end])]
     result.update({"stepPair": {"from": int(start), "to": int(end), "cellsThatDiffer": int(round(closure)), "how": how},
                    "pick": [int(k) for k in picks],
-                   "msList": [max(1, forge_core.round_half_up(1000.0 * hold / fps)) for hold in holds]})
+                   "msList": [max(1, core_files.round_half_up(1000.0 * hold / fps)) for hold in holds]})
     heights = series[picks, 0]
     if int(heights.max() - heights.min()) > 3:
         result["warnings"].append(f"the body's height changes by {int(heights.max() - heights.min())} cells within the "
@@ -1180,7 +1181,7 @@ def cmd_measure(o: argparse.Namespace) -> dict:
         finish = (f"--pick {','.join(str(k) for k in found['pick'])} --ms-list {','.join(str(v) for v in found['msList'])} "
                   "--loop cycle")
     report = {"schema": WALK_SCHEMA, "tool": {"name": TOOL_NAME, "version": TOOL_VERSION},
-              "frames": {"path": str(folder), "sha256": forge_core.sha256_file(folder / FRAMES_FILE)},
+              "frames": {"path": str(folder), "sha256": core_files.sha256_file(folder / FRAMES_FILE)},
               "feet": {"middle": feet[0], "row": feet[1]}, "drawingsAStep": o.per_step, "legs": "legs.png",
               "legsShow": [int(k) for k in shown], "finish": finish,
               "look": "legs.png: the leg in front at one footfall must be the leg behind at the next. Legs that only "
@@ -1316,7 +1317,7 @@ def cmd_breath(o: argparse.Namespace) -> dict:
             key = "auto"
     out = _new_dir(o.output_dir)
     fields = {"frames": None, "picked": dict({"mode": "breath"}, **report), "videoFrames": [], "flipped": False, "trimmedTo": None,
-              "madeFrom": {"sprite": str(path), "sha256": forge_core.sha256_file(path)}}
+              "madeFrom": {"sprite": str(path), "sha256": core_files.sha256_file(path)}}
     package = write_set(out, o.name, drawings, durations, "cycle", [], anchor, rest=drawings[0],
                         labels=[f"sprite: {durations[0]} ms", f"breath: {durations[1]} ms"],
                         method=f"pixel_motion breath: row {report['rowTakenOut']} taken out", key=key, art_source="mixed",
@@ -1331,12 +1332,12 @@ def cmd_breath(o: argparse.Namespace) -> dict:
 
 def _staged(handler, options: argparse.Namespace) -> dict:
     """Run a command into a staging folder beside its --output-dir and publish that folder on a clean exit
-    (forge_core.staged_output): a run that fails leaves nothing behind. The result names the published folder."""
+    (core_files.staged_output): a run that fails leaves nothing behind. The result names the published folder."""
     final = Path(options.output_dir)
     if os.path.lexists(final):
         raise MotionError(f"{final} exists already; name a new folder (nothing is ever replaced)")
     try:
-        with forge_core.staged_output(final) as stage:
+        with core_files.staged_output(final) as stage:
             options.output_dir = str(stage)
             result = handler(options)
     except FileExistsError:
@@ -1451,7 +1452,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                    "breath": cmd_breath}[options.command]
         result = handler(options) if options.command == "prepare" else _staged(handler, options)   # prepare stages itself
     except MotionError as error:
-        print(f"error: {forge_core.ascii_text(str(error))}", file=sys.stderr)
+        print(f"error: {core_files.ascii_text(str(error))}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=True))
     return 0

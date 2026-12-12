@@ -14,7 +14,8 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw
 
-from forge_testutils import assert_cli_help, assert_valid_contract, load_script, run_cli, script_path
+from tests.forge_testutils import assert_cli_help, assert_valid_contract, load_script, run_cli, script_path
+from galley.core import files
 
 R = load_script("video2dsprite", "retime")
 SKILL = "video2dsprite"
@@ -214,7 +215,7 @@ def test_suggests_contact_frames(strike, walk, tmp_path):
 
 
 def test_reads_v1_and_v2_selections(strike, tmp_path):
-    hashes = [R.forge_core.sha256_file(path) for path in sorted(strike.glob("*.png"))[10:20]]
+    hashes = [files.sha256_file(path) for path in sorted(strike.glob("*.png"))[10:20]]
     v1 = {"schema": "forge-frame-selection/v1", "sourceDirectory": str(strike.resolve()), "start": 10,
           "endExclusive": 20, "fps": 12, "sourceHashes": hashes, "status": "selected-needs-visual-review"}
     path = tmp_path / "v1.json"

@@ -59,11 +59,11 @@ warn_unreachable = true
 pretty = true
 
 # 临时例外（第 2 阶段）：原样拷入的上游动画算法和它的测试，第 3 阶段改造完必须删掉
-exclude = ["^src/galley/anim/", "^src/galley/image/raster\\.py$", "^src/galley/image/pixel/", "^tests/anim/",
-           "^tests/image/pixel/", "^tests/image/test_raster", "^tests/forge_", "^tests/benchmarks/", "^tests/fixtures/"]
+exclude = ["^src/galley/anim/", "^src/galley/image/pixel/", "^tests/anim/",
+           "^tests/image/pixel/", "^tests/benchmarks/", "^tests/fixtures/"]
 
 [[tool.mypy.overrides]]
-module = ["galley.anim", "galley.anim.*", "galley.image.raster", "galley.image.pixel", "galley.image.pixel.*"]
+module = ["galley.anim", "galley.anim.*", "galley.image.pixel", "galley.image.pixel.*"]
 ignore_errors = true
 follow_imports = "skip"
 
@@ -77,9 +77,8 @@ target-version = "py313"
 src = ["src", "."]
 
 # 临时例外（第 2 阶段），同上
-extend-exclude = ["src/galley/anim", "src/galley/image/raster.py", "src/galley/image/pixel", "tests/anim",
-                  "tests/image/pixel", "tests/image/test_raster*.py", "tests/forge_*.py", "tests/benchmarks",
-                  "tests/fixtures"]
+extend-exclude = ["src/galley/anim", "src/galley/image/pixel", "tests/anim", "tests/image/pixel",
+                  "tests/benchmarks", "tests/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "ANN", "RUF", "SIM", "PL"]

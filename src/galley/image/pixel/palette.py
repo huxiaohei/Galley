@@ -56,9 +56,10 @@ import numpy as np
 from PIL import Image
 
 _HERE = str(Path(__file__).resolve().parent)
-from galley.image import raster as forge_core
+from galley.core import files
+from galley.image import raster
 
-_CORE_API = str(getattr(forge_core, "FORGE_CORE_API_VERSION", "")).split(".")
+_CORE_API = str(raster.UPSTREAM_CORE_API).split(".")
 if _CORE_API[0] != "1" or len(_CORE_API) < 2 or not _CORE_API[1].isdigit() or int(_CORE_API[1]) < 1:
     raise ImportError("forge_palette needs forge_core API version 1.1 or a later 1.x next to it; "
                       "run tools/vendor_sync.py --write.")
@@ -385,7 +386,7 @@ def _read_jasc(path: Path) -> Palette:
 
 
 def _read_swatch_png(path: Path) -> Palette:
-    pixels = forge_core.load_rgba(path)[0]
+    pixels = raster.load_rgba(path)[0]
     rgba = np.asarray(pixels)
     opaque = rgba[..., :3][rgba[..., 3] == 255]
     if opaque.size == 0:
@@ -457,7 +458,7 @@ def write_palette(palette: Any, path: str | os.PathLike, fmt: str | None = None)
     path = Path(path)
     fmt = (fmt or path.suffix.lstrip(".")).lower()
     if fmt == "json":
-        forge_core.write_json(path, as_palette(palette).to_json(), no_clobber=True)
+        files.write_json(path, as_palette(palette).to_json(), no_clobber=True)
         return
     payload = palette_text(palette, fmt).encode("utf-8")
     with open(path, "xb") as stream:
@@ -484,7 +485,7 @@ def _unpack(keys: np.ndarray) -> np.ndarray:
 def _rgba(image: Any) -> np.ndarray:
     """A fresh ``(H, W, 4)`` uint8 RGBA copy of an array, Pillow image or image path."""
     if isinstance(image, (str, os.PathLike)):
-        image = forge_core.load_rgba(image)[0]
+        image = raster.load_rgba(image)[0]
     if isinstance(image, Image.Image):
         return np.array(image if image.mode == "RGBA" else image.convert("RGBA"), dtype=np.uint8)
     array = np.asarray(image)
@@ -1088,8 +1089,8 @@ def fit_report(asset: Any, palette: Any, *, alpha_threshold: int = 1) -> dict[st
 # Promoted to forge_core 1.1 (D30); these public names stay as aliases. manifest_path gives ``path``
 # relative to the directory ``base``, or its file name where no relative path exists (another drive), so
 # absolute paths never enter a manifest; file_ref gives the common fileRef ``{path, sha256, bytes}``.
-manifest_path = forge_core.manifest_path
-file_ref = forge_core.file_ref
+manifest_path = files.manifest_path
+file_ref = files.file_ref
 
 
 def lock_palette(palette: str | os.PathLike, sources: Iterable[str | os.PathLike], *,
@@ -1115,7 +1116,7 @@ def lock_palette(palette: str | os.PathLike, sources: Iterable[str | os.PathLike
         if key in seen:
             continue
         seen.add(key)
-        image, info = forge_core.load_rgba(source_path)
+        image, info = raster.load_rgba(source_path)
         entries.append({"path": manifest_path(source_path, base_dir), "sha256": info["sha256"],
                         "fit": fit_report(image, pal, alpha_threshold=alpha_threshold)})
     if not entries:

@@ -31,9 +31,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 _HERE = Path(__file__).resolve().parent
-from galley.image import raster as forge_core
+from galley.core import files as core_files
+from galley.anim import _cli_legacy
+from galley.image import raster
 
-GAIT_LOOP_VERSION = forge_core.FORGE_PACKAGE_VERSION  # QA envelopes record the package version (D29)
+GAIT_LOOP_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 SELECTION_V1 = "forge-frame-selection/v1"
 SELECTION_V2 = "forge-frame-selection/v2"
 SELECTED_STATUS = "selected-needs-visual-review"
@@ -97,7 +99,7 @@ NOT_PROVEN = [
 
 # --------------------------------------------------------------------------- small helpers
 
-round_half_up = forge_core.round_half_up  # floor(value + 1/2), exact for Fractions; never banker's rounding (D30)
+round_half_up = core_files.round_half_up  # floor(value + 1/2), exact for Fractions; never banker's rounding (D30)
 
 
 def _clamp(value: float) -> float:
@@ -150,14 +152,14 @@ def parse_interval(text: str) -> tuple[int, int]:
 
 def source_durations(count: int, fps: Fraction) -> list[int]:
     """Integer ms for ``count`` source frames at ``fps``; they sum to round(count * 1000 / fps)."""
-    return forge_core.frame_durations(round_half_up(Fraction(1000 * count) / fps), count)
+    return raster.frame_durations(round_half_up(Fraction(1000 * count) / fps), count)
 
 
 def kept_durations(start: int, end: int, kept: Sequence[int], fps: Fraction) -> list[int]:
     """Durations of the kept frames of [start, end) when held duplicates are dropped.
 
     Each kept frame lasts until the next kept frame, so the window keeps its exact source
-    length; the edges are the forge_core.frame_durations edges of the whole window.
+    length; the edges are the raster.frame_durations edges of the whole window.
     """
     length = end - start
     total = round_half_up(Fraction(1000 * length) / fps)
@@ -203,14 +205,14 @@ def jsonable(value: Any, digits: int = 6) -> Any:
 
 def directory_ref(directory: Path, base: Path) -> str:
     """Manifest-relative POSIX path of ``directory`` seen from ``base``, or only its name when there is
-    no relative route (another drive): manifests never store absolute paths (forge_core.manifest_path, D30)."""
-    return forge_core.manifest_path(directory, base)
+    no relative route (another drive): manifests never store absolute paths (core_files.manifest_path, D30)."""
+    return core_files.manifest_path(directory, base)
 
 
 def file_ref(path: Path, base: Path, sha256: str | None = None) -> dict:
     """common.schema fileRef {path, sha256, bytes}: manifest-relative path (the bare name off-drive)
-    (forge_core.file_ref, D30)."""
-    return forge_core.file_ref(path, base, sha256=sha256)
+    (core_files.file_ref, D30)."""
+    return core_files.file_ref(path, base, sha256=sha256)
 
 
 def resolve_directory(value: str, selection_path: Path, frames_dir: Path) -> bool:
@@ -229,7 +231,7 @@ def resolve_directory(value: str, selection_path: Path, frames_dir: Path) -> boo
 
 def write_selection_files(stage: Path, documents: dict[str, Any]) -> None:
     for name, document in documents.items():
-        forge_core.write_json(stage / name, jsonable(document))
+        core_files.write_json(stage / name, jsonable(document))
 
 
 # --------------------------------------------------------------------------- frames and features
@@ -280,7 +282,7 @@ class Clip:
 
     def rgba(self, index: int) -> np.ndarray:
         """Frame ``index`` as an RGBA array, refusing a file that changed since it was hashed."""
-        image, info = forge_core.load_rgba(self.paths[index])
+        image, info = raster.load_rgba(self.paths[index])
         if info["sha256"] != self.hashes[index]:
             raise ValueError(f"source frame {self.paths[index].name} changed during the run; nothing published")
         return np.asarray(image)
@@ -310,7 +312,7 @@ def load_clip(directory: Path, fps: Fraction, minimum: int = 2, *, allow_blank: 
     hashes, size, factor = [], None, 1
     reduced: list[Image.Image] | None = [] if keep_reduced else None
     for index, path in enumerate(paths):
-        image, info = forge_core.load_rgba(path)
+        image, info = raster.load_rgba(path)
         if size is None:
             size = image.size
             factor = _reduction_factor(size, n)
@@ -321,11 +323,11 @@ def load_clip(directory: Path, fps: Fraction, minimum: int = 2, *, allow_blank: 
         if reduced is not None:
             premultiplied = image.convert("RGBa")
             reduced.append(premultiplied.reduce(factor) if factor > 1 else premultiplied)
-        ys, xs = np.nonzero(np.asarray(image.getchannel("A")) > forge_core.BODY_ALPHA_THRESHOLD)
+        ys, xs = np.nonzero(np.asarray(image.getchannel("A")) > raster.BODY_ALPHA_THRESHOLD)
         if not len(xs):
             if allow_blank:
                 continue
-            raise ValueError(f"blank frame {path.name}: no pixel above alpha {forge_core.BODY_ALPHA_THRESHOLD}")
+            raise ValueError(f"blank frame {path.name}: no pixel above alpha {raster.BODY_ALPHA_THRESHOLD}")
         boxes[index] = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
         cx[index] = xs.mean() + 0.5
         ground[index] = np.percentile(ys, 99.0) + 1.0  # robust ground line: bottom edge of the p99 row
@@ -1228,7 +1230,7 @@ def recommend(a: Analysis, policy: str = "auto") -> dict:
 
 
 def sequence_seam(clip: Clip, indices: Sequence[int]) -> dict | None:
-    """forge_core.seam_report of the played sequence on full-resolution source frames, inside
+    """raster.seam_report of the played sequence on full-resolution source frames, inside
     the union of their visible pixels (so the empty canvas does not dilute it)."""
     if len(indices) < 2:
         return None
@@ -1239,7 +1241,7 @@ def sequence_seam(clip: Clip, indices: Sequence[int]) -> dict | None:
     mask = np.zeros(clip.size[::-1], bool)
     for pixels in cache.values():
         mask |= pixels[..., 3] > 0
-    report = forge_core.seam_report((cache[i] for i in indices), mask=mask if mask.any() else None)
+    report = raster.seam_report((cache[i] for i in indices), mask=mask if mask.any() else None)
     report["mask"] = "union of visible pixels"
     return report
 
@@ -1281,7 +1283,7 @@ def read_selection(path: Path) -> dict:
     ``durations`` (ms; from fps for v1), ``fps`` (Fraction or None) and ``policy``.
     """
     try:
-        data = forge_core.read_json(path, strict=True)  # UTF-8 with or without a BOM (D28)
+        data = core_files.read_json(path, strict=True)  # UTF-8 with or without a BOM (D28)
     except ValueError as error:
         raise ValueError(f"selection {Path(path).name} is not valid JSON: {error}") from None
     if not isinstance(data, dict):
@@ -1339,7 +1341,7 @@ def verify_selection(selection: dict, selection_path: Path, frames_dir: Path, cl
         raise ValueError(f"selection reaches frame {end - 1} but {frames_dir} has {len(paths)} frames")
     if selection["files"] is not None and [p.name for p in paths[start:end]] != selection["files"]:
         raise ValueError("selection sourceFiles no longer match the frame names at those positions")
-    hashes = clip.hashes[start:end] if clip is not None else [forge_core.sha256_file(p) for p in paths[start:end]]
+    hashes = clip.hashes[start:end] if clip is not None else [core_files.sha256_file(p) for p in paths[start:end]]
     if hashes != selection["hashes"]:
         raise ValueError("selection hashes no longer match source frames")
     return paths
@@ -1452,7 +1454,7 @@ def aid_seam(clip: Clip, panels: Sequence[tuple[str, int]], successor: int | Non
     for line in text:
         draw.text((6, y), line, fill=(255, 255, 255), font=font)
         y += 16
-    forge_core.save_png(sheet, out)
+    raster.save_png(sheet, out)
 
 
 def _silhouette(pixels: np.ndarray, color: tuple[int, int, int]) -> Image.Image:
@@ -1480,7 +1482,7 @@ def aid_onion(clip: Clip, pairs: Sequence[tuple[str, int, int]], title: str, out
     for column, (name, tile) in enumerate(panels):
         sheet.paste(tile, (column * (width + 10), 24))
         draw.text((column * (width + 10) + 4, 24 + th + 4), name, fill=(230, 230, 230), font=font)
-    forge_core.save_png(sheet, out)
+    raster.save_png(sheet, out)
 
 
 def aid_timeline(a: Analysis, window: dict, out: Path) -> None:
@@ -1529,7 +1531,7 @@ def aid_timeline(a: Analysis, window: dict, out: Path) -> None:
     draw.text((4, 270), "green: chosen window  red: unusable  grey: held duplicates  orange: drift limit",
               fill=(40, 40, 40), font=font)
     draw.text((4, 4), f"{a.kind} timeline, {n} frames at {fps_text(a.clip.fps)} fps", fill=(40, 40, 40), font=font)
-    forge_core.save_png(sheet, out)
+    raster.save_png(sheet, out)
 
 
 def write_aids(a: Analysis, rec: dict, indices: Sequence[int], durations: Sequence[int], directory: Path) -> dict:
@@ -1602,10 +1604,10 @@ def measure_stride(clip: Clip, start: int, end: int, holds: np.ndarray, *, band_
     masks = {}
     rows = []
     for index in range(start, end):
-        mask = clip.rgba(index)[..., 3] > forge_core.BODY_ALPHA_THRESHOLD
+        mask = clip.rgba(index)[..., 3] > raster.BODY_ALPHA_THRESHOLD
         masks[index] = mask
         if mask.any():
-            rows.append(forge_core.ground_row(mask))
+            rows.append(raster.ground_row(mask))
     if not rows:
         raise ValueError("no body pixels in the measured frames")
     floor = round_half_up(float(np.percentile(rows, 90)))
@@ -1666,16 +1668,16 @@ def entry_frame(clip: Clip, indices: Sequence[int], rest: np.ndarray, band_rows:
     'stance') is moved onto the rest anchor by whole pixels; the XOR count over the rest
     area ranks the frames (0 = identical silhouette).
     """
-    rest_anchor = forge_core.anchor_from_mask(rest, "stance", band_rows)
+    rest_anchor = raster.anchor_from_mask(rest, "stance", band_rows)
     rest_area = float(rest.sum())
     h, w = rest.shape
     measured: dict[int, dict] = {}
     for index in dict.fromkeys(indices):
-        mask = clip.rgba(index)[..., 3] > forge_core.BODY_ALPHA_THRESHOLD
+        mask = clip.rgba(index)[..., 3] > raster.BODY_ALPHA_THRESHOLD
         if not mask.any():
             measured[index] = {"xorRatio": None}
             continue
-        anchor = forge_core.anchor_from_mask(mask, "stance", band_rows)
+        anchor = raster.anchor_from_mask(mask, "stance", band_rows)
         dx, dy = round_half_up(rest_anchor[0] - anchor[0]), round_half_up(rest_anchor[1] - anchor[1])
         moved = np.zeros_like(rest)
         ys, xs = np.nonzero(mask)
@@ -1738,7 +1740,7 @@ def cmd_select(args: argparse.Namespace) -> dict:
     else:
         method = (f"gait_loop select ({analysis.kind}): pose + 0.5 x velocity closure with non-maximum suppression"
                   + (", pingpong fallback over the early calm span" if rec["policy"] == "pingpong" else ""))
-    with forge_core.staged_output(out) as stage:
+    with core_files.staged_output(out) as stage:
         selection = build_selection(
             clip, stage, indices, durations, policy=rec["policy"], method=method,
             review=" ".join(confidence["review"]), kind=analysis.kind, window=(w["start"], w["endExclusive"]),
@@ -1820,16 +1822,16 @@ def cmd_measure_stride(args: argparse.Namespace) -> dict:
     holds = detect_holds(feats["steps255"], args.dedupe_cap)
     stride = measure_stride(clip, start, end, holds, band_rows=args.band_rows)
     if args.rest:
-        rest_image, rest_info = forge_core.load_rgba(args.rest)
+        rest_image, rest_info = raster.load_rgba(args.rest)
         if rest_image.size != clip.size:
             raise ValueError(f"--rest is {rest_image.size[0]}x{rest_image.size[1]}; the frames are "
                              f"{clip.size[0]}x{clip.size[1]} (use the same registered canvas)")
-        rest = np.asarray(rest_image.getchannel("A")) > forge_core.BODY_ALPHA_THRESHOLD
+        rest = np.asarray(rest_image.getchannel("A")) > raster.BODY_ALPHA_THRESHOLD
         rest_ref = {"file": Path(args.rest).name, "sha256": rest_info["sha256"]}
     else:
         if not 0 <= args.rest_frame < clip.count:
             raise ValueError(f"--rest-frame must be in [0, {clip.count})")
-        rest = clip.rgba(args.rest_frame)[..., 3] > forge_core.BODY_ALPHA_THRESHOLD
+        rest = clip.rgba(args.rest_frame)[..., 3] > raster.BODY_ALPHA_THRESHOLD
         rest_ref = {"frame": args.rest_frame, "file": clip.names[args.rest_frame]}
     if not rest.any():
         raise ValueError("the rest pose has no body pixels")
@@ -1842,7 +1844,7 @@ def cmd_measure_stride(args: argparse.Namespace) -> dict:
     if args.px_per_unit:
         cycle["strideWorldUnits"] = cycle["lengthPx"] / args.px_per_unit
         cycle["speedRef"] = cycle["strideWorldUnits"] * 1000 / cycle["cadenceMs"]
-    with forge_core.staged_output(out) as stage:
+    with core_files.staged_output(out) as stage:
         outputs = []
         if selection is not None:
             raw = dict(selection["raw"])
@@ -1928,8 +1930,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Usage errors exit 2; refused input (no loop, a changed frame, an existing output) exits 1 with
-    ``error: ...``; anything unexpected prints ``error: internal error (...)`` (D26, D27; forge_core.run_cli)."""
-    return forge_core.run_cli(_run, argv)
+    ``error: ...``; anything unexpected prints ``error: internal error (...)`` (D26, D27; _cli_legacy.run_cli)."""
+    return _cli_legacy.run_cli(_run, argv)
 
 
 if __name__ == "__main__":

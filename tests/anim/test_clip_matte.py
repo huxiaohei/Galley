@@ -22,7 +22,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_testutils import FIXTURES_DIR, REPO_ROOT, assert_valid_contract, load_script, require_ffmpeg
+from tests.forge_testutils import FIXTURES_DIR, REPO_ROOT, assert_valid_contract, load_script, require_ffmpeg
+from galley.core import files
+from galley.image import raster
 
 V = load_script("video2dsprite", "video2dsprite")
 fm = V.fm
@@ -301,7 +303,7 @@ def test_meta_matte_block_validates(tmp_path, capsys):
     assert report["key_estimate"]["source"] == "border_median" and report["key_estimate"]["valid"]
     assert [ref["path"] for ref in report["inputs"]] == [f"../raw/frame_{i:06d}.png" for i in range(3)]
     for ref in report["outputs"]:
-        assert fm.forge_core.sha256_file(tmp_path / "out" / ref["path"]) == ref["sha256"]
+        assert files.sha256_file(tmp_path / "out" / ref["path"]) == ref["sha256"]
     assert report["tool"] == {"name": "video2dsprite.py clean", "version": V.TOOL_VERSION}
 
 
@@ -602,7 +604,7 @@ def test_bench_ryo_clip_default_matte(tmp_path):
     assert leaks == [], leaks  # alpha > 0.15 on definite backdrop, every frame
     window = range(57, 88)
     raws = {index: bench.RawFrame(rgb[index]) for index in window}
-    rows = [bench.frame_metrics(raws[index], keyed[index], fm.forge_core) for index in window]
+    rows = [bench.frame_metrics(raws[index], keyed[index], raster) for index in window]
     fringe = sum(row["spill_px8"] for row in rows)
     leak = sum(row["leak_px"] for row in rows)
     alphas = {index: keyed[index][..., 3].astype(np.float32) / 255.0 for index in window}
@@ -729,7 +731,7 @@ def test_a_failing_frame_stops_the_threads_and_publishes_nothing(tmp_path, capsy
     """An error on one frame stops the keying threads before the stage is removed: no thread is left
     running, nothing is published and no stage folder remains."""
     raw = write_raw(tmp_path / "raw", body_frames(8))
-    real, written = V.fc.save_png, []
+    real, written = raster.save_png, []
 
     def failing(image, path, **kwargs):
         written.append(path)
@@ -737,7 +739,7 @@ def test_a_failing_frame_stops_the_threads_and_publishes_nothing(tmp_path, capsy
             raise OSError("disk full")
         return real(image, path, **kwargs)
 
-    monkeypatch.setattr(V.fc, "save_png", failing)
+    monkeypatch.setattr(raster, "save_png", failing)
     code, stdout, stderr = run_main(["clean", "--raw-dir", raw, "--output-dir", tmp_path / "out", "--workers", "3"],
                                     capsys)
     assert code == 1 and stdout == "" and stderr.strip() == "error: disk full"

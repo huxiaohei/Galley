@@ -15,7 +15,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_testutils import REPO_ROOT, assert_valid_contract, load_script, load_shared
+from tests.forge_testutils import REPO_ROOT, assert_valid_contract, load_script, load_shared
+from galley.core import files
 
 fp = load_shared("forge_palette")
 fc = load_shared("forge_core")
@@ -392,7 +393,7 @@ def test_lock_keeps_prior_outputs_byte_identical(tmp_path):
     lock = fp.lock_palette(palette_path, [hero_path], base=tmp_path)
     assert lock["colors"] == list(palette.hex_colors) and lock["sources"][0]["path"] == "hero.png"
     assert lock["palette"] == fp.file_ref(palette_path, tmp_path)
-    assert lock["sources"][0]["sha256"] == fc.sha256_file(hero_path)
+    assert lock["sources"][0]["sha256"] == files.sha256_file(hero_path)
     assert_valid_contract(lock, "sprite", "palette_lock_v1", skill="generate2dsprite")
     # New art brings colours that sit between the hero's palette colours.
     newcomer = _gradient_art((90, 60, 100), (180, 140, 110))
@@ -401,7 +402,7 @@ def test_lock_keeps_prior_outputs_byte_identical(tmp_path):
     unlocked = png_bytes(fp.render_indices(fp.quantize_image(hero, grown), grown), tmp_path)
     assert unlocked != before, "without the lock the hero would pick up the new colours"
     view = fp.lock_view(grown, lock)
-    assert fc.sha256_file(hero_path) in fp.locked_sources(lock)
+    assert files.sha256_file(hero_path) in fp.locked_sources(lock)
     locked = png_bytes(fp.render_indices(fp.quantize_image(hero, view), view), tmp_path)
     assert locked == before
     assert fp.quantize_image(hero, view).max() < len(palette), "locked sources use only the locked indices"
@@ -429,18 +430,18 @@ def test_lock_view_refuses_a_palette_that_moved(tmp_path):
 def test_file_ref_on_another_drive_records_the_file_name(tmp_path, monkeypatch):
     target = tmp_path / "x.png"
     target.write_bytes(b"abc")
-    monkeypatch.setattr(fp.forge_core, "portable_path", lambda path, base: "Z:/elsewhere/x.png")
+    monkeypatch.setattr(files, "portable_path", lambda path, base: "Z:/elsewhere/x.png")
     assert fp.file_ref(target, tmp_path)["path"] == "x.png"
 
 
 def test_manifest_path_and_file_ref_are_the_forge_core_promotions(tmp_path):
     """B04 request 1 (D30): the helpers moved to forge_core 1.1; the public forge_palette names stay as aliases."""
-    assert fp.manifest_path is fp.forge_core.manifest_path and fp.file_ref is fp.forge_core.file_ref
+    assert fp.manifest_path is files.manifest_path and fp.file_ref is files.file_ref
     (tmp_path / "sub").mkdir()
     target = tmp_path / "sub" / "x.png"
     target.write_bytes(b"abc")
     assert fp.manifest_path(target, tmp_path) == "sub/x.png"
-    assert fp.file_ref(target, tmp_path) == {"path": "sub/x.png", "sha256": fc.sha256_bytes(b"abc"), "bytes": 3}
+    assert fp.file_ref(target, tmp_path) == {"path": "sub/x.png", "sha256": files.sha256_bytes(b"abc"), "bytes": 3}
 
 
 # --------------------------------------------------------------------------- sequences (B04-T2)

@@ -33,11 +33,13 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent
-from galley.image import raster as forge_core
+from galley.core import files
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.anim import matte as forge_matte
 
 TOOL_NAME = "prepare_i2v_input"
-TOOL_VERSION = forge_core.FORGE_PACKAGE_VERSION  # QA envelopes and jobs record the package version (D29)
+TOOL_VERSION = raster.UPSTREAM_VERSION  # QA envelopes and jobs record the package version (D29)
 JOB_SCHEMA = "video2dsprite.registration_job.v1"
 JOB_FILE = "registration_job.json"
 
@@ -251,7 +253,7 @@ def parse_scale(text: str) -> float | None:
 
 # --------------------------------------------------------------------------- geometry
 
-round_half_up = forge_core.round_half_up  # floor(value + 1/2), never banker's rounding (D30)
+round_half_up = files.round_half_up  # floor(value + 1/2), never banker's rounding (D30)
 
 
 def default_padding(template: ActionTemplate, size: Sequence[int]) -> tuple[int, int, int, int]:
@@ -272,11 +274,11 @@ def default_root(canvas: Sequence[int], template: ActionTemplate, margin: float)
 
 def measure_anchor(alpha: np.ndarray, mode: str) -> tuple[float, float]:
     """Root of the master's subject (alpha > 16) with a support band scaled to its height."""
-    box = forge_core.subject_bbox(alpha)
+    box = raster.subject_bbox(alpha)
     if box is None:
         raise ValueError("The master has no visible pixels (alpha > 16).")
     band = max(2, round_half_up(0.04 * (box[3] - box[1])))
-    return forge_core.anchor_from_mask(forge_core.subject_mask(alpha), mode, band_rows=band)
+    return raster.anchor_from_mask(raster.subject_mask(alpha), mode, band_rows=band)
 
 
 def fit_scale(subject_box: Sequence[float], anchor: Sequence[float], root: Sequence[float],
@@ -301,7 +303,7 @@ def place_master(view: np.ndarray, scale: float, offset: Sequence[float], canvas
                  pixel_art: bool) -> np.ndarray:
     """The master on a transparent provider canvas: source pixel (0, 0) lands on ``offset``."""
     resampler = "nearest" if pixel_art else "lanczos"
-    placed = forge_core.resample_rgba(view, scale, resampler, anchor_src=(0.0, 0.0),
+    placed = raster.resample_rgba(view, scale, resampler, anchor_src=(0.0, 0.0),
                                       anchor_dst=(float(offset[0]), float(offset[1])), out_size=tuple(canvas))
     return np.asarray(placed)
 
@@ -598,14 +600,14 @@ def review_guide(rgb: np.ndarray, region: Sequence[int], root: Sequence[float], 
 # --------------------------------------------------------------------------- commands
 
 def _ascii(text: Any) -> str:
-    return forge_core.ascii_text(str(text))
+    return files.ascii_text(str(text))
 
 
 def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
     """Build the job in a stage, run its placement QC, then publish the folder."""
     template = (PIXEL_ACTIONS.get(args.action) if args.pixel_art else None) or ACTIONS[args.action]
     master_path = Path(args.master)
-    master_image, info = forge_core.load_rgba(master_path)
+    master_image, info = raster.load_rgba(master_path)
     sheet = np.asarray(master_image)
     origin = (0, 0)
     view = sheet
@@ -626,7 +628,7 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("The --view-box of the keyed master still has no transparent pixels; "
                              "pass the RGBA cut-out.")
     size = (view.shape[1], view.shape[0])
-    subject_box = forge_core.subject_bbox(view[..., 3])
+    subject_box = raster.subject_bbox(view[..., 3])
     if subject_box is None:
         raise ValueError("The master has no visible pixels (alpha > 16).")
     if args.anchor is not None:
@@ -653,7 +655,7 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError("At integer scale 1 the pixel-art master does not fit the canvas; "
                                  "use a larger --canvas or a smaller master.")
     else:
-        scale = forge_core.integer_scale(args.scale) if args.pixel_art else args.scale
+        scale = raster.integer_scale(args.scale) if args.pixel_art else args.scale
     if args.pixel_art:
         offset = (round_half_up(root[0] - scale * anchor[0]), round_half_up(root[1] - scale * anchor[1]))
     else:
@@ -669,7 +671,7 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
     rgb_key = key_rgb(key)
 
     placed = place_master(view, scale, offset, canvas, args.pixel_art)
-    placed_box = forge_core.subject_bbox(placed[..., 3])
+    placed_box = raster.subject_bbox(placed[..., 3])
     inside = (placed_box is not None and placed_box[0] >= margin and placed_box[1] >= margin
               and placed_box[2] <= canvas[0] - margin and placed_box[3] <= canvas[1] - margin)
     if not inside:
@@ -740,7 +742,7 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
         "durationS": args.duration,
         "calmSpanS": CALM_SPAN_S,
         "timeline": rows,
-        "prompt": {"path": "prompt.txt", "sha256": forge_core.sha256_bytes(prompt_bytes)},
+        "prompt": {"path": "prompt.txt", "sha256": files.sha256_bytes(prompt_bytes)},
         "lint": findings,
         "warnings": warnings,
     }
@@ -749,21 +751,21 @@ def cmd_prepare(args: argparse.Namespace) -> dict[str, Any]:
     if master_keying is not None:
         job["masterKeying"] = master_keying
     output = Path(args.output_dir)
-    with forge_core.staged_output(output) as stage:
+    with files.staged_output(output) as stage:
         if master_keying is not None:  # the job's master is the keyed RGBA cut-out
-            forge_core.save_png(sheet, stage / master_name)
-            job["master"]["sha256"] = forge_core.sha256_file(stage / master_name)
+            raster.save_png(sheet, stage / master_name)
+            job["master"]["sha256"] = files.sha256_file(stage / master_name)
         else:
             shutil.copyfile(master_path, stage / master_name)
-        forge_core.save_png(input_rgb, stage / "input.png")
+        raster.save_png(input_rgb, stage / "input.png")
         (stage / "prompt.txt").write_bytes(prompt_bytes)
         guide = review_guide(input_rgb, region, actual_root, margin)
-        forge_core.save_png(np.asarray(guide), stage / "review-guide.png")
-        job["input"] = {"path": "input.png", "sha256": forge_core.sha256_file(stage / "input.png"),
+        raster.save_png(np.asarray(guide), stage / "review-guide.png")
+        job["input"] = {"path": "input.png", "sha256": files.sha256_file(stage / "input.png"),
                         "size": list(canvas)}
-        job["reviewGuide"] = {"path": "review-guide.png", "sha256": forge_core.sha256_file(stage / "review-guide.png"),
+        job["reviewGuide"] = {"path": "review-guide.png", "sha256": files.sha256_file(stage / "review-guide.png"),
                               "note": "review aid only; never send it to the provider"}
-        forge_core.write_json(stage / JOB_FILE, job)
+        files.write_json(stage / JOB_FILE, job)
     for warning in warnings:
         print("warning: " + _ascii(warning), file=sys.stderr)
     final = output.parent.resolve() / output.name
@@ -792,7 +794,7 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--action", required=True, choices=sorted(ACTIONS), help="timeline template")
     pp.add_argument("--output-dir", required=True, help="new folder for the job (must not exist)")
     pp.add_argument("--anchor", type=parse_point, help="root X,Y in master px (default: measured from alpha)")
-    pp.add_argument("--anchor-mode", choices=forge_core.ANCHOR_MODES, default="stance",
+    pp.add_argument("--anchor-mode", choices=raster.ANCHOR_MODES, default="stance",
                     help="how the root is measured when --anchor is not given (default stance)")
     pp.add_argument("--canvas", type=parse_size, default=DEFAULT_CANVAS, help="provider canvas W,H (default 1280,720)")
     pp.add_argument("--root", type=parse_point,
@@ -860,8 +862,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Usage errors exit 2; refused input and failed placement QC exit 1 with ``error: ...``; anything
-    unexpected prints ``error: internal error (...)`` (D26, D27; forge_core.run_cli)."""
-    return forge_core.run_cli(_run, argv)
+    unexpected prints ``error: internal error (...)`` (D26, D27; _cli_legacy.run_cli)."""
+    return _cli_legacy.run_cli(_run, argv)
 
 
 if __name__ == "__main__":

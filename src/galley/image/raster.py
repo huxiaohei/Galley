@@ -1,88 +1,51 @@
-"""Shared core for the Agent Sprite Forge skills (API version 1.1).
+"""动画算法共用的像素工具：读写图片、连通块、透明度清理、对位点和格子、预乘重采样、帧时长和接缝度量。
 
-Canonical home of the helpers every skill needs: no-replace publication, image
-I/O, connected components, alpha hygiene, anchors and grids, premultiplied
-resampling, and timing/seam metrics.
+- 读写：`load_rgba` 把各种 PNG（调色板、低位深、灰度、16 位、CMYK）读成 8 位直通透明度的 RGBA，
+  并给出来源信息；`save_png` 写确定性的 PNG（不带元数据，透明处 RGB 清零）。
+- 掩码：`subject_mask` / `subject_bbox`（透明度大于阈值算主体）、`label_components` /
+  `connected_components`（默认 8 连通）、`dilate_square`、`distance_to`、`merge_rects`。
+- `alpha_hygiene`：去掉模型生成的透明度噪点（极淡的雾、离主体太远的淡色孤岛），可见的画面一个像素不动。
+- 对位和格子：`ground_row`、`anchor_from_mask`、`rounded_grid_boxes`、`pad_to_grid`、`ownership_slice`
+  （切序列图时不切断主体：每个连通块整块归它像素最多的那一格）。
+- `resample_rgba`：在预乘的浮点通道上缩放，不会出现暗边或亮边；`nearest` 只接受整数倍。
+- 时间和接缝：`frame_durations`、`rational_fps`、`transition_mae`、`seam_report`、`edge_seam_report`。
 
-API 1.1 (Phase 3 integration, D30) adds, without changing any 1.0 name or
-behaviour:
+约定：
+- 像素坐标是连续的：第 i 列覆盖 `[i, i + 1)`；框是 `(x0, y0, x1, y1)`，`x1`/`y1` 不含。
+- 透明度大于阈值的像素算主体；阈值 0 就是旧的"透明度 > 0"。
+- 取整一律一半往上进（`floor(x + 0.5)`），不用银行家舍入。
+- 图片是 8 位直通透明度 RGBA；写出的 PNG 在透明度为 0 处 RGB 清零。
 
-* CLI and time: ``run_cli`` (D26/D27 error convention), ``utc_timestamp``,
-  ``FORGE_PACKAGE_VERSION`` (D29).
-* Paths and JSON: ``manifest_path`` and ``file_ref`` (one relPath rule for
-  every manifest writer), ``parse_json`` and ``read_json`` (UTF-8 with an
-  optional BOM, D28; opt-in strict mode).
-* Rounding and screens: ``round_half_up``, ``parse_aspect``,
-  ``aspect_viewport`` and ``cover_window``.
-* Masks: ``dilate_square``, ``distance_to`` (capped Chebyshev) and
-  ``merge_rects``.
-* Sheets and seams: ``ownership_slice`` (D14) and ``edge_seam_report`` (D9).
+装了 scipy 时连通块用 scipy.ndimage；没装或设了 `FORGE_CORE_NO_SCIPY=1` 时用一个向量化的 numpy
+游程并查集，标号完全一样。
 
-The host API (0.6.0) adds, again without changing a 1.x name:
-
-* ``EXIT_PUBLISHED_FAIL`` (4): the exit status of a CLI that published its output
-  with status ``fail`` (D26 used 1 for this; 1 now always means nothing usable).
-* ``Progress``: one JSON line per stage change appended to a host's progress file
-  (``--progress-file`` or ``FORGE_PROGRESS_FILE``); stdout keeps its one summary line.
-* ``file_lock``: an exclusive lock on a sidecar lock file, across threads and
-  processes (sprite_set.py holds it around every set_state.json read and write).
-* ``replace_file`` and ``json_bytes``: write_json's atomic replace now waits (up to
-  ``REPLACE_RETRY_S``) for a Windows reader that holds the target open, instead of
-  failing with WinError 5; json_bytes gives the exact bytes write_json writes.
-
-This file is vendored byte-for-byte into each skill's ``scripts/`` directory as
-listed in ``shared/VENDORED.json``. Edit only ``shared/forge_core.py``, then run
-``python tools/vendor_sync.py --write`` and ``--check``. Inside a skill, import
-the local copy (``sys.path.insert(0, str(Path(__file__).parent))``), never a
-sibling skill's copy.
-
-Conventions used throughout:
-
-* Pixel coordinates are continuous: pixel column ``i`` spans ``[i, i + 1)``.
-  Boxes are ``(x0, y0, x1, y1)`` with exclusive ``x1``/``y1``.
-* A pixel belongs to the subject when ``alpha > threshold``; threshold 0 is
-  the legacy ``alpha > 0`` rule.
-* Rounding is half-up (``floor(x + 0.5)``), never banker's rounding.
-* Images are 8-bit straight-alpha RGBA; published PNGs have RGB zeroed where
-  alpha is 0.
-
-Requires numpy and Pillow. scipy is optional: when it is missing, or when
-``FORGE_CORE_NO_SCIPY=1``, component labelling uses a vectorised numpy
-run-length union-find that returns identical labels.
+上游：agent-sprite-forge 0.7.0 的 shared/forge_core.py（像素的那一半；和图片无关的文件工具在
+`galley.core.files`）。
 """
 
 from __future__ import annotations
 
-import contextlib
-import ctypes
-import decimal
-import errno
-import functools
-import hashlib
 import importlib
 import io
-import json
+import itertools
 import math
-import numbers
 import operator
 import os
 import re
-import secrets
-import shutil
-import sys
-import threading
-import time
-from datetime import datetime, timezone
+from collections.abc import Iterable, Sequence
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Sequence
+from types import ModuleType
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 from PIL import Image
 
+from galley.core import files
 
-FORGE_CORE_API_VERSION = "1.1"
-FORGE_PACKAGE_VERSION = "0.7.0"  # the integrated release; QA envelopes record it as tool.version (D29)
+UPSTREAM_VERSION = "0.7.0"  # the integrated release; QA envelopes record it as tool.version (D29)
+UPSTREAM_CORE_API = "1.1"  # forge_core's API version, recorded in package provenance (libraries.forge_core)
 ALPHA_GEOMETRY_THRESHOLD = 16
 BODY_ALPHA_THRESHOLD = 32
 
@@ -94,651 +57,16 @@ HAZE_POLICIES = ("keep", "drop")
 EDGE_SEAM_VERDICTS = ("continuous", "seam", "duplicate_edge", "flat", "too_small")
 EDGE_SEAM_DEFECTS = ("seam", "duplicate_edge")  # the verdicts a seam gate fails; flat and too_small are not seams
 EDGE_SEAM_NOMINAL_RATIO = 1.25  # verdict gate when the caller sets none (B11's NOMINAL_SEAM_RATIO)
-CLI_EXPECTED_ERRORS: tuple[type[BaseException], ...] = (OSError, ValueError, Image.DecompressionBombError)
-EXIT_PUBLISHED_FAIL = 4  # the output WAS published (for diagnosis) and its status is fail; see run_cli
-PROGRESS_ENV = "FORGE_PROGRESS_FILE"
-LOCK_TIMEOUT_S = 120.0
-REPLACE_RETRY_S = 2.0  # write_json(no_clobber=False) waits this long for Windows readers holding the target open
 
-_CHUNK = 1 << 20
+type UInt8Array = npt.NDArray[np.uint8]
+type BoolArray = npt.NDArray[np.bool_]
+type FloatArray = npt.NDArray[np.float64]
+type ImageInput = Image.Image | npt.ArrayLike
+"""Pillow 图片或数组（RGBA/RGB/LA 或单通道的透明度、掩码）。"""
+type Box = tuple[int, int, int, int]
 
 
-# --------------------------------------------------------------------------- console and dependencies
-
-_ASCII_MAP = str.maketrans({
-    "\u2192": "->", "\u2190": "<-", "\u2194": "<->", "\u21d2": "=>",
-    "\u2014": "-", "\u2013": "-", "\u2212": "-",
-    "\u00d7": "x", "\u00b7": ".", "\u2026": "...",
-    "\u2264": "<=", "\u2265": ">=", "\u2260": "!=", "\u2248": "~", "\u00b1": "+/-",
-    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u00a0": " ",
-})
-
-_PIP_NAMES = {
-    "PIL": "Pillow",
-    "yaml": "PyYAML",
-    "resvg_py": "resvg-py",
-    "pytiled_parser": "pytiled-parser",
-}
-
-
-def utf8_stdio() -> None:
-    """Make stdout and stderr UTF-8 with backslash escapes (F-14).
-
-    Call it first in every CLI. A cp1252 or cp950 console can then never turn
-    a finished run into a UnicodeEncodeError, and parent processes can decode
-    the output as UTF-8. Console text should still be ASCII (see ascii_text).
-    Streams without ``reconfigure`` (None under pythonw, test doubles) are left
-    alone.
-    """
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            continue
-        with contextlib.suppress(ValueError, OSError):
-            reconfigure(encoding="utf-8", errors="backslashreplace")
-
-
-def ascii_text(text: str) -> str:
-    """Return console-safe ASCII: arrows, dashes, x, middle dot and common typography
-    are spelled out (``->``, ``-``, ``x``, ``.``); anything else is backslash-escaped."""
-    return str(text).translate(_ASCII_MAP).encode("ascii", "backslashreplace").decode("ascii")
-
-
-def require_modules(names: Sequence[str]) -> None:
-    """Exit with status 1 and the exact pip command when any module cannot be imported."""
-    missing = []
-    for name in names:
-        try:
-            importlib.import_module(name)
-        except ImportError:
-            missing.append(name)
-    if not missing:
-        return
-    packages = dict.fromkeys(_PIP_NAMES.get(name.split(".")[0], name.split(".")[0]) for name in missing)
-    message = (
-        f"error: missing Python module(s): {', '.join(missing)}\n"
-        f"install with: python -m pip install {' '.join(packages)}\n"
-        f"(run it with the interpreter that runs this tool: {sys.executable})"
-    )
-    print(ascii_text(message), file=sys.stderr)
-    raise SystemExit(1)
-
-
-def _debugging() -> bool:
-    return os.environ.get("FORGE_DEBUG", "") not in ("", "0")
-
-
-def run_cli(main: Callable[..., Any], argv: Sequence[str] | None = None, *,
-            expected: tuple[type[BaseException], ...] = CLI_EXPECTED_ERRORS) -> int:
-    """Run a CLI ``main`` with the forge error convention and return its exit status (D26, D27).
-
-    utf8_stdio() runs first. ``main()`` is called, or ``main(argv)`` when
-    ``argv`` is given; its return value is the exit status (None means 0).
-    SystemExit passes through untouched, so argparse usage errors keep their
-    exit 2 with ``usage: ... error: ...`` (D26) and ``--help`` exits 0. An
-    ``expected`` error (default CLI_EXPECTED_ERRORS: OSError, ValueError, which
-    includes JSONDecodeError and UnicodeError, and Pillow's
-    DecompressionBombError) prints ``error: <message>`` and returns 1. Any
-    other exception prints ``error: internal error (<Type>: <message>)`` and
-    returns 1 (D27), and so does any other BaseException, such as the
-    pyo3_runtime.PanicException a Rust extension raises when it panics; Ctrl+C
-    prints ``error: interrupted`` and returns 130. Messages go to stderr as
-    ASCII, and tracebacks never reach the user unless ``FORGE_DEBUG=1``, which
-    re-raises for developers. A CLI whose output was published with status
-    ``fail`` returns ``EXIT_PUBLISHED_FAIL`` (4) from ``main`` itself: the
-    folder or report exists and says why (D26 returned 1 here). Exit 1 means
-    nothing usable was published; exit 3 is a missing generation route.
-
-    Use: ``if __name__ == "__main__": raise SystemExit(forge_core.run_cli(main))``.
-    """
-    utf8_stdio()
-    try:
-        status = main() if argv is None else main(argv)
-        return 0 if status is None else int(status)
-    except SystemExit:
-        raise
-    except KeyboardInterrupt:
-        if _debugging():
-            raise
-        print("error: interrupted", file=sys.stderr)
-        return 130
-    except BaseException as error:  # noqa: BLE001  the catch-all of D27: a bug still reads as one clean line
-        if _debugging():
-            raise
-        if isinstance(error, expected):
-            message = str(error) or type(error).__name__
-        else:
-            message = f"internal error ({type(error).__name__}: {error})"
-        print(ascii_text(f"error: {message}"), file=sys.stderr)
-        return 1
-
-
-def utc_timestamp(moment: datetime | None = None) -> str:
-    """RFC 3339 UTC time with milliseconds, such as ``2026-10-05T12:00:00.000Z`` (common timestamp).
-
-    ``moment`` defaults to now. An aware datetime is converted to UTC; a naive
-    one is taken to be UTC already, as media_ledger.utc_timestamp does.
-    """
-    if moment is None:
-        moment = datetime.now(timezone.utc)
-    elif moment.utcoffset() is not None:
-        moment = moment.astimezone(timezone.utc)
-    return (f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}T{moment.hour:02d}:{moment.minute:02d}:"
-            f"{moment.second:02d}.{moment.microsecond // 1000:03d}Z")
-
-
-# --------------------------------------------------------------------------- host API: progress and locks
-
-class Progress:
-    """Stage changes for a host: one JSON line each, appended to a progress file.
-
-    The file comes from ``path`` (a tool's ``--progress-file``), else from the
-    ``FORGE_PROGRESS_FILE`` environment variable; without either the reporter does
-    nothing. Each call appends ``{"t", "tool", "stage", "done", "total", "message"}``
-    (forge.progress.v1, host.schema.json: ``t`` an RFC 3339 UTC time, ``done`` and
-    ``total`` counts or null, ``message`` short ASCII-safe text or null) and flushes
-    it, so a host can tail the file while the tool runs. A call that repeats the last
-    line is skipped. Progress never touches stdout (the one summary line stays the
-    only stdout line) and never fails a run: when the file cannot be written, one
-    ``warning:`` line goes to stderr and the reporter turns itself off. Thread-safe.
-    """
-
-    def __init__(self, tool: str, path: str | os.PathLike | None = None):
-        raw = str(path).strip() if path is not None else os.environ.get(PROGRESS_ENV, "").strip()
-        self.tool = str(tool)
-        self.path: Path | None = Path(raw) if raw else None
-        self._last: tuple | None = None
-        self._lock = threading.Lock()
-
-    @property
-    def enabled(self) -> bool:
-        return self.path is not None
-
-    def __call__(self, stage: str, done: int | None = None, total: int | None = None,
-                 message: str | None = None) -> None:
-        if self.path is None:
-            return
-        key = (stage, done, total, message)
-        with self._lock:
-            if key == self._last or self.path is None:
-                return
-            self._last = key
-            line = {"t": utc_timestamp(), "tool": self.tool, "stage": str(stage),
-                    "done": None if done is None else int(done), "total": None if total is None else int(total),
-                    "message": None if message is None else ascii_text(str(message))[:300]}
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self.path, "a", encoding="utf-8", newline="\n") as stream:
-                    stream.write(json.dumps(line, ensure_ascii=True, allow_nan=False) + "\n")
-                    stream.flush()
-            except (OSError, ValueError) as error:
-                print(ascii_text(f"warning: the progress file {self.path.name} cannot be written "
-                                 f"({type(error).__name__}); progress is off for this run"), file=sys.stderr)
-                self.path = None
-
-
-def child_env_without_progress(env: dict[str, str] | None = None) -> dict[str, str]:
-    """A copy of ``env`` (default os.environ) without FORGE_PROGRESS_FILE: a tool that runs other forge
-    CLIs reports their stages itself, so one progress file holds one tool's stream."""
-    return {key: value for key, value in (os.environ if env is None else env).items() if key != PROGRESS_ENV}
-
-
-_LOCK_GUARD = threading.Lock()
-_LOCKS: dict[str, threading.Lock] = {}
-_HELD = threading.local()
-
-if os.name == "nt":
-    import msvcrt
-
-    def _try_lock(handle: Any) -> bool:
-        handle.seek(0)
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
-        return True
-
-    def _unlock(handle: Any) -> None:
-        handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-else:
-    import fcntl
-
-    def _try_lock(handle: Any) -> bool:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
-        return True
-
-    def _unlock(handle: Any) -> None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-
-@contextlib.contextmanager
-def file_lock(path: str | os.PathLike, *, timeout: float = LOCK_TIMEOUT_S) -> Iterator[None]:
-    """Hold an exclusive lock on the lock file ``path`` (created when missing, never deleted).
-
-    Threads of this process queue on a per-path lock and other processes on an OS lock of
-    the file's first byte (msvcrt on Windows, flock elsewhere), polled until ``timeout``
-    seconds, then TimeoutError. Re-entrant within one thread, so a helper that locks can
-    call another that locks the same file. Guard a read-modify-write of a shared JSON
-    file with it: read, change and write inside one ``with``.
-    """
-    key = os.path.normcase(os.path.abspath(os.fspath(path)))
-    held = getattr(_HELD, "keys", None)
-    if held is None:
-        held = _HELD.keys = {}
-    if held.get(key):
-        held[key] += 1
-        try:
-            yield
-        finally:
-            held[key] -= 1
-        return
-    with _LOCK_GUARD:
-        thread_lock = _LOCKS.setdefault(key, threading.Lock())
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    if not thread_lock.acquire(timeout=max(0.0, float(timeout))):
-        raise TimeoutError(f"{Path(key).name} stayed locked for {timeout:g} s")
-    try:
-        Path(key).parent.mkdir(parents=True, exist_ok=True)
-        with open(key, "a+b") as handle:
-            while not _try_lock(handle):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"{Path(key).name} is locked by another process (waited {timeout:g} s)")
-                time.sleep(0.05)
-            held[key] = 1
-            try:
-                yield
-            finally:
-                held.pop(key, None)
-                _unlock(handle)
-    finally:
-        thread_lock.release()
-
-
-# --------------------------------------------------------------------------- hashing, paths and JSON
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: str | os.PathLike) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(_CHUNK), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def portable_path(path: str | os.PathLike, base: str | os.PathLike) -> str:
-    """Return ``path`` as a POSIX path relative to the directory ``base`` (MAP-24).
-
-    Pass the directory that holds the manifest, not the manifest file. Inside
-    staged_output() the stage and the final directory share a parent, so either
-    gives the same answer. Without a relative route (another Windows drive) the
-    absolute POSIX path is returned.
-    """
-    target = Path(path).resolve()
-    try:
-        return Path(os.path.relpath(target, Path(base).resolve())).as_posix()
-    except ValueError:
-        return target.as_posix()
-
-
-# common.schema.json relPath: no leading slash, no drive letter or URL scheme, no backslash.
-_REL_PATH = re.compile(r"^(?!/)(?![A-Za-z][A-Za-z0-9+.-]*:)[^\\]+$")
-_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
-
-
-def manifest_path(path: str | os.PathLike, base: str | os.PathLike) -> str:
-    """``path`` as a common relPath for a manifest in the directory ``base`` (MAP-24, D30).
-
-    portable_path() when its answer is a relPath; otherwise (another drive or
-    UNC share, where portable_path returns an absolute path) only the file
-    name, bound to the content by the sha256 the caller records beside it.
-    Manifests never store absolute paths. One rule replaces the writers'
-    regexes (``^[A-Za-z]:``, ``^[A-Za-z][A-Za-z0-9+.-]*:``, PureWindowsPath
-    drives, map_bundle's relPath pattern): the result always matches
-    common.schema.json's relPath pattern. A name that is empty, ``.`` or
-    ``..`` is taken from the resolved path; a name that is still not a relPath
-    (a POSIX name such as ``a:b`` or ``a\\b``) raises ValueError.
-    """
-    relative = portable_path(path, base)
-    if _REL_PATH.match(relative):
-        return relative
-    name = Path(path).name
-    if name in ("", ".", ".."):
-        name = Path(path).resolve().name
-    if name in ("", ".", "..") or not _REL_PATH.match(name):
-        raise ValueError(f"{Path(path).as_posix()} has no relative route from {Path(base).as_posix()} and its "
-                         "name cannot be stored as a manifest-relative path; rename or move the file.")
-    return name
-
-
-def file_ref(path: str | os.PathLike, base: str | os.PathLike, *, sha256: str | None = None,
-             size: int | None = None) -> dict[str, Any]:
-    """A common fileRef ``{"path", "sha256", "bytes"}`` of ``path`` for a manifest in the directory ``base``.
-
-    ``path`` follows manifest_path(). ``sha256`` and ``size`` default to the
-    file's own; pass the values you already hold (for example of bytes you
-    just read or wrote) to bind the reference to exactly that content. A
-    passed digest is lower-cased and must be 64 hex digits.
-    """
-    path = Path(path)
-    if sha256:
-        digest = str(sha256).lower()
-        if not _SHA256_HEX.match(digest):
-            raise ValueError(f"sha256 must be 64 hexadecimal digits; got {sha256!r}.")
-    else:
-        digest = sha256_file(path)
-    if size is None:
-        length = path.stat().st_size
-    else:
-        length = operator.index(size)
-        if length < 0:
-            raise ValueError(f"size must be >= 0; got {size!r}.")
-    return {"path": manifest_path(path, base), "sha256": digest, "bytes": length}
-
-
-def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate key {key!r}")
-        result[key] = value
-    return result
-
-
-def _no_constant(name: str) -> Any:
-    raise ValueError(f"{name} is not valid JSON")
-
-
-def _finite_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError(f"{text} is not a finite JSON number")
-    return value
-
-
-def parse_json(data: bytes | bytearray | memoryview | str, *, strict: bool = False) -> Any:
-    """Parse a JSON document; bytes are UTF-8 with or without a BOM (``utf-8-sig``, D28).
-
-    A str may also start with a BOM (U+FEFF). ``strict`` additionally refuses
-    what JSON forbids but Python's json module accepts: duplicate object keys,
-    ``NaN``/``Infinity``/``-Infinity`` and number literals that overflow to
-    infinity (``1e999``), so a strict document always survives write_json.
-    Errors are ValueError (json.JSONDecodeError and UnicodeDecodeError are
-    subclasses) without the file name; the caller adds it.
-    """
-    if isinstance(data, (bytes, bytearray, memoryview)):
-        text = bytes(data).decode("utf-8-sig")
-    elif isinstance(data, str):
-        text = data[1:] if data.startswith("﻿") else data
-    else:
-        raise TypeError(f"parse_json needs bytes or str; got {type(data).__name__}.")
-    if not strict:
-        return json.loads(text)
-    return json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_no_constant,
-                      parse_float=_finite_float)
-
-
-def read_json(path: str | os.PathLike, *, strict: bool = False) -> Any:
-    """Read a JSON file as UTF-8 with an optional BOM (D28: PowerShell 5.1 writes one); see parse_json.
-
-    OSError (a missing or unreadable file) propagates unchanged; decoding and
-    syntax problems raise ValueError without the file name.
-    """
-    return parse_json(Path(path).read_bytes(), strict=strict)
-
-
-def _json_default(value: Any) -> Any:
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    hint = "; store paths with portable_path()" if isinstance(value, os.PathLike) else ""
-    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable{hint}")
-
-
-def json_bytes(data: Any) -> bytes:
-    """The exact bytes write_json writes for ``data`` (so a caller can hash a document before it lands)."""
-    return (json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False, default=_json_default)
-            + "\n").encode("utf-8")
-
-
-def replace_file(source: str | os.PathLike, target: str | os.PathLike, *,
-                 retry_s: float = REPLACE_RETRY_S) -> None:
-    """os.replace ``source`` onto ``target``, retrying a Windows sharing violation for up to ``retry_s`` seconds.
-
-    On Windows a rename onto a file fails with PermissionError (WinError 5 or 32) while any process
-    holds that file open (an ordinary ``open()`` does not share delete access), for example a host
-    that indexes a folder while a tool rewrites its state. Such readers hold the file for
-    milliseconds, so the replace is retried with a short backoff before the error is raised.
-    Elsewhere, and for every other error, this is os.replace.
-    """
-    deadline = time.monotonic() + max(0.0, float(retry_s))
-    delay = 0.002
-    while True:
-        try:
-            os.replace(source, target)
-            return
-        except PermissionError:
-            if os.name != "nt" or time.monotonic() >= deadline:
-                raise
-        time.sleep(delay)
-        delay = min(delay * 2, 0.025)   # many short tries: a busy reader leaves short gaps
-
-
-def write_json(path: str | os.PathLike, data: Any, *, no_clobber: bool = True) -> None:
-    """Write UTF-8 JSON (indent 2, ``ensure_ascii=False``, trailing newline).
-
-    numpy scalars and arrays are converted; NaN and infinity are refused so the
-    file stays valid for strict JSON readers such as browsers. With
-    ``no_clobber`` an existing file raises FileExistsError; otherwise the file
-    is replaced atomically (replace_file: a reader holding it open on Windows
-    is waited for, up to REPLACE_RETRY_S seconds).
-    """
-    payload = json_bytes(data)
-    path = Path(path)
-    if no_clobber:
-        with open(path, "xb") as stream:
-            try:
-                stream.write(payload)
-            except BaseException:
-                stream.close()
-                path.unlink(missing_ok=True)
-                raise
-        return
-    temporary = _create_unique(path.parent, f".{path.name}.", ".tmp")
-    try:
-        temporary.write_bytes(payload)
-        replace_file(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-# --------------------------------------------------------------------------- publishing
-
-_AT_FDCWD = -100
-_RENAME_NOREPLACE = 1  # linux/fs.h
-_RENAME_EXCL = 4  # macOS stdio.h, for renamex_np
-_NO_ATOMIC_RENAME = frozenset(
-    code for code in (errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", None),
-                      getattr(errno, "EOPNOTSUPP", None))
-    if code is not None
-)
-
-
-def _create_unique(parent: Path, prefix: str, suffix: str = "", *, directory: bool = False) -> Path:
-    """Create an empty file or directory with a random unused name, honouring the umask."""
-    for _ in range(100):
-        candidate = parent / f"{prefix}{secrets.token_hex(4)}{suffix}"
-        try:
-            if directory:
-                os.mkdir(candidate)
-            else:
-                os.close(os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0),
-                                 0o666))
-        except FileExistsError:
-            continue
-        return candidate
-    raise FileExistsError(errno.EEXIST, "Could not create a unique staging name", str(parent))
-
-
-@functools.lru_cache(maxsize=1)
-def _libc() -> ctypes.CDLL:
-    return ctypes.CDLL(None, use_errno=True)
-
-
-def _rename_noreplace(source: Path, target: Path) -> None:
-    """Rename atomically, refusing any existing ``target``; failures raise OSError with errno set."""
-    if os.name == "nt":
-        os.rename(source, target)  # MoveFileEx without REPLACE_EXISTING refuses even an empty directory
-        return
-    try:
-        libc = _libc()
-    except OSError as error:
-        raise OSError(errno.ENOSYS, f"libc unavailable: {error}", str(target)) from error
-    if sys.platform.startswith("linux"):
-        rename = getattr(libc, "renameat2", None)
-        argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        arguments = (_AT_FDCWD, os.fsencode(source), _AT_FDCWD, os.fsencode(target), _RENAME_NOREPLACE)
-    elif sys.platform == "darwin":
-        rename = getattr(libc, "renamex_np", None)
-        argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        arguments = (os.fsencode(source), os.fsencode(target), _RENAME_EXCL)
-    else:
-        rename = None
-    if rename is None:
-        raise OSError(errno.ENOSYS, "No atomic no-replace rename on this platform", str(target))
-    rename.argtypes = argtypes
-    rename.restype = ctypes.c_int
-    if rename(*arguments) != 0:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(target))
-
-
-def _publish_by_exclusive_mkdir(stage: Path, final: Path) -> None:
-    """Fallback publish: exclusive mkdir, move the children, remove the stage.
-
-    The mkdir refuses anything that already exists. Until the last child has
-    moved, other processes can see ``final`` partially populated, and a process
-    that writes into the brand-new ``final`` in that window can collide with a
-    child. On failure the moved children are returned to ``stage``.
-    """
-    os.mkdir(final)
-    moved: list[tuple[Path, Path]] = []
-    try:
-        for child in sorted(stage.iterdir()):
-            target = final / child.name
-            os.rename(child, target)
-            moved.append((target, child))
-        os.rmdir(stage)
-    except BaseException:
-        for target, child in reversed(moved):
-            with contextlib.suppress(OSError):
-                os.rename(target, child)
-        with contextlib.suppress(OSError):
-            os.rmdir(final)
-        raise
-
-
-def publish_directory_no_replace(stage: str | os.PathLike, final: str | os.PathLike) -> None:
-    """Publish the finished directory ``stage`` as ``final`` without replacing anything (F-03).
-
-    ``stage`` must sit on the same filesystem as ``final``; staged_output()
-    creates it beside ``final``. The rename is atomic where the OS has a
-    no-replace rename: os.rename on Windows, renameat2(RENAME_NOREPLACE) on
-    Linux, renamex_np(RENAME_EXCL) on macOS. When that primitive fails with
-    EINVAL, ENOTSUP or ENOSYS (WSL drvfs mounts such as /mnt/c, some network
-    filesystems, old kernels) the publish falls back to an exclusive mkdir and
-    moving the children, which is not atomic: see _publish_by_exclusive_mkdir.
-    An existing ``final``, even an empty directory created by a racing process,
-    always raises FileExistsError and leaves ``stage`` untouched.
-    """
-    stage, final = Path(stage), Path(final)
-    if os.path.lexists(final):
-        raise FileExistsError(errno.EEXIST, "Refusing to replace existing output", str(final))
-    try:
-        _rename_noreplace(stage, final)
-    except OSError as error:
-        if error.errno not in _NO_ATOMIC_RENAME:
-            raise
-        _publish_by_exclusive_mkdir(stage, final)
-
-
-def _copy_exclusive(source: Path, destination: Path) -> None:
-    """Copy into a file that must not exist yet (open 'xb'), fsync, remove our partial copy on failure."""
-    with open(source, "rb") as input_file:
-        output_file = open(destination, "xb")
-        try:
-            with output_file:
-                shutil.copyfileobj(input_file, output_file, _CHUNK)
-                output_file.flush()
-                os.fsync(output_file.fileno())
-        except BaseException:
-            destination.unlink(missing_ok=True)
-            raise
-
-
-def publish_file_no_replace(src: str | os.PathLike, dst: str | os.PathLike) -> None:
-    """Publish a complete copy of ``src`` as ``dst``, never replacing ``dst``.
-
-    The copy is written and fsynced beside ``dst`` and then hard-linked into
-    place, so readers see either nothing or the whole file. Where hard links
-    are unavailable (FAT/exFAT, some network or WSL mounts) it falls back to
-    an exclusive ``open('xb')`` + fsync, which still never replaces but may be
-    observed half-written. ``src`` is left in place. Callers publishing several
-    sidecars roll back the ones already published when a later step fails.
-    """
-    src, dst = Path(src), Path(dst)
-    if os.path.lexists(dst):
-        raise FileExistsError(errno.EEXIST, "Refusing to replace existing file", str(dst))
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    temporary = _create_unique(dst.parent, f".{dst.name}.", ".staged")
-    try:
-        with open(src, "rb") as input_file, open(temporary, "wb") as output_file:
-            shutil.copyfileobj(input_file, output_file, _CHUNK)
-            output_file.flush()
-            os.fsync(output_file.fileno())
-        try:
-            os.link(temporary, dst)
-        except FileExistsError:
-            raise
-        except (OSError, AttributeError, NotImplementedError):
-            _copy_exclusive(temporary, dst)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-@contextlib.contextmanager
-def staged_output(final: str | os.PathLike, prefix: str = "") -> Iterator[Path]:
-    """Yield a new stage directory beside ``final``; publish it as ``final`` on a clean exit.
-
-    ``final`` must not exist. Work and QA happen inside the stage. On any
-    exception, including a failed publish, the stage is deleted and ``final``
-    is never created, so a failed run leaves nothing behind. The stage shares
-    ``final``'s parent, so relative paths computed inside it stay valid.
-    """
-    final = Path(final)
-    if final.name in ("", ".", ".."):
-        raise ValueError(f"Output directory needs a name: {final}")
-    final = final.parent.resolve() / final.name
-    if os.path.lexists(final):
-        raise FileExistsError(errno.EEXIST, "Refusing to replace existing output", str(final))
-    final.parent.mkdir(parents=True, exist_ok=True)
-    stage = _create_unique(final.parent, f".{prefix}{final.name}.stage-", directory=True)
-    try:
-        yield stage
-        publish_directory_no_replace(stage, final)
-    finally:
-        if os.path.lexists(stage):
-            shutil.rmtree(stage, ignore_errors=True)
-
-
-# --------------------------------------------------------------------------- image I/O
+# --------------------------------------------------------------------------- 读写图片
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _SIXTEEN_BIT_GREY = ("I;16", "I;16B", "I;16L", "I;16N")
@@ -777,17 +105,15 @@ def _to_rgba8(image: Image.Image, bit_depth: int) -> tuple[Image.Image, str]:
     return image.convert("RGBA"), f"{note} -> RGBA{decoder_shift}"
 
 
-def load_rgba(path: str | os.PathLike, *, allow_animated: bool = False) -> tuple[Image.Image, dict[str, Any]]:
-    """Load a still image as 8-bit straight-alpha RGBA, with provenance (S16, S23, MAP-19).
+def load_rgba(path: files.StrPath, *, allow_animated: bool = False) -> tuple[Image.Image, dict[str, Any]]:
+    """读一张静态图，转成 8 位直通透明度的 RGBA，并给出来源信息（S16, S23, MAP-19）。
 
-    Accepts RGB(A), palette PNGs with tRNS (including 1/2/4-bit), P/PA, L/LA,
-    1-bit, 16-bit grey (high byte, ``>> 8``), 16-bit RGB(A) (high byte, taken
-    by Pillow's decoder) and CMYK (naive conversion). Animated inputs raise
-    ValueError unless ``allow_animated``, which loads frame 0. RGB hidden under
-    alpha 0 is kept as stored; EXIF orientation and ICC profiles are ignored.
+    接受 RGB(A)、带 tRNS 的调色板 PNG（含 1/2/4 位）、P/PA、L/LA、1 位、16 位灰度（取高字节 `>> 8`）、
+    16 位 RGB(A)（Pillow 解码时取高字节）和 CMYK（粗略转换）。动图抛 ValueError，`allow_animated`
+    时读第 0 帧。透明度为 0 处的 RGB 原样保留；忽略 EXIF 方向和 ICC。
 
-    The provenance dict holds ``path``, ``sha256``, ``bytes``, ``format``,
-    ``source_mode``, ``bit_depth``, ``size``, ``frames`` and ``conversion``.
+    来源信息有 `path`、`sha256`、`bytes`、`format`、`source_mode`、`bit_depth`、`size`、`frames`
+    和 `conversion`。
     """
     path = Path(path)
     raw = path.read_bytes()
@@ -800,7 +126,7 @@ def load_rgba(path: str | os.PathLike, *, allow_animated: bool = False) -> tuple
         image, conversion = _to_rgba8(source, bit_depth)
         info = {
             "path": path.resolve().as_posix(),
-            "sha256": sha256_bytes(raw),
+            "sha256": files.sha256_bytes(raw),
             "bytes": len(raw),
             "format": source.format,
             "source_mode": source.mode,
@@ -812,12 +138,11 @@ def load_rgba(path: str | os.PathLike, *, allow_animated: bool = False) -> tuple
     return image, info
 
 
-def save_png(img: Image.Image | np.ndarray, path: str | os.PathLike, *, zero_transparent_rgb: bool = True) -> None:
-    """Write an 8-bit RGBA, RGB, LA or L PNG deterministically, without metadata chunks.
+def save_png(img: Image.Image | npt.NDArray[Any], path: files.StrPath, *, zero_transparent_rgb: bool = True) -> None:
+    """确定性地写 8 位 RGBA、RGB、LA 或 L 的 PNG，不带元数据块。
 
-    Only IHDR, IDAT and IEND are written (no text, time, ICC or EXIF carried
-    over from the source). RGB under alpha 0 is zeroed unless
-    ``zero_transparent_rgb`` is False. Indexed PNG is not written here.
+    只写 IHDR、IDAT、IEND（不带来源图的文字、时间、ICC、EXIF）。透明度为 0 处的 RGB 清零，除非
+    `zero_transparent_rgb` 为 False。这里不写索引色 PNG。
     """
     image = img if isinstance(img, Image.Image) else Image.fromarray(np.asarray(img))
     if image.mode not in ("RGBA", "RGB", "LA", "L"):
@@ -833,20 +158,19 @@ def save_png(img: Image.Image | np.ndarray, path: str | os.PathLike, *, zero_tra
     Path(path).write_bytes(buffer.getvalue())
 
 
-# --------------------------------------------------------------------------- masks and components
+# --------------------------------------------------------------------------- 掩码和连通块
 
-def _scipy_ndimage() -> Any:
+def _scipy_ndimage() -> ModuleType | None:
     """scipy.ndimage, or None when scipy is missing or FORGE_CORE_NO_SCIPY forces the numpy fallback."""
     if os.environ.get("FORGE_CORE_NO_SCIPY", "") not in ("", "0"):
         return None
     try:
-        from scipy import ndimage
+        return importlib.import_module("scipy.ndimage")
     except ImportError:
         return None
-    return ndimage
 
 
-def _alpha_plane(source: Any) -> np.ndarray:
+def _alpha_plane(source: ImageInput) -> npt.NDArray[Any]:
     """2-D alpha (or mask) plane of an Image or array; images without alpha count as opaque."""
     if isinstance(source, Image.Image):
         if source.mode in ("L", "1"):
@@ -864,12 +188,12 @@ def _alpha_plane(source: Any) -> np.ndarray:
     raise ValueError(f"Expected an alpha plane, a mask or an RGBA image; got shape {array.shape}.")
 
 
-def _as_mask(mask: Any) -> np.ndarray:
+def _as_mask(mask: ImageInput) -> BoolArray:
     plane = _alpha_plane(mask)
     return plane if plane.dtype == bool else plane > 0
 
 
-def _mask_bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
+def _mask_bbox(mask: BoolArray) -> Box | None:
     rows = np.flatnonzero(mask.any(axis=1))
     if rows.size == 0:
         return None
@@ -877,18 +201,19 @@ def _mask_bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
     return int(columns[0]), int(rows[0]), int(columns[-1]) + 1, int(rows[-1]) + 1
 
 
-def subject_mask(alpha: Any, threshold: int = ALPHA_GEOMETRY_THRESHOLD) -> np.ndarray:
-    """Pixels that count for geometry: ``alpha > threshold`` (S01). Boolean input is returned as is."""
+def subject_mask(alpha: ImageInput, threshold: int = ALPHA_GEOMETRY_THRESHOLD) -> BoolArray:
+    """算几何时算主体的像素：`alpha > threshold`（S01）。传入布尔掩码时原样（复制）返回。"""
     plane = _alpha_plane(alpha)
     return plane.copy() if plane.dtype == bool else plane > threshold
 
 
-def subject_bbox(alpha: Any, threshold: int = ALPHA_GEOMETRY_THRESHOLD) -> tuple[int, int, int, int] | None:
-    """``(x0, y0, x1, y1)`` of subject_mask(alpha, threshold), or None when it is empty."""
+def subject_bbox(alpha: ImageInput, threshold: int = ALPHA_GEOMETRY_THRESHOLD) -> Box | None:
+    """subject_mask(alpha, threshold) 的外框 `(x0, y0, x1, y1)`；没有主体时返回 None。"""
     return _mask_bbox(subject_mask(alpha, threshold))
 
 
-def _hook_and_compress(count: int, first: np.ndarray, second: np.ndarray) -> np.ndarray:
+def _hook_and_compress(count: int, first: npt.NDArray[np.int64],
+                       second: npt.NDArray[np.int64]) -> npt.NDArray[np.int64]:
     """Union-find over ``count`` nodes and edges first[i]-second[i], fully vectorised.
 
     Each round hooks every root to the smallest root it touches, then
@@ -913,7 +238,7 @@ def _hook_and_compress(count: int, first: np.ndarray, second: np.ndarray) -> np.
     return parent
 
 
-def _label_runs(mask: np.ndarray, connectivity: int) -> tuple[np.ndarray, int]:
+def _label_runs(mask: BoolArray, connectivity: int) -> tuple[npt.NDArray[np.int32], int]:
     """Numpy run-length union-find labelling; labels follow raster order like scipy.ndimage.label."""
     height, width = mask.shape
     labels = np.zeros((height, width), np.int32)
@@ -951,37 +276,34 @@ def _label_runs(mask: np.ndarray, connectivity: int) -> tuple[np.ndarray, int]:
     return labels, int(rank[-1])
 
 
-def label_components(mask: Any, connectivity: int = 8) -> tuple[np.ndarray, int]:
-    """Label connected True pixels: ``(labels int32, count)`` with labels 1..count in raster order.
+def label_components(mask: npt.ArrayLike, connectivity: int = 8) -> tuple[npt.NDArray[np.int32], int]:
+    """给连通的 True 像素编号：返回 `(int32 标号, 个数)`，标号 1..个数按光栅顺序。
 
-    8-connectivity is the default so 1-px diagonal strokes stay whole (S04,
-    MAP-06). Uses scipy.ndimage when available; otherwise, or with
-    ``FORGE_CORE_NO_SCIPY=1``, an equivalent numpy run-length union-find.
+    默认 8 连通，1 像素宽的斜线不会断（S04, MAP-06）。有 scipy 时用 scipy.ndimage，否则（或设了
+    `FORGE_CORE_NO_SCIPY=1`）用等价的 numpy 游程并查集。
     """
     if connectivity not in (4, 8):
         raise ValueError(f"connectivity must be 4 or 8; got {connectivity!r}.")
-    mask = np.asarray(mask, dtype=bool)
-    if mask.ndim != 2:
-        raise ValueError(f"label_components needs a 2-D mask; got shape {mask.shape}.")
-    if mask.size == 0:
-        return np.zeros(mask.shape, np.int32), 0
+    array = np.asarray(mask, dtype=bool)
+    if array.ndim != 2:
+        raise ValueError(f"label_components needs a 2-D mask; got shape {array.shape}.")
+    if array.size == 0:
+        return np.zeros(array.shape, np.int32), 0
     ndimage = _scipy_ndimage()
     if ndimage is None:
-        return _label_runs(mask, connectivity)
+        return _label_runs(array, connectivity)
     structure = np.ones((3, 3), bool) if connectivity == 8 else ndimage.generate_binary_structure(2, 1)
-    labels, count = ndimage.label(mask, structure=structure)
-    return labels.astype(np.int32, copy=False), int(count)
+    labels, count = ndimage.label(array, structure=structure)
+    return np.asarray(labels).astype(np.int32, copy=False), int(count)
 
 
-def connected_components(alpha_or_rgba: Any, *, threshold: int = 0, min_area: int = 1, connectivity: int = 8,
-                         with_masks: bool = False) -> list[dict[str, Any]]:
-    """Components of ``alpha > threshold``, largest first (ties keep raster order).
+def connected_components(alpha_or_rgba: ImageInput, *, threshold: int = 0, min_area: int = 1,
+                         connectivity: int = 8, with_masks: bool = False) -> list[dict[str, Any]]:
+    """`alpha > threshold` 的连通块，大的在前（一样大的保持光栅顺序）。
 
-    Accepts an alpha plane, a boolean mask (threshold ignored), an RGBA array
-    or an Image. Each dict holds ``label`` (as in label_components), ``area``,
-    ``bbox`` ``(x0, y0, x1, y1)`` and ``touches_edge``; with ``with_masks`` it
-    also holds ``mask``, a boolean array cropped to ``bbox``. Components
-    smaller than ``min_area`` are omitted.
+    接受透明度平面、布尔掩码（此时忽略 threshold）、RGBA 数组或 Pillow 图片。每项有 `label`（同
+    label_components）、`area`、`bbox` `(x0, y0, x1, y1)` 和 `touches_edge`；`with_masks` 时还有 `mask`，
+    是裁到 `bbox` 的布尔数组。小于 `min_area` 的块不列出。
     """
     plane = _alpha_plane(alpha_or_rgba)
     mask = plane if plane.dtype == bool else plane > threshold
@@ -1016,37 +338,35 @@ def connected_components(alpha_or_rgba: Any, *, threshold: int = 0, min_area: in
     return components
 
 
-def _mask2d(mask: Any, name: str) -> np.ndarray:
+def _mask2d(mask: npt.ArrayLike, name: str) -> BoolArray:
     array = np.asarray(mask, dtype=bool)
     if array.ndim != 2:
         raise ValueError(f"{name} needs a 2-D mask; got shape {array.shape}.")
     return array
 
 
-def dilate_square(mask: Any, radius: int) -> np.ndarray:
-    """Chebyshev (square) dilation of a mask by ``radius`` px, from a summed-area table (D30).
+def dilate_square(mask: npt.ArrayLike, radius: int) -> BoolArray:
+    """按切比雪夫距离（方形）把掩码膨胀 `radius` 像素，用积分图一遍算完（D30）。
 
-    A pixel is True when a True pixel lies within ``radius`` px in x and in y.
-    Windows are clipped at the canvas, so the exterior never counts: on a mask
-    this equals Pillow's MaxFilter(2 * radius + 1). ``radius`` <= 0 returns a
-    copy. One pass for any radius; a radius beyond the image is clamped, which
-    changes nothing. Non-boolean masks mean ``!= 0``.
+    某像素在 x、y 方向 `radius` 像素内有 True 时为 True。窗口在画布边上截断，画布外从不算数：对掩码
+    来说等于 Pillow 的 MaxFilter(2 * radius + 1)。`radius` <= 0 返回副本；超出图片的半径会被截到图片
+    大小，结果不变。非布尔掩码按 `!= 0` 算。
     """
-    mask = _mask2d(mask, "dilate_square")
-    radius = min(operator.index(radius), max(mask.shape, default=0))
-    if radius <= 0 or mask.size == 0:
-        return mask.copy()
+    array = _mask2d(mask, "dilate_square")
+    radius = min(operator.index(radius), max(array.shape, default=0))
+    if radius <= 0 or array.size == 0:
+        return array.copy()
     size = 2 * radius + 1
-    accumulator = np.int32 if mask.size < 2 ** 31 else np.int64  # the table never exceeds the True count
-    table = np.pad(np.pad(mask, radius).astype(accumulator).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    padded = np.pad(array, radius)
+    # the table never exceeds the True count
+    counts: npt.NDArray[np.signedinteger[Any]] = (
+        padded.astype(np.int32) if array.size < 2 ** 31 else padded.astype(np.int64))
+    table = np.pad(counts.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
     window = table[size:, size:] - table[:-size, size:] - table[size:, :-size] + table[:-size, :-size]
-    return window > 0
+    return np.asarray(window > 0)
 
 
-_dilate_square = dilate_square  # the 1.0 private name, used by alpha_hygiene
-
-
-def _grow8(mask: np.ndarray) -> np.ndarray:
+def _grow8(mask: BoolArray) -> BoolArray:
     """One 3 x 3 (8-neighbour) dilation step; the canvas exterior never counts."""
     grown = mask.copy()
     grown[:, 1:] |= mask[:, :-1]
@@ -1057,25 +377,22 @@ def _grow8(mask: np.ndarray) -> np.ndarray:
     return result
 
 
-def distance_to(mask: Any, cap: int) -> np.ndarray:
-    """Chebyshev (8-neighbour) distance from every pixel to the nearest True pixel of ``mask``, capped (D30).
+def distance_to(mask: npt.ArrayLike, cap: int) -> npt.NDArray[np.integer[Any]]:
+    """每个像素到掩码里最近的 True 像素的切比雪夫（8 邻域）距离，封顶到 `cap`（D30）。
 
-    Pixels farther than ``cap``, and every pixel of an empty mask, get
-    ``cap + 1``; the canvas exterior is not part of the mask. The dtype is
-    uint8 while ``cap + 1`` fits (cap <= 254), then uint16, then int32. For
-    every ``r <= cap``, ``distance_to(mask, cap) <= r`` equals
-    ``dilate_square(mask, r)``. Ring by ring, so the cost grows with ``cap``
-    (it stops early once nothing new is reached): meant for small caps such as
-    forge_matte's alpha and colour bands.
+    比 `cap` 远的像素，以及空掩码的所有像素，都是 `cap + 1`；画布外不算掩码。`cap + 1` 放得下时
+    （cap <= 254）类型是 uint8，再大是 uint16，再大是 int32。对每个 `r <= cap`，
+    `distance_to(mask, cap) <= r` 等于 `dilate_square(mask, r)`。一圈一圈往外算，开销随 `cap` 增长
+    （没有新像素可达就提前停），适合小的 cap，比如抠图里的透明度带和颜色带。
     """
-    mask = _mask2d(mask, "distance_to")
+    array = _mask2d(mask, "distance_to")
     cap = operator.index(cap)
     if cap < 0:
         raise ValueError(f"cap must be >= 0; got {cap}.")
     dtype = np.uint8 if cap < 255 else (np.uint16 if cap < 65535 else np.int32)
-    distance = np.full(mask.shape, cap + 1, dtype)
-    distance[mask] = 0
-    reached = mask.copy()
+    distance: npt.NDArray[np.integer[Any]] = np.full(array.shape, cap + 1, dtype)
+    distance[array] = 0
+    reached = array.copy()
     for step in range(1, cap + 1):
         grown = _grow8(reached)
         new = grown & ~reached
@@ -1086,16 +403,13 @@ def distance_to(mask: Any, cap: int) -> np.ndarray:
     return distance
 
 
-def merge_rects(mask: Any) -> list[tuple[int, int, int, int]]:
-    """Cover the True cells of a 2-D grid with disjoint rectangles ``(x, y, w, h)``; their union is exact (D30).
+def merge_rects(mask: npt.ArrayLike) -> list[tuple[int, int, int, int]]:
+    """用互不重叠的矩形 `(x, y, w, h)` 盖住二维格子里的 True 格，并集恰好等于掩码（D30）。
 
-    The greedy cover of B13's map_bundle.merge_rects, rectangle for rectangle:
-    rows are scanned top to bottom, and each maximal run of uncovered True
-    cells in a row starts a rectangle that grows downward while every cell
-    under the run stays True. Rectangles are listed by their top row, then
-    left to right. Vectorised per row: a run grows by the shortest downward
-    run of True cells beneath it (cells below a run can never be covered yet,
-    because an earlier rectangle reaching them would also cover the run).
+    和 B13 的 map_bundle.merge_rects 的贪心覆盖逐个矩形相同：从上往下扫行，每行里每段还没盖住的
+    连续 True 格开一个矩形，只要下面整段都是 True 就往下长。矩形按顶行、再从左到右排列。按行向量化：
+    一段往下长的高度是它下面各列连续 True 的最短长度（一段下面的格子不可能已经被盖住，因为盖住它们
+    的矩形也会盖住这一段）。
     """
     blocked = _mask2d(mask, "merge_rects")
     rows, cols = blocked.shape
@@ -1116,11 +430,12 @@ def merge_rects(mask: Any) -> list[tuple[int, int, int, int]]:
         starts, ends = edges[0::2], edges[1::2]
         heights = np.minimum.reduceat(down[y], edges)[0::2]  # the sentinel column keeps every index valid
         covered_until[free] = np.repeat(y + heights, ends - starts)
-        rects.extend(zip(starts.tolist(), [y] * len(starts), (ends - starts).tolist(), heights.tolist()))
+        rects.extend(zip(starts.tolist(), [y] * len(starts), (ends - starts).tolist(), heights.tolist(),
+                         strict=True))
     return rects
 
 
-def _rgba_array(source: Any) -> np.ndarray:
+def _rgba_array(source: ImageInput) -> UInt8Array:
     """8-bit straight-alpha RGBA array view of an Image or array; premultiplied modes are refused."""
     if isinstance(source, Image.Image):
         if source.mode in ("RGBa", "La"):
@@ -1134,17 +449,14 @@ def _rgba_array(source: Any) -> np.ndarray:
     return array
 
 
-def alpha_hygiene(rgba: Any, mode: str = "both", floor: int = 4, solid_min: int = 32,
+def alpha_hygiene(rgba: ImageInput, mode: str = "both", floor: int = 4, solid_min: int = 32,
                   attach_radius: int = 2) -> tuple[Image.Image, dict[str, Any]]:
-    """Remove generator alpha noise without touching visible art (DOC-04, report v2 P1-4).
+    """去掉模型生成的透明度噪点，可见的画面一个像素不动（DOC-04, report v2 P1-4）。
 
-    ``floor`` zeroes pixels with ``0 < alpha <= floor``. ``detached`` removes
-    8-connected ``alpha > 0`` islands with no pixel within ``attach_radius``
-    (Chebyshev) of a solid pixel (``alpha >= solid_min``), so faint glow that
-    hugs the art survives. ``both`` applies floor, then detached. Removed
-    pixels become (0, 0, 0, 0); every other pixel is unchanged. The report
-    holds ``floor_px``, ``detached_px``, ``detached_components`` and
-    ``max_removed_alpha`` with the settings used.
+    `floor` 把 `0 < alpha <= floor` 的像素清零。`detached` 去掉 8 连通的 `alpha > 0` 孤岛：它离实心像素
+    （`alpha >= solid_min`）的切比雪夫距离超过 `attach_radius` 时才去掉，所以贴着画面的淡光会留下。
+    `both` 先 floor 再 detached。去掉的像素变成 (0, 0, 0, 0)，其他像素不变。报告里有 `floor_px`、
+    `detached_px`、`detached_components`、`max_removed_alpha` 和所用的参数。
     """
     if mode not in HYGIENE_MODES:
         raise ValueError(f"Unknown hygiene mode {mode!r}; use one of {', '.join(HYGIENE_MODES)}.")
@@ -1165,7 +477,7 @@ def alpha_hygiene(rgba: Any, mode: str = "both", floor: int = 4, solid_min: int 
         labels, count = label_components(visible, 8)
         if count:
             anchored = np.zeros(count + 1, bool)
-            anchored[labels[_dilate_square(visible & (alpha >= solid_min), attach_radius)]] = True
+            anchored[labels[dilate_square(visible & (alpha >= solid_min), attach_radius)]] = True
             anchored[0] = True
             detached = ~anchored[labels]
             report["detached_px"] = int(detached.sum())
@@ -1177,41 +489,16 @@ def alpha_hygiene(rgba: Any, mode: str = "both", floor: int = 4, solid_min: int 
     return Image.fromarray(pixels), report
 
 
-# --------------------------------------------------------------------------- rounding and screen aspect
+# --------------------------------------------------------------------------- 屏幕比例
 
-_HALF = Fraction(1, 2)
-_DECIMAL_HALF = decimal.Decimal("0.5")
 _ASPECT = re.compile(r"\s*([0-9]*\.?[0-9]+)\s*(?:[:/]\s*([0-9]*\.?[0-9]+))?\s*")
 
 
-def round_half_up(value: Any) -> int:
-    """Nearest integer with halves rounded up, ``floor(value + 1/2)``: 2.5 -> 3, -2.5 -> -2 (MAP-21, D30).
+def parse_aspect(text: object) -> tuple[float, float]:
+    """屏幕比例，返回 `(宽的份数, 高的份数)`：`16:9`、`19.5:9`、`16/9`，或比值如 `1.7778`。
 
-    Never banker's rounding. Integers come back unchanged; Fractions (any
-    exact rational) and Decimals round exactly. Floats, numpy floats
-    included, compute ``floor(value + 0.5)`` in floating point exactly as the
-    private copies did, so the one float below a half that the addition
-    rounds up (0.49999999999999994) gives 1; pass a Fraction for exact
-    rational timing. NaN raises ValueError and infinity OverflowError.
-    """
-    if isinstance(value, numbers.Integral):
-        return int(value)
-    if isinstance(value, numbers.Rational):
-        return int(math.floor(value + _HALF))
-    if isinstance(value, decimal.Decimal):
-        return int(math.floor(value + _DECIMAL_HALF))
-    return int(math.floor(value + 0.5))
-
-
-_round_half_up = round_half_up  # the 1.0 private name
-
-
-def parse_aspect(text: Any) -> tuple[float, float]:
-    """A screen aspect as ``(width share, height share)``: ``16:9``, ``19.5:9``, ``16/9`` or a ratio such as ``1.7778``.
-
-    Shares are kept, not divided, so ``19.5:9`` on 540 rows is exactly 1170
-    columns. Anything else, or a share that is zero or not finite, raises
-    ValueError.
+    保留份数而不是相除，所以 `19.5:9` 在 540 行上正好是 1170 列。其他写法，或某一份是 0、不是有限数，
+    抛 ValueError。
     """
     match = _ASPECT.fullmatch(str(text))
     if not match:
@@ -1223,11 +510,10 @@ def parse_aspect(text: Any) -> tuple[float, float]:
 
 
 def aspect_viewport(viewport: Sequence[float], aspect: Sequence[float], policy: str) -> list[float]:
-    """``[width, height]`` a screen of ``aspect`` shows for a ``viewport`` designed at another aspect.
+    """按另一种比例设计的视口 `viewport`，在 `aspect` 的屏幕上显示的 `[宽, 高]`。
 
-    ``expand`` keeps the whole designed viewport and grows the other side,
-    ``fixed-height`` keeps the height and ``fixed-width`` the width (see
-    ASPECT_POLICIES). ``aspect`` is a parse_aspect() pair.
+    `expand` 保留整个设计视口、把另一边放大，`fixed-height` 保持高度，`fixed-width` 保持宽度（见
+    ASPECT_POLICIES）。`aspect` 是 parse_aspect() 给的一对份数。
     """
     if policy not in ASPECT_POLICIES:
         raise ValueError(f"Unknown aspect policy {policy!r}; use one of {', '.join(ASPECT_POLICIES)}.")
@@ -1240,11 +526,10 @@ def aspect_viewport(viewport: Sequence[float], aspect: Sequence[float], policy: 
 
 def cover_window(size: Sequence[float], aspect: Sequence[float], zoom: float = 1.0,
                  focus: Sequence[float] = (0.5, 0.5)) -> tuple[float, float, float, float]:
-    """The part ``(x0, y0, x1, y1)`` of a ``size`` plate that a cover-cropping runtime shows on an ``aspect`` screen.
+    """按"铺满裁切"显示时，`size` 大小的底图在 `aspect` 屏幕上露出的部分 `(x0, y0, x1, y1)`。
 
-    The largest window of the screen's aspect that fits the plate, divided by
-    a plate-pan ``zoom`` (> 0), placed at ``focus`` (0..1 in x and y; 0.5, 0.5
-    centres it, as ImageOps.fit does) (game-opus55 drawCoverR).
+    取底图里放得下的最大的屏幕比例窗口，除以平移缩放 `zoom`（> 0），放在 `focus`（x、y 都是 0..1；
+    0.5, 0.5 居中，和 ImageOps.fit 一样）（game-opus55 drawCoverR）。
     """
     zoom = float(zoom)
     if not math.isfinite(zoom) or zoom <= 0:
@@ -1260,14 +545,12 @@ def cover_window(size: Sequence[float], aspect: Sequence[float], zoom: float = 1
     return left, top, left + window_w, top + window_h
 
 
-# --------------------------------------------------------------------------- anchors and grids
+# --------------------------------------------------------------------------- 对位点和格子
 
+def ground_row(mask: ImageInput, *, min_run: int = 1) -> int:
+    """地面线：最低一条"稳定行"的下边缘，即那一行的行号 + 1（S14）。
 
-def ground_row(mask: Any, *, min_run: int = 1) -> int:
-    """Ground line: bottom edge of the lowest stable row, i.e. that row's index + 1 (S14).
-
-    A row is stable when it holds at least ``min_run`` mask pixels; raise
-    ``min_run`` to ignore thin tips or specks below the feet.
+    至少有 `min_run` 个掩码像素的行算稳定；调大 `min_run` 可以忽略脚下细小的尖角或杂点。
     """
     rows = np.flatnonzero(_as_mask(mask).sum(axis=1) >= max(1, min_run))
     if rows.size == 0:
@@ -1275,31 +558,26 @@ def ground_row(mask: Any, *, min_run: int = 1) -> int:
     return int(rows[-1]) + 1
 
 
-def anchor_from_mask(mask: Any, mode: str = "feet", band_rows: int = 12,
+def anchor_from_mask(mask: ImageInput, mode: str = "feet", band_rows: int = 12,
                      subject_bbox: Sequence[int] | None = None, *, min_run: int = 1) -> tuple[float, float]:
-    """Registration anchor ``(x, y)`` of a subject mask, in continuous pixel coordinates.
+    """主体掩码的对位点 `(x, y)`，连续像素坐标。
 
-    ``feet``: median column of the support band, on the ground line.
-    ``stance``: midpoint of the support band's horizontal extent, on the
-    ground line; it mirrors exactly, so a turn does not slide the feet.
-    ``bbox``: horizontal centre and bottom edge of the bounding box.
-    ``centroid``: mean pixel centre. ``center``: centre of the bounding box.
-    The support band is the ``band_rows`` rows above ground_row(); scale it
-    with the subject height. ``subject_bbox`` restricts every mode to that box
-    (the selected component's), so a weapon outside it cannot move the
-    anchor (S15).
+    `feet`：支撑带里像素列的中位数，y 在地面线上。`stance`：支撑带横向范围的中点，y 在地面线上；它完全
+    镜像对称，转身时脚不会滑。`bbox`：外框的水平中心和下边缘。`centroid`：像素中心的平均。`center`：
+    外框中心。支撑带是 ground_row() 上面的 `band_rows` 行，按主体高度缩放。给了 `subject_bbox` 时每种
+    方式都只看这个框（选中的那个连通块的框），框外的武器不会拉动对位点（S15）。
     """
     if mode not in ANCHOR_MODES:
         raise ValueError(f"Unknown anchor mode {mode!r}; use one of {', '.join(ANCHOR_MODES)}.")
     if band_rows < 1:
         raise ValueError("band_rows must be at least 1.")
-    mask = _as_mask(mask)
+    plane = _as_mask(mask)
     if subject_bbox is not None:
         left, top, right, bottom = (max(0, int(value)) for value in subject_bbox)
-        restricted = np.zeros_like(mask)
-        restricted[top:bottom, left:right] = mask[top:bottom, left:right]
-        mask = restricted
-    box = _mask_bbox(mask)
+        restricted = np.zeros_like(plane)
+        restricted[top:bottom, left:right] = plane[top:bottom, left:right]
+        plane = restricted
+    box = _mask_bbox(plane)
     if box is None:
         raise ValueError("anchor_from_mask needs a non-empty mask.")
     x0, y0, x1, y1 = box
@@ -1308,21 +586,20 @@ def anchor_from_mask(mask: Any, mode: str = "feet", band_rows: int = 12,
     if mode == "bbox":
         return (x0 + x1) / 2, float(y1)
     if mode == "centroid":
-        ys, xs = np.nonzero(mask)
+        ys, xs = np.nonzero(plane)
         return float(xs.mean()) + 0.5, float(ys.mean()) + 0.5
-    ground = ground_row(mask, min_run=min_run)
-    band = mask[max(0, ground - band_rows):ground]
+    ground = ground_row(plane, min_run=min_run)
+    band = plane[max(0, ground - band_rows):ground]
     if mode == "stance":
         columns = np.flatnonzero(band.any(axis=0))
         return (int(columns[0]) + int(columns[-1]) + 1) / 2, float(ground)
     return float(np.median(np.nonzero(band)[1])) + 0.5, float(ground)
 
 
-def rounded_grid_boxes(width: int, height: int, rows: int, cols: int) -> list[tuple[int, int, int, int]]:
-    """Row-major cell boxes whose edges are ``round_half_up(i * size / n)`` (MAP-04, DOC-03).
+def rounded_grid_boxes(width: int, height: int, rows: int, cols: int) -> list[Box]:
+    """按行排列的格子框，边界是 `round_half_up(i * size / n)`（MAP-04, DOC-03）。
 
-    Cells differ by at most 1 px, cover every pixel exactly once and need no
-    divisibility: 1254 px in 4 columns gives widths 314, 313, 314, 313.
+    各格最多差 1 像素，每个像素恰好被覆盖一次，不要求整除：1254 像素分 4 列，宽是 314、313、314、313。
     """
     if rows < 1 or cols < 1:
         raise ValueError("Grid rows and columns must be positive.")
@@ -1334,12 +611,11 @@ def rounded_grid_boxes(width: int, height: int, rows: int, cols: int) -> list[tu
 
 
 def pad_to_grid(img: Image.Image, rows: int, cols: int,
-                fill: Any = (0, 0, 0, 0)) -> tuple[Image.Image, tuple[int, int]]:
-    """Pad losslessly so the size divides into ``rows`` x ``cols`` cells (DOC-03).
+                fill: float | tuple[float, ...] | str = (0, 0, 0, 0)) -> tuple[Image.Image, tuple[int, int]]:
+    """无损地补边，让尺寸能整分成 `rows` x `cols` 格（DOC-03）。
 
-    Padding is split evenly, the odd pixel going right/bottom. Returns the new
-    image and the ``(left, top)`` offset of the original inside it. Pass the
-    key colour as ``fill`` for chroma-key sheets.
+    补的边两侧平分，多出的一像素补在右边、下边。返回新图和原图在其中的偏移 `(left, top)`。色键序列图
+    把键色传给 `fill`。
     """
     if rows < 1 or cols < 1:
         raise ValueError("Grid rows and columns must be positive.")
@@ -1354,7 +630,7 @@ def pad_to_grid(img: Image.Image, rows: int, cols: int,
 
 
 def integer_scale(scale: float, tol: float = 1e-6) -> int:
-    """Return ``scale`` as a positive integer; raise ValueError for fractional scales (S06)."""
+    """把 `scale` 当正整数返回；不是整数倍时抛 ValueError（S06）。"""
     value = float(scale)
     nearest = round(value) if math.isfinite(value) else 0
     if nearest < 1 or abs(value - nearest) > tol:
@@ -1362,13 +638,14 @@ def integer_scale(scale: float, tol: float = 1e-6) -> int:
     return int(nearest)
 
 
-# --------------------------------------------------------------------------- sheets
+# --------------------------------------------------------------------------- 序列图
 
 # The neighbour order of the report v2 prototype (sheet_checks.py): left, right, above, below, then the diagonals.
 _ATTACH_DIRECTIONS = ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1))
 
 
-def _slice_boxes(width: int, height: int, rows: Any, cols: Any, boxes: Any) -> list[tuple[int, int, int, int]]:
+def _slice_boxes(width: int, height: int, rows: int | None, cols: int | None,
+                 boxes: Sequence[Sequence[int]] | None) -> list[Box]:
     if boxes is None:
         if rows is None or cols is None:
             raise ValueError("ownership_slice needs rows and cols, or boxes=.")
@@ -1387,7 +664,8 @@ def _slice_boxes(width: int, height: int, rows: Any, cols: Any, boxes: Any) -> l
     return cells
 
 
-def _attach_soft(owner: np.ndarray, soft: np.ndarray, radius: int) -> tuple[np.ndarray, int]:
+def _attach_soft(owner: npt.NDArray[np.int32], soft: BoolArray,
+                 radius: int) -> tuple[npt.NDArray[np.int32], int]:
     """Give ``soft`` pixels the owner they reach within ``radius`` 8-steps through soft pixels.
 
     Breadth-first and synchronous: each step reads the owners of the step
@@ -1417,39 +695,27 @@ def _attach_soft(owner: np.ndarray, soft: np.ndarray, radius: int) -> tuple[np.n
     return owner, attached
 
 
-def ownership_slice(rgba: Any, rows: int | None = None, cols: int | None = None, *,
+def ownership_slice(rgba: ImageInput, rows: int | None = None, cols: int | None = None, *,
                     boxes: Sequence[Sequence[int]] | None = None, alpha_threshold: int, min_area: int, haze: str,
-                    attach_radius: int = 6, count: int | None = None) -> tuple[list[np.ndarray], dict[str, Any]]:
-    """Slice a sheet so no subject is cut: each frame keeps its cell origin plus one shared padding (D14).
+                    attach_radius: int = 6, count: int | None = None) -> tuple[list[UInt8Array], dict[str, Any]]:
+    """切序列图，不切断主体：每帧保留它格子的原点，所有帧共用一份补边（D14）。
 
-    Cells are ``rounded_grid_boxes(width, height, rows, cols)``, or explicit
-    ``boxes`` ``(x0, y0, x1, y1)`` (crop boxes may leave gaps or overlap).
-    8-connected components of ``alpha > alpha_threshold`` with at least
-    ``min_area`` px go whole to the cell holding most of their pixels (ties:
-    the lower cell index); a component outside every cell has no owner.
-    Fainter visible pixels join the owner they reach within ``attach_radius``
-    8-steps through visible unowned pixels (report v2 prototype order:
-    left, right, above, below, diagonals). ``haze`` decides what stays
-    unowned after that: ``keep`` gives it to the first cell containing it
-    (only pixels outside every cell are dropped), ``drop`` drops it. Every
-    frame is placed on one canvas at its cell origin minus one shared
-    ``padding``, so the frames keep the sheet's registration, and only the
-    owned pixels are copied (RGB elsewhere is zero). Only the first ``count``
-    cells (default all) are returned and padded for; the rest may be empty.
+    格子是 `rounded_grid_boxes(width, height, rows, cols)`，或显式给的 `boxes` `(x0, y0, x1, y1)`（裁切框
+    之间可以有空隙或重叠）。`alpha > alpha_threshold` 且至少 `min_area` 像素的 8 连通块整块归它像素最多
+    的那一格（一样多时归编号小的格）；完全在所有格子外的块没有归属。更淡的可见像素沿着可见的无主像素
+    在 `attach_radius` 步内走到哪个归属就归谁（report v2 原型的顺序：左、右、上、下、对角）。之后仍然
+    无主的由 `haze` 决定：`keep` 给包含它的第一个格子（只丢掉所有格子外的），`drop` 全丢。每帧放在同一
+    大小的画布上，位置是格子原点减去共用的补边，所以各帧保持序列图里的对位；只拷贝有归属的像素（其他
+    地方 RGB 为 0）。只返回前 `count` 个格子（默认全部）并只为它们补边，其余可以是空的。
 
-    The two policies of D14: frame assembly (B02) keeps haze with
-    ``alpha_threshold=16, min_area=4``; spill QC (B03) drops it with
-    ``alpha_threshold=127, min_area=64``.
+    D14 的两种用法：拼帧（B02）用 `alpha_threshold=16, min_area=4` 并保留雾；溢出质检（B03）用
+    `alpha_threshold=127, min_area=64` 并丢掉雾。
 
-    Returns ``(frames, report)``. The report holds ``mode``, ``method``,
-    ``haze``, ``threshold``, ``min_area``, ``attach_radius``,
-    ``connectivity``, ``cells``, ``cells_used``, ``canvas`` [w, h],
-    ``padding`` [left, top, right, bottom], ``registration``,
-    ``frame_origins_in_sheet``, ``attached_px``, ``cell_fallback_px``,
-    ``dropped_px``, ``dropped_max_alpha``, ``unused_cells_px``,
-    ``empty_cells`` (returned cells without pixels) and ``frames`` (per frame:
-    ``box``, ``sheet_origin``, ``owned_components``, ``owned_px`` and
-    ``pixels_from_outside_cell``).
+    返回 `(frames, report)`。报告有 `mode`、`method`、`haze`、`threshold`、`min_area`、`attach_radius`、
+    `connectivity`、`cells`、`cells_used`、`canvas` [w, h]、`padding` [left, top, right, bottom]、
+    `registration`、`frame_origins_in_sheet`、`attached_px`、`cell_fallback_px`、`dropped_px`、
+    `dropped_max_alpha`、`unused_cells_px`、`empty_cells`（返回的格子里没有像素的）和 `frames`（每帧的
+    `box`、`sheet_origin`、`owned_components`、`owned_px`、`pixels_from_outside_cell`）。
     """
     pixels = _rgba_array(rgba)
     height, width = pixels.shape[:2]
@@ -1490,14 +756,17 @@ def ownership_slice(rgba: Any, rows: int | None = None, cols: int | None = None,
     cell_h = max(y1 - y0 for _x0, y0, _x1, y1 in cells[:used])
     extents = [(int(xs[lo:hi].min()) - x0, int(ys[lo:hi].min()) - y0,
                 int(xs[lo:hi].max()) + 1 - x0, int(ys[lo:hi].max()) + 1 - y0)
-               for (x0, y0, _x1, _y1), lo, hi in zip(cells[:used], splits[:used], splits[1:used + 1]) if lo < hi]
+               for (x0, y0, _x1, _y1), lo, hi in zip(cells[:used], splits[:used], splits[1:used + 1], strict=True)
+               if lo < hi]
     pad_l = max([0] + [-extent[0] for extent in extents])
     pad_t = max([0] + [-extent[1] for extent in extents])
     pad_r = max([0] + [extent[2] - cell_w for extent in extents])
     pad_b = max([0] + [extent[3] - cell_h for extent in extents])
     canvas = (cell_w + pad_l + pad_r, cell_h + pad_t + pad_b)
     owned_components = np.bincount(owner_of[owner_of >= 0], minlength=len(cells))
-    frames, records, empty = [], [], []
+    frames: list[UInt8Array] = []
+    records: list[dict[str, Any]] = []
+    empty: list[int] = []
     for index, (x0, y0, x1, y1) in enumerate(cells[:used]):
         lo, hi = splits[index], splits[index + 1]
         fy, fx = ys[lo:hi], xs[lo:hi]
@@ -1529,7 +798,7 @@ def ownership_slice(rgba: Any, rows: int | None = None, cols: int | None = None,
     return frames, report
 
 
-# --------------------------------------------------------------------------- resampling
+# --------------------------------------------------------------------------- 重采样
 
 _FILTERS = {"box": (Image.Resampling.BOX, 0.5), "lanczos": (Image.Resampling.LANCZOS, 3.0)}
 
@@ -1539,19 +808,19 @@ def _filter_for(resampler: str, scale: float) -> tuple[Image.Resampling, float]:
     return _FILTERS["box" if resampler == "box" or scale <= 0.5 else resampler]
 
 
-def _unpremultiply(planes: list[np.ndarray]) -> Image.Image:
+def _unpremultiply(planes: list[npt.NDArray[np.float32]]) -> Image.Image:
     """Back to straight 8-bit RGBA. Colour is divided by the unclipped alpha, so filter
     overshoot (alpha above 1 next to an edge) cannot brighten it."""
     alpha = planes[3]
     alpha8 = np.floor(np.clip(alpha, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
     premultiplied = np.clip(np.stack(planes[:3], axis=-1), 0.0, None)
     rgb = np.floor(premultiplied / np.maximum(alpha, 1e-6)[..., None] + 0.5)
-    rgb = np.clip(rgb, 0, 255).astype(np.uint8)
-    rgb[alpha8 == 0] = 0
-    return Image.fromarray(np.dstack([rgb, alpha8]))
+    rgb8 = np.clip(rgb, 0, 255).astype(np.uint8)
+    rgb8[alpha8 == 0] = 0
+    return Image.fromarray(np.dstack([rgb8, alpha8]))
 
 
-def _resample_nearest(pixels: np.ndarray, scale: float, anchor_src: tuple[float, float] | None,
+def _resample_nearest(pixels: UInt8Array, scale: float, anchor_src: tuple[float, float] | None,
                       anchor_dst: tuple[float, float], out_size: tuple[int, int]) -> Image.Image:
     upscale = scale >= 1
     factor = integer_scale(scale if upscale else 1.0 / scale)
@@ -1566,7 +835,7 @@ def _resample_nearest(pixels: np.ndarray, scale: float, anchor_src: tuple[float,
                              f"not {out_size}; pass anchors to crop or pad.")
         anchor_src = (0.0, 0.0)
 
-    def sample(count: int, anchor: float, target: float, limit: int) -> tuple[np.ndarray, np.ndarray]:
+    def sample(count: int, anchor: float, target: float, limit: int) -> tuple[npt.NDArray[np.int64], BoolArray]:
         """Source index under each output pixel centre, split at the anchor's integer pixel."""
         base = math.floor(anchor)
         centres = np.arange(count) + 0.5 - target
@@ -1582,37 +851,25 @@ def _resample_nearest(pixels: np.ndarray, scale: float, anchor_src: tuple[float,
     return Image.fromarray(result)
 
 
-def resample_rgba(img: Any, scale: float, resampler: str = "lanczos", *,
+def resample_rgba(img: ImageInput, scale: float, resampler: str = "lanczos", *,
                   anchor_src: Sequence[float] | None = None, anchor_dst: Sequence[float] | None = None,
                   out_size: Sequence[int] | None = None) -> Image.Image:
-    """Resample straight-alpha RGBA on premultiplied float channels (S05, S06).
+    """在预乘的浮点通道上缩放直通透明度的 RGBA（S05, S06）。
 
-    Every channel is premultiplied and resized as its own float image, so
-    Pillow never premultiplies a second time; premultiplied input modes
-    (``RGBa``, ``La``) are refused. ``box`` averages areas; ``lanczos`` also
-    switches to the box filter for reductions of 2x or more; ``nearest``
-    accepts only integer scales ``N`` or ``1/N`` (reductions sample the centre
-    of each logical pixel) and raises ValueError otherwise.
+    每个通道先预乘，再各自当浮点图缩放，Pillow 不会再预乘一次；预乘模式的输入（`RGBa`、`La`）拒收。
+    `box` 按面积平均；`lanczos` 在缩小到一半或更小时也换成 box；`nearest` 只接受整数倍 `N` 或 `1/N`
+    （缩小时取每个逻辑像素的中心），否则抛 ValueError。
 
-    Without anchors the whole image is mapped onto ``out_size`` (default
-    ``round(size * scale)``), with Pillow's edge handling for opaque art. With
-    ``anchor_src`` the grid is pinned: source point ``anchor_src`` lands
-    exactly on ``anchor_dst`` (default ``anchor_src * scale``), the scale is
-    exact, and everything outside the source is transparent. A pinned result
-    depends only on the pixels around the anchor: the same frame cropped or
-    placed differently (image and ``anchor_src`` shifted by whole pixels, same
-    ``anchor_dst``) gives byte-identical output, so a rest pose shared by two
-    clips stays identical.
+    不给对位点时整张图映射到 `out_size`（默认 `round(size * scale)`），边缘按 Pillow 对不透明图的处理。
+    给了 `anchor_src` 时网格被钉住：源图上的点 `anchor_src` 正好落到 `anchor_dst`（默认
+    `anchor_src * scale`），比例精确，源图外全透明。钉住后的结果只取决于对位点周围的像素：同一帧换一种
+    裁法或摆法（图和 `anchor_src` 一起平移整数像素、`anchor_dst` 不变）结果逐字节相同，所以两段动画共用
+    的静止姿势保持一致。
 
-    Caveat (D18): ``lanczos`` rings just outside an edge, and dividing that
-    tiny premultiplied ringing by an alpha of 1-4 (out of 255) invents
-    saturated colours there, often key-leaning ones such as (255, 222, 247).
-    They are invisible (under 2% opacity) but fool colour-based QA: B06's
-    registered frames carried 1.2-5.9% outer-ring "spill" from them, and a
-    clean frame resampled to 0.9x showed 6.5% (``box`` showed none). Run
-    ``alpha_hygiene(result, mode="floor")`` (floor 4) on resampled frames
-    that will be published or gated, or measure colour QA on a copy with
-    alpha <= ALPHA_GEOMETRY_THRESHOLD zeroed, as the residue gate does.
+    注意（D18）：`lanczos` 会在边缘外侧振铃，把这点很小的预乘振铃除以 1-4（满 255）的透明度会在那里
+    凭空造出饱和的颜色，常常偏向键色，比如 (255, 222, 247)。它们看不见（不透明度不到 2%），但会骗过
+    按颜色的质检。要发布或拿去判定的缩放结果，先跑 `alpha_hygiene(result, mode="floor")`（floor 4），
+    或者像残留判定那样，在把 alpha <= ALPHA_GEOMETRY_THRESHOLD 清零的副本上量颜色。
     """
     if resampler not in RESAMPLERS:
         raise ValueError(f"Unknown resampler {resampler!r}; use one of {', '.join(RESAMPLERS)}.")
@@ -1624,7 +881,7 @@ def resample_rgba(img: Any, scale: float, resampler: str = "lanczos", *,
     pixels = _rgba_array(img)
     height, width = pixels.shape[:2]
     if out_size is None:
-        size = (max(1, _round_half_up(width * scale)), max(1, _round_half_up(height * scale)))
+        size = (max(1, files.round_half_up(width * scale)), max(1, files.round_half_up(height * scale)))
     else:
         size = (int(out_size[0]), int(out_size[1]))
         if min(size) < 1:
@@ -1669,17 +926,16 @@ def resample_rgba(img: Any, scale: float, resampler: str = "lanczos", *,
     return _unpremultiply(resized)
 
 
-# --------------------------------------------------------------------------- timing and seams
+# --------------------------------------------------------------------------- 时间和接缝
 
 _SEAM_EPSILON = 1e-6
 
 
 def frame_durations(total_ms: int, n: int) -> list[int]:
-    """Split ``total_ms`` into ``n`` integer frame durations that sum exactly.
+    """把 `total_ms` 分成 `n` 个整数帧时长，总和精确相等。
 
-    Frame ``i`` ends at ``round_half_up((i + 1) * total_ms / n)``, so the
-    playhead never drifts more than 0.5 ms and durations differ by at most
-    1 ms. Each frame needs at least 1 ms.
+    第 i 帧结束于 `round_half_up((i + 1) * total_ms / n)`，所以播放头的偏差从不超过 0.5 毫秒，各帧时长
+    最多差 1 毫秒。每帧至少 1 毫秒。
     """
     total_ms, n = operator.index(total_ms), operator.index(n)
     if n < 1:
@@ -1687,11 +943,11 @@ def frame_durations(total_ms: int, n: int) -> list[int]:
     if total_ms < n:
         raise ValueError(f"{total_ms} ms cannot hold {n} frames of at least 1 ms.")
     edges = [(2 * index * total_ms + n) // (2 * n) for index in range(n + 1)]
-    return [end - start for start, end in zip(edges, edges[1:])]
+    return [end - start for start, end in itertools.pairwise(edges)]
 
 
 def rational_fps(n: int, total_ms: int) -> str:
-    """Exact frame rate of ``n`` frames in ``total_ms`` as a reduced ``"num/den"`` (ffmpeg syntax)."""
+    """`n` 帧共 `total_ms` 毫秒的精确帧率，约分后的 `"分子/分母"`（ffmpeg 的写法）。"""
     n, total_ms = operator.index(n), operator.index(total_ms)
     if n < 1 or total_ms < 1:
         raise ValueError("Frame count and duration must be positive.")
@@ -1699,13 +955,13 @@ def rational_fps(n: int, total_ms: int) -> str:
     return f"{rate.numerator}/{rate.denominator}"
 
 
-def _premultiplied(frame: Any) -> np.ndarray:
+def _premultiplied(frame: ImageInput) -> FloatArray:
     pixels = _rgba_array(frame).astype(np.float64)
     pixels[..., :3] *= pixels[..., 3:] / 255.0
     return pixels
 
 
-def _weights(mask: Any, shape: tuple[int, int]) -> np.ndarray | None:
+def _weights(mask: ImageInput | None, shape: tuple[int, ...]) -> FloatArray | None:
     if mask is None:
         return None
     plane = _alpha_plane(mask)
@@ -1717,7 +973,7 @@ def _weights(mask: Any, shape: tuple[int, int]) -> np.ndarray | None:
     return weights
 
 
-def _mean_difference(a: np.ndarray, b: np.ndarray, weights: np.ndarray | None) -> float:
+def _mean_difference(a: FloatArray, b: FloatArray, weights: FloatArray | None) -> float:
     if a.shape != b.shape:
         raise ValueError(f"Frames differ in size: {a.shape[:2]} vs {b.shape[:2]}.")
     per_pixel = np.abs(a - b).mean(axis=-1)
@@ -1726,24 +982,21 @@ def _mean_difference(a: np.ndarray, b: np.ndarray, weights: np.ndarray | None) -
     return float((per_pixel * weights).sum() / weights.sum())
 
 
-def transition_mae(a: Any, b: Any, *, mask: Any = None) -> float:
-    """Mean absolute difference of premultiplied RGBA, in 0-255 units.
+def transition_mae(a: ImageInput, b: ImageInput, *, mask: ImageInput | None = None) -> float:
+    """两帧预乘 RGBA 的平均绝对差，单位 0-255。
 
-    RGB hidden under alpha 0 does not count. ``mask`` (boolean, or 0-255
-    weights) restricts the measure to a region, such as a motion mask.
+    透明度为 0 处藏着的 RGB 不算。`mask`（布尔，或 0-255 的权重）把量的范围限制在一块区域，比如运动区。
     """
     first, second = _premultiplied(a), _premultiplied(b)
     return _mean_difference(first, second, _weights(mask, first.shape[:2]))
 
 
-def seam_report(frames: Iterable[Any], *, mask: Any = None) -> dict[str, Any]:
-    """Loop seam normalised by the clip's own motion (MAP-14, hd2d seam findings).
+def seam_report(frames: Iterable[ImageInput], *, mask: ImageInput | None = None) -> dict[str, Any]:
+    """循环接缝，用这段动画自己的运动量归一化（MAP-14, hd2d seam findings）。
 
-    ``seam`` is transition_mae(last, first); the adjacent steps are the
-    transitions between neighbours. ``seam_over_median`` and ``seam_over_p95``
-    near 1 mean a seamless loop, well above 1 a pop at the wrap, near 0 a held
-    duplicate frame. Denominators are floored at 1e-6. Measure the decoded
-    runtime file, inside the motion mask, for video loops.
+    `seam` 是 transition_mae(最后一帧, 第一帧)；相邻步是相邻两帧之间的变化。`seam_over_median` 和
+    `seam_over_p95` 接近 1 是无缝循环，远大于 1 是回卷处跳一下，接近 0 是重复停顿的一帧。分母下限 1e-6。
+    视频循环要在解码后的运行时文件上、运动区里量。
     """
     iterator = iter(frames)
     try:
@@ -1783,7 +1036,7 @@ _EDGE_DUPLICATE_FLOOR = 2.0   # flatter neighbourhoods cannot show a duplicated 
 _EDGE_FLAT_STEP = 1e-6     # a join and neighbourhood this still are flat: nothing to compare
 
 
-def _window_max(values: np.ndarray, window: int) -> float:
+def _window_max(values: FloatArray, window: int) -> float:
     """Largest mean over ``window`` consecutive rows of any column of ``values`` (rows x columns)."""
     if values.size == 0:
         return 0.0
@@ -1792,34 +1045,23 @@ def _window_max(values: np.ndarray, window: int) -> float:
     return float(((sums[window:] - sums[:-window]) / window).max())
 
 
-def edge_seam_report(left: Any, right: Any, *, left_start: int = 0, right_stop: int | None = None,
+def edge_seam_report(left: ImageInput, right: ImageInput, *, left_start: int = 0, right_stop: int | None = None,
                      gate: float | None = None) -> dict[str, Any]:
-    """Normalised seam of the join ``left[:, -1] | right[:, 0]`` of two images (MAP-14; D9).
+    """两张图拼接处 `left[:, -1] | right[:, 0]` 的归一化接缝（MAP-14; D9）。
 
-    The spatial twin of seam_report, ported exactly from B11's
-    ``_local_edge_seam_report``. ``seam`` is the premultiplied RGBA step
-    (0-255) across the join; ``adjacent_*`` describe the interior column steps
-    within 8 columns of it on both sides, never using columns of ``left``
-    before ``left_start`` or of ``right`` from ``right_stop`` on (outer cap
-    padding). ``seam_ratio`` is the larger of seam / adjacent_max and the
-    worst 4-row window of the join over the worst 4-row window of those
-    steps: about 1 or less looks like the art, well above 1 is a seam. Test a
-    vertical join (top/bottom) by passing the images transposed
-    (``np.swapaxes(image, 0, 1)``); a wrap is ``edge_seam_report(image, image)``.
+    seam_report 在空间上的对应，从 B11 的 `_local_edge_seam_report` 原样移植。`seam` 是跨过拼接处的预乘
+    RGBA 台阶（0-255）；`adjacent_*` 描述两侧各 8 列以内的内部列台阶，不用 `left` 里 `left_start` 之前
+    的列、`right` 里 `right_stop` 起的列（外侧的补边）。`seam_ratio` 取 seam / adjacent_max 与"拼接处最差
+    的 4 行窗口 / 内部台阶最差的 4 行窗口"中较大的：约 1 或更小像画面本身，远大于 1 是接缝。竖向拼接
+    （上下）把两张图转置后传入（`np.swapaxes(image, 0, 1)`）；回卷是 `edge_seam_report(image, image)`。
 
-    ``verdict`` (EDGE_SEAM_VERDICTS, D9): ``too_small`` when neither side
-    has an interior step to compare with (each side one column wide; the
-    ratios are then 0); ``flat`` when the join and every interior step are at
-    most 1e-6 (a flat colour: nothing to judge, and nothing wrong);
-    ``duplicate_edge`` when the join is much flatter than its immediate
-    neighbourhood (near_median >= 2 and seam < 0.25 * near_median: the edge
-    column repeats, a stutter); ``seam`` when seam > 1 and seam_ratio exceeds
-    ``gate`` (default EDGE_SEAM_NOMINAL_RATIO, 1.25); else ``continuous``.
-    B11's three verdicts are unchanged wherever its metric applies; gates
-    should fail EDGE_SEAM_DEFECTS only. Images are 8-bit RGBA or RGB arrays
-    or Pillow images with the same height. The result is common seamReport
-    plus ``seam_ratio``, ``near_median``, ``verdict`` and ``method``; numbers
-    are rounded to 6 decimals.
+    `verdict`（EDGE_SEAM_VERDICTS, D9）：两侧都没有可比的内部台阶时（每侧只有一列）是 `too_small`，比值
+    都为 0；拼接处和所有内部台阶都不超过 1e-6 时是 `flat`（纯色，没什么可判，也没毛病）；拼接处比紧邻
+    的一圈平得多时（near_median >= 2 且 seam < 0.25 * near_median：边缘那一列重复了，会顿一下）是
+    `duplicate_edge`；seam > 1 且 seam_ratio 超过 `gate`（默认 EDGE_SEAM_NOMINAL_RATIO，1.25）是 `seam`；
+    否则 `continuous`。在 B11 的度量适用的地方，它的三种结论不变；判定只应该让 EDGE_SEAM_DEFECTS 失败。
+    图是同样高度的 8 位 RGBA 或 RGB 数组或 Pillow 图片。结果是 common seamReport 加上 `seam_ratio`、
+    `near_median`、`verdict` 和 `method`；数值保留 6 位小数。
     """
     left_pixels, right_pixels = _rgba_array(left), _rgba_array(right)
     if left_pixels.shape[0] != right_pixels.shape[0] or left_pixels.shape[0] == 0:

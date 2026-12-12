@@ -15,7 +15,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_testutils import REPO_ROOT, SKILLS_DIR, load_shared
+from tests.forge_testutils import REPO_ROOT, SKILLS_DIR, load_shared
+from galley.core import files
+from galley.image import raster
 
 AV = load_shared("forge_av")
 VENDORING_SKILLS = ("video2dsprite", "generate2dmap")
@@ -49,7 +51,7 @@ def test_frame_files_load_through_load_rgba(tmp_path):
     Image.fromarray(np.array([[[10, 0], [90, 128], [250, 255]]], np.uint8)).save(tmp_path / "la.png")
     for path in (grey16, tmp_path / "palette.png", tmp_path / "la.png"):
         frame = AV._load_frame(path)
-        expected = np.asarray(AV.forge_core.load_rgba(path)[0])
+        expected = np.asarray(raster.load_rgba(path)[0])
         assert frame.flags["C_CONTIGUOUS"] and frame.dtype == np.uint8 and np.array_equal(frame, expected), path
         assert np.array_equal(AV._load_frame(str(path)), expected)
     grey = AV._load_frame(grey16)[..., 0]
@@ -96,13 +98,13 @@ def test_encodes_are_published_with_forge_core(tmp_path, monkeypatch):
     """D30: _encode_file hands the verified partial file to forge_core.publish_file_no_replace."""
     _fake_encoder(monkeypatch, frames=4, keyint=2)
     published = []
-    original = AV.forge_core.publish_file_no_replace
+    original = files.publish_file_no_replace
 
     def spy(src, dst):
         published.append((Path(src).name, Path(dst)))
         return original(src, dst)
 
-    monkeypatch.setattr(AV.forge_core, "publish_file_no_replace", spy)
+    monkeypatch.setattr(files, "publish_file_no_replace", spy)
     target = tmp_path / "out" / "clip.mp4"
     result, keyframes = AV._encode_file(target, "mp4", ["ffmpeg"], iter([b"a", b"b"]), 4, 2, 5)
     assert result == target and target.read_bytes() == b"encoded" and keyframes == [0, 2]

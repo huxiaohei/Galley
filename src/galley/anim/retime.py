@@ -44,10 +44,12 @@ from typing import Any, Sequence
 import numpy as np
 
 _HERE = Path(__file__).resolve().parent
-from galley.image import raster as forge_core
+from galley.core import files
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.anim import loop as gait_loop
 
-RETIME_VERSION = forge_core.FORGE_PACKAGE_VERSION  # QA envelopes record the package version (D29)
+RETIME_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 GAIT_KINDS = ("gait", "walk", "run")
 AMBIENT_KINDS = ("idle", "hover")
 STRIKE_KINDS = ("attack", "cast")
@@ -158,7 +160,7 @@ def three_key_map(text: str, duration: int, output_fps: Fraction, fps: Fraction,
 
 def scaled_edges(weights: Sequence[int], total: int) -> list[int]:
     """Cumulative edges for ``total`` split in proportion to ``weights`` (half-up rounding,
-    exact sum; equal weights give forge_core.frame_durations)."""
+    exact sum; equal weights give raster.frame_durations)."""
     cumulative = np.concatenate([[0], np.cumsum(weights)]).astype(object)
     whole = int(cumulative[-1])
     return [(2 * int(c) * total + whole) // (2 * whole) for c in cumulative]
@@ -276,23 +278,23 @@ def suggest_contact(clip: gait_loop.Clip, kind: str, indices: Sequence[int], sta
     if kind in AMBIENT_KINDS or kind == "fx":
         return None
     distinct = list(dict.fromkeys(indices))
-    masks = {i: clip.rgba(i)[..., 3] > forge_core.BODY_ALPHA_THRESHOLD for i in distinct}
+    masks = {i: clip.rgba(i)[..., 3] > raster.BODY_ALPHA_THRESHOLD for i in distinct}
     body = float(np.nanmedian(clip.heights[distinct])) if np.isfinite(clip.heights[distinct]).any() else 0.0
     scores = {}
     if kind in GAIT_KINDS:
         band = max(2, gait_loop.round_half_up(gait_loop.BAND_FRACTION * body))
         for i, mask in masks.items():
             if mask.any():
-                ground = forge_core.ground_row(mask)
+                ground = raster.ground_row(mask)
                 columns = np.nonzero(mask[max(0, ground - band):ground].any(axis=0))[0]
                 scores[i] = float(columns[-1] - columns[0] + 1)
         method = "widest ground contact: column span of the alpha band above each frame's ground line"
     else:
-        first = forge_core.subject_bbox(masks[distinct[0]])
+        first = raster.subject_bbox(masks[distinct[0]])
         if first is None:
             return None
         for i, mask in masks.items():
-            box = forge_core.subject_bbox(mask)
+            box = raster.subject_bbox(mask)
             if box is not None:
                 scores[i] = float(max(first[0] - box[0], box[2] - first[2], first[1] - box[1]))
         method = "largest reach: how far the body box extends left, right or up beyond the first selected frame"
@@ -640,7 +642,7 @@ def retime_auto(args: argparse.Namespace) -> dict:
               + f"; {len(indices)} frames, {total} ms on {hz} Hz ticks")
     review = ("Check the retimed one-shot at speed: the anticipation, the hit frame and its hold, the recovery and "
               "the last frame back at rest are suggestions from motion energy, not approval.")
-    with forge_core.staged_output(out) as stage:
+    with files.staged_output(out) as stage:
         document = gait_loop.build_selection(clip, stage, indices, durations, policy="oneshot", method=method,
                                              review=review, kind=kind, events=events, extra=extra,
                                              window=(start, end))
@@ -717,7 +719,7 @@ def retime(args: argparse.Namespace) -> dict:
         f" on {args.tick_hz} Hz ticks" if ticks is not None else "")
     review = ("Check the retimed clip at speed: the impact and hold frames, the recovery and the contact frame are "
               "pixel suggestions, not approval.")
-    with forge_core.staged_output(out) as stage:
+    with files.staged_output(out) as stage:
         document = gait_loop.build_selection(clip, stage, indices, durations, policy=policy, method=method,
                                              review=review, kind=kind, events=events, extra=extra)
         gait_loop.write_selection_files(stage, {"selection.json": document})
@@ -795,8 +797,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Usage errors exit 2; refused input and policy violations exit 1 with ``error: ...``; anything
-    unexpected prints ``error: internal error (...)`` (D26, D27; forge_core.run_cli)."""
-    return forge_core.run_cli(_run, argv)
+    unexpected prints ``error: internal error (...)`` (D26, D27; _cli_legacy.run_cli)."""
+    return _cli_legacy.run_cli(_run, argv)
 
 
 if __name__ == "__main__":

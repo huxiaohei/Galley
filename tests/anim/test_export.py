@@ -17,7 +17,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from forge_testutils import load_script
+from tests.forge_testutils import load_script
 
 E = load_script("video2dsprite", "engine_export")
 AV = load_script("video2dsprite", "forge_av")

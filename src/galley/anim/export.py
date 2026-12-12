@@ -21,7 +21,7 @@ Verbs (``python engine_export.py <verb> --help``):
 * ``doctor`` prints the functional ffmpeg capabilities as one JSON line.
 
 ``package`` and ``verify`` take ``--progress-file`` (or FORGE_PROGRESS_FILE): one JSON line
-per stage for a host (forge_core.Progress); stdout keeps its one summary line.
+per stage for a host (core_files.Progress); stdout keeps its one summary line.
 
 Geometry stays in source units: sourceSize, sourceAnchor and sourceRect never change with
 the media size, tier or frame rate. Timing is whole milliseconds (durationsMs) played by an
@@ -47,11 +47,13 @@ from PIL import Image
 
 _HERE = str(Path(__file__).resolve().parent)
 from galley.anim import video as forge_av
-from galley.image import raster as forge_core
+from galley.core import files as core_files
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.anim import matte as forge_matte
 
 ENGINE_EXPORT_VERSION = "3.0.0"  # the animation.json 3.0 writer; QA envelopes record the package version (D29)
-TOOL_VERSION = forge_core.FORGE_PACKAGE_VERSION
+TOOL_VERSION = raster.UPSTREAM_VERSION
 SCHEMA_VERSION = "3.0"
 TOOL_NAME = "engine_export.py"
 FORMATS = ("png", "webm", "packed")
@@ -79,10 +81,10 @@ DEFAULT_TIERS: dict[str, tuple[int, Fraction]] = {
 # Key-residue gate (report v2 P0-3): any opaque key pixel, or key spill on more than 1% of the
 # outer visible ring (cfed170 shipped about 70%), refuses the package.
 RESIDUE_LIMITS = {"opaqueKeyPx": 0, "outerRingSpillFraction": 0.01}
-# The gate measures a copy with alpha <= 16 cleared (D18): lanczos registration (forge_core.resample_rgba)
+# The gate measures a copy with alpha <= 16 cleared (D18): lanczos registration (raster.resample_rgba)
 # leaves invisible alpha 1-4 halo pixels with invented key-leaning colours that are not residue. A real
 # key fringe is visible (alpha 255 on the cfed170 frames) and still fails.
-RESIDUE_ALPHA_FLOOR = forge_core.ALPHA_GEOMETRY_THRESHOLD
+RESIDUE_ALPHA_FLOOR = raster.ALPHA_GEOMETRY_THRESHOLD
 # Video transports play one constant rate: uneven whole-tick durations are expanded into repeated frames at
 # the first of these rates whose tick grid holds every frame edge within this many ms (D21).
 TICK_EDGE_TOLERANCE_MS = 1
@@ -140,7 +142,7 @@ class QualityGateError(PackageError):
 
 
 # Errors the CLI reports as plain ``error: <message>``; anything else is an internal error (D27).
-CLI_ERRORS = forge_core.CLI_EXPECTED_ERRORS + (PackageError, forge_av.ForgeAVError)
+CLI_ERRORS = _cli_legacy.CLI_EXPECTED_ERRORS + (PackageError, forge_av.ForgeAVError)
 
 
 # --------------------------------------------------------------------------- small helpers
@@ -176,23 +178,23 @@ def pair(text: str | None, fallback: tuple, integer: bool = False) -> tuple:
             values = tuple((int if integer else float)(v) for v in str(text).split(","))
         except ValueError:
             raise ValueError(f"expected two comma-separated {'integers' if integer else 'numbers'}, "
-                             f"got {forge_core.ascii_text(str(text))!r}") from None
+                             f"got {core_files.ascii_text(str(text))!r}") from None
     if len(values) != 2 or not all(math.isfinite(v) for v in values):
         raise ValueError("expected two finite comma-separated coordinates")
     return values
 
 
 def bbox(im: Image.Image) -> tuple | None:
-    """Body bounds: pixels with alpha above forge_core.BODY_ALPHA_THRESHOLD."""
-    return forge_core.subject_bbox(im, forge_core.BODY_ALPHA_THRESHOLD)
+    """Body bounds: pixels with alpha above raster.BODY_ALPHA_THRESHOLD."""
+    return raster.subject_bbox(im, raster.BODY_ALPHA_THRESHOLD)
 
 
 def digest(path: Path) -> dict:
     """The 2.0 media record of a packaged file: name, byte size and sha256."""
-    return {"file": path.name, "bytes": path.stat().st_size, "sha256": forge_core.sha256_file(path)}
+    return {"file": path.name, "bytes": path.stat().st_size, "sha256": core_files.sha256_file(path)}
 
 
-round_half_up = forge_core.round_half_up  # floor(value + 1/2), exact for Fractions (D30)
+round_half_up = core_files.round_half_up  # floor(value + 1/2), exact for Fractions (D30)
 
 
 def rational(rate: Fraction) -> str:
@@ -234,9 +236,9 @@ def _whole(value: Any, name: str, minimum: int = 0) -> int:
 
 
 def _read_object(path: Path, label: str) -> dict:
-    """A JSON object read as UTF-8 with or without a BOM (forge_core.read_json, D28; strict JSON)."""
+    """A JSON object read as UTF-8 with or without a BOM (core_files.read_json, D28; strict JSON)."""
     try:
-        data = forge_core.read_json(path, strict=True)
+        data = core_files.read_json(path, strict=True)
     except FileNotFoundError:
         raise ValueError(f"{label} not found: {path.name}") from None
     except ValueError as exc:
@@ -248,7 +250,7 @@ def _read_object(path: Path, label: str) -> dict:
 
 def _input_ref(path: Path, role: str) -> dict:
     """fileRef of an input that lives outside the package: its file name (never an absolute path)."""
-    return {"path": path.name, "sha256": forge_core.sha256_file(path), "bytes": path.stat().st_size, "role": role}
+    return {"path": path.name, "sha256": core_files.sha256_file(path), "bytes": path.stat().st_size, "role": role}
 
 
 def relative_dir(target: Path, base: Path) -> str | None:
@@ -262,7 +264,7 @@ def relative_dir(target: Path, base: Path) -> str | None:
 
 def frames_digest(hashes: Sequence[str]) -> str:
     """sha256 of the newline-terminated frame sha256 list in playback order (review binding)."""
-    return forge_core.sha256_bytes("".join(f"{h}\n" for h in hashes).encode("ascii"))
+    return core_files.sha256_bytes("".join(f"{h}\n" for h in hashes).encode("ascii"))
 
 
 def list_frames(clean_dir: Path) -> list[Path]:
@@ -289,7 +291,7 @@ def parse_tiers(text: str | None) -> tuple[TierSpec, ...]:
             continue
         name, _, spec = part.partition(":")
         if not _NAME.fullmatch(name):
-            raise ValueError(f"tier name must use letters, digits, - or _: {forge_core.ascii_text(part)!r}")
+            raise ValueError(f"tier name must use letters, digits, - or _: {core_files.ascii_text(part)!r}")
         if not spec:
             if name not in DEFAULT_TIERS:
                 raise ValueError(f"unknown tier {name!r}; use {', '.join(DEFAULT_TIERS)} or name:EDGE@FPS")
@@ -362,8 +364,8 @@ class PackageOptions(NamedTuple):
             raise ValueError("max-side must be a whole number in 2..4096")
         pixel_art = bool(get("pixel_art", False))
         resampler = get("resampler") or ("nearest" if pixel_art else "lanczos")
-        if resampler not in forge_core.RESAMPLERS:
-            raise ValueError(f"resampler must be one of {', '.join(forge_core.RESAMPLERS)}")
+        if resampler not in raster.RESAMPLERS:
+            raise ValueError(f"resampler must be one of {', '.join(raster.RESAMPLERS)}")
         sampling = get("sampling") or ("nearest" if pixel_art else None)
         if sampling not in (None, "nearest", "linear"):
             raise ValueError("sampling must be nearest or linear")
@@ -424,7 +426,7 @@ def _parse_padding(value: Any) -> tuple[int, int, int, int] | None:
     try:
         numbers = [int(str(part).strip()) for part in parts]
     except ValueError:
-        raise ValueError(f"action-padding must be L,T,R,B whole px, got {forge_core.ascii_text(str(value))!r}") from None
+        raise ValueError(f"action-padding must be L,T,R,B whole px, got {core_files.ascii_text(str(value))!r}") from None
     if len(numbers) != 4 or min(numbers) < 0:
         raise ValueError(f"action-padding must be four whole px >= 0 (L,T,R,B), got {numbers}")
     return tuple(numbers)  # type: ignore[return-value]
@@ -496,14 +498,14 @@ def constant_timeline(indices: Sequence[int], fps: Fraction) -> Timeline:
     count = len(indices)
     seconds = Fraction(count) / fps
     total = max(count, round_half_up(seconds * 1000))
-    return Timeline(tuple(indices), tuple(forge_core.frame_durations(total, count)), fps, seconds)
+    return Timeline(tuple(indices), tuple(raster.frame_durations(total, count)), fps, seconds)
 
 
 def duration_timeline(indices: Sequence[int], durations: Sequence[int], declared: Fraction | None = None) -> Timeline:
     """Frames with explicit durations; a declared fps is kept when the durations are its rounding."""
     count = len(indices)
     if declared is not None:
-        expected = forge_core.frame_durations(max(count, round_half_up(Fraction(count) * 1000 / declared)), count)
+        expected = raster.frame_durations(max(count, round_half_up(Fraction(count) * 1000 / declared)), count)
         if list(durations) == expected:
             return Timeline(tuple(indices), tuple(durations), declared, Fraction(count) / declared)
     total = sum(durations)
@@ -532,7 +534,7 @@ def cap_timeline(timeline: Timeline, max_fps: Fraction) -> tuple[Timeline, list[
         positions.append(i)
     total = max(new_count, round_half_up(timeline.seconds * 1000))
     capped = Timeline(tuple(timeline.indices[p] for p in positions),
-                      tuple(forge_core.frame_durations(total, new_count)), rate, timeline.seconds)
+                      tuple(raster.frame_durations(total, new_count)), rate, timeline.seconds)
     return capped, positions
 
 
@@ -590,7 +592,7 @@ class _FrameHashes:
 
     def __call__(self, index: int) -> str:
         if index not in self._cache:
-            self._cache[index] = forge_core.sha256_file(self.paths[index])
+            self._cache[index] = core_files.sha256_file(self.paths[index])
         return self._cache[index]
 
 
@@ -607,7 +609,7 @@ def _event_list(raw: Any, total_ms: int, label: str) -> list[dict]:
             raise ValueError(f"{label} events must be objects with name and atMs")
         name = item.get("name")
         if not isinstance(name, str) or not (name in EVENT_NAMES or re.fullmatch(r"custom:\S+", name)):
-            raise ValueError(f"{label} event name {forge_core.ascii_text(str(name))!r} is not a known event "
+            raise ValueError(f"{label} event name {core_files.ascii_text(str(name))!r} is not a known event "
                              "(in, tell, hit, active_end, cancel, chain, impact, hold, end, sfx, step_l, "
                              "step_r or custom:<name>)")
         at = _whole(item.get("atMs"), f"{label} event {name} atMs")
@@ -644,7 +646,7 @@ def load_selection(path: Path, count: int, frame_hash: Any, declared: Fraction |
         raise ValueError(f"selection schema must be {SELECTION_V1} or {SELECTION_V2}")
     status = str(data.get("status", ""))
     if re.match(r"(?i)(reject|fail|unusable)", status):
-        raise QualityGateError(f"selection status is {forge_core.ascii_text(status)!r}; choose another range")
+        raise QualityGateError(f"selection status is {core_files.ascii_text(status)!r}; choose another range")
     start = _whole(data.get("start"), "selection start")
     end = _whole(data.get("endExclusive"), "selection endExclusive", 1)
     if not start < end <= count:
@@ -693,7 +695,7 @@ def load_selection(path: Path, count: int, frame_hash: Any, declared: Fraction |
             where = f"{len(hashes)} hashes for the {len(span)} frames of [{start}, {end})"
         raise ValueError(f"selection sourceHashes no longer match the clean-dir frames (stale selection); {where}; "
                          "reselect or package the original frames")
-    total, digest_sha = timeline.total_ms, forge_core.sha256_file(path)
+    total, digest_sha = timeline.total_ms, core_files.sha256_file(path)
     extras = {}
     for key in ("cadenceMs", "strideWorldUnits", "speedRef", "cycles"):
         if data.get(key) is not None:
@@ -776,7 +778,7 @@ def load_registration(path: Path, action_padding: Sequence[int] | None = None) -
     records the padding apply used).
     """
     data = _read_object(path, "registration")
-    sha = forge_core.sha256_file(path)
+    sha = core_files.sha256_file(path)
     override = None if action_padding is None else _padding(list(action_padding), "--action-padding")
     if data.get("schema") == REGISTRATION_JOB:
         base_size, base_anchor = _job_base(data)
@@ -844,7 +846,7 @@ def load_review(path: Path, bindings: Mapping[str, str]) -> dict:
     if not isinstance(reviewed, str) or not _SHA256.fullmatch(reviewed):
         raise ValueError("review reviewedSha256 must be a lowercase sha256")
     if status == "fail_regenerate":
-        first = forge_core.ascii_text(issues[0]["desc"])
+        first = core_files.ascii_text(issues[0]["desc"])
         raise QualityGateError(f"review verdict is fail_regenerate ({first}); regenerate the clip instead of "
                                "packaging it")
     bound = [name for name, sha in bindings.items() if sha == reviewed]
@@ -852,7 +854,7 @@ def load_review(path: Path, bindings: Mapping[str, str]) -> dict:
         expected = ", ".join(f"{name} {sha}" for name, sha in bindings.items())
         raise ValueError(f"review reviewedSha256 matches nothing being packaged (stale review); expected {expected}")
     return {"status": status, "reviewedSha256": reviewed, "boundTo": bound[0], "issues": len(issues),
-            "sha256": forge_core.sha256_file(path)}
+            "sha256": core_files.sha256_file(path)}
 
 
 class KeyChoice(NamedTuple):
@@ -1013,7 +1015,7 @@ def _visible_crop(frame: Any) -> np.ndarray:
     """The frame cropped to its alpha > 0 box. matte_qa reads only visible pixels and their
     transparent or off-canvas neighbours, so the crop gives identical numbers, faster."""
     pixels = np.asarray(frame)
-    box = forge_core.subject_bbox(pixels, 0)
+    box = raster.subject_bbox(pixels, 0)
     if box is None:
         return np.zeros((1, 1, 4), np.uint8)
     return pixels[box[1]:box[3], box[0]:box[2]]
@@ -1023,7 +1025,7 @@ def _residue_view(frame: Any, floor: int = RESIDUE_ALPHA_FLOOR) -> np.ndarray:
     """What the residue gate measures (D18): the frame with alpha <= ``floor`` cleared, cropped to the
     box of what is left (matte_qa gives the same numbers on that crop as on the whole cleared frame)."""
     pixels = np.asarray(frame)
-    box = forge_core.subject_bbox(pixels, floor)
+    box = raster.subject_bbox(pixels, floor)
     if box is None:
         return np.zeros((1, 1, 4), np.uint8)
     crop = pixels[box[1]:box[3], box[0]:box[2]].copy()
@@ -1060,7 +1062,7 @@ def prepare(frames: list[Image.Image], source_size: tuple, source_anchor: tuple,
 
     The crop is the full input canvas, or with ``crop_union`` one envelope over every nonzero
     alpha pixel of the clip (never per frame). The resize keeps the longest side at most
-    ``max_side`` (never upscales) on premultiplied channels (forge_core.resample_rgba);
+    ``max_side`` (never upscales) on premultiplied channels (raster.resample_rgba);
     ``nearest`` only reduces by whole factors, for pixel art. Returns the frames and the 2.0
     geometry (sourceSize, sourceAnchor, inputFrameSize, sourceRect, encodedSize, contentSize,
     encodedAnchor, registration).
@@ -1100,7 +1102,7 @@ def prepare(frames: list[Image.Image], source_size: tuple, source_anchor: tuple,
         if id(im) not in cache:
             crop = im.crop(rect)
             if crop.size != (cw, ch):
-                crop = forge_core.resample_rgba(crop, scale, resampler, out_size=(cw, ch))
+                crop = raster.resample_rgba(crop, scale, resampler, out_size=(cw, ch))
             canvas = Image.new("RGBA", (ew, eh))
             # Plain paste copies straight alpha, unlike paste(image, mask=image).
             canvas.paste(crop, (0, 0))
@@ -1167,7 +1169,7 @@ def tier_frames(content: Mapping[int, np.ndarray], indices: Sequence[int], tier:
             else:
                 scale = size[0] / frame.shape[1]
                 resampler = tier.get("resampler", "lanczos")
-                cache[index] = np.asarray(forge_core.resample_rgba(frame, scale, resampler, out_size=size))
+                cache[index] = np.asarray(raster.resample_rgba(frame, scale, resampler, out_size=size))
         frames.append(cache[index])
     return frames
 
@@ -1208,7 +1210,7 @@ def _encoded(result: Mapping, path: Path, alpha: str, expected: int, **extra: An
 
 
 def _no_progress(*_args: Any, **_kwargs: Any) -> None:
-    """The progress reporter of library calls that pass none (forge_core.Progress has the same signature)."""
+    """The progress reporter of library calls that pass none (core_files.Progress has the same signature)."""
 
 
 def encode(transport: Transport, stage: Path, progress: Any = _no_progress) -> dict:
@@ -1339,7 +1341,7 @@ def _load_unique(paths: Sequence[Path], indices: Iterable[int]) -> dict[int, Ima
             pixels += image.size[0] * image.size[1]
     if pixels > DECODED_PIXEL_BUDGET:
         raise ValueError("decoded frame budget exceeds 128 million pixels; trim the clip or extract at lower fps/resolution")
-    return {index: forge_core.load_rgba(paths[index])[0] for index in unique}
+    return {index: raster.load_rgba(paths[index])[0] for index in unique}
 
 
 def _geometry_inputs(opts: PackageOptions, frame_size: tuple[int, int],
@@ -1374,7 +1376,7 @@ def _atlas(prepared: Sequence[Image.Image], stage: Path, name: str) -> tuple[lis
         for i, im in enumerate(chunk):
             sheet.paste(im, ((i % actual_cols)*width, (i//actual_cols)*height))
         path = stage / f"{name}-atlas-{len(pages):02d}.png"
-        forge_core.save_png(sheet, path)
+        raster.save_png(sheet, path)
         pages.append({**digest(path), "firstFrame": start, "frameCount": len(chunk), "columns": actual_cols})
     return pages, (width, height)
 
@@ -1385,7 +1387,7 @@ def package(args: argparse.Namespace, progress: Any = None) -> dict:
     ``args`` is the ``package`` namespace of this CLI or of video2dsprite.py, whose cfed170
     namespace lacks the 3.0 options (they take their defaults). Strict QA (key residue, stale
     selection or review, decode checks) raises before anything is published. ``progress``
-    (a forge_core.Progress; default ``args.progress``, else none) hears the stages: load,
+    (a core_files.Progress; default ``args.progress``, else none) hears the stages: load,
     residue, encode, publish.
     """
     progress = progress or getattr(args, "progress", None) or _no_progress
@@ -1450,12 +1452,12 @@ def package(args: argparse.Namespace, progress: Any = None) -> dict:
     cw, ch = geometry["contentSize"]
     content = {i: np.ascontiguousarray(frame[:ch, :cw]) for i, frame in even.items()}
     tiers = [plan_tier(spec, geometry, timeline, opts.name, resampler=opts.resampler) for spec in opts.tiers]
-    seam = forge_core.seam_report([even[i] for i in timeline.indices]) if loop and len(timeline.indices) > 1 else None
+    seam = raster.seam_report([even[i] for i in timeline.indices]) if loop and len(timeline.indices) > 1 else None
     checks += _clip_checks(diagnostics, seam, clip, registration, review)
 
-    with forge_core.staged_output(output) as stage:
+    with core_files.staged_output(output) as stage:
         poster = stage / f"{opts.name}-poster.png"
-        forge_core.save_png(prepared[0], poster)
+        raster.save_png(prepared[0], poster)
         pages, cell = _atlas(prepared, stage, opts.name)
         transport = Transport(opts.name, timeline, even, content, loop, opts.video_formats, tiers,
                               opts.crf_webm, opts.crf_packed)
@@ -1493,16 +1495,16 @@ def package(args: argparse.Namespace, progress: Any = None) -> dict:
                              [paths[i] for i in sorted(images)], [frame_hash(i) for i in sorted(images)])
         provenance = _provenance(opts, clip, registration, review, input_refs, input_digest, key, key_source,
                                  files, output)
-        forge_core.write_json(stage / PROVENANCE_FILE, provenance)
-        forge_core.write_json(stage / QA_FILE, qa)
-        forge_core.write_json(stage / MANIFEST_FILE, manifest)
+        core_files.write_json(stage / PROVENANCE_FILE, provenance)
+        core_files.write_json(stage / QA_FILE, qa)
+        core_files.write_json(stage / MANIFEST_FILE, manifest)
         progress("publish", None, None, f"animation.json, QA {qa['status']}, review {manifest['reviewStatus']}")
     return manifest
 
 
 def _file_ref(path: Path) -> dict:
-    """fileRef of a packaged file, relative to the package folder it sits in (forge_core.file_ref, D30)."""
-    return forge_core.file_ref(path, path.parent)
+    """fileRef of a packaged file, relative to the package folder it sits in (core_files.file_ref, D30)."""
+    return core_files.file_ref(path, path.parent)
 
 
 def _rounded(report: Mapping) -> dict:
@@ -1609,7 +1611,7 @@ def _provenance(opts: PackageOptions, clip: _Clip, registration: Mapping | None,
     record: dict[str, Any] = {
         "schema": PROVENANCE_SCHEMA, "tool": TOOL_NAME, "version": TOOL_VERSION, "params": params,
         "inputs": input_refs, "inputDigest": input_digest,
-        "libraries": {"forge_core": forge_core.FORGE_CORE_API_VERSION, "forge_matte": forge_matte.FORGE_MATTE_API_VERSION,
+        "libraries": {"forge_core": raster.UPSTREAM_CORE_API, "forge_matte": forge_matte.FORGE_MATTE_API_VERSION,
                       "forge_av": forge_av.FORGE_AV_API_VERSION},
     }
     directory = relative_dir(opts.clean_dir, output)
@@ -1636,7 +1638,7 @@ def evaluate_transport(reference: Sequence[np.ndarray], decoded: Iterable[np.nda
     Per frame: alpha mean/p99/max error, the decoded alpha median where the reference is
     transparent (0) or opaque (255), and straight RGB error where the reference alpha > 16
     (and on the 32..223 translucent edge). Over the clip: dynamic alpha (reference alpha that moves
-    must still move) and, for loops, the decoded seam (forge_core.transition_mae last -> first)
+    must still move) and, for loops, the decoded seam (raster.transition_mae last -> first)
     against the 95th-percentile adjacent step, allowing ``SEAM_TOLERANCE`` over
     max(1, reference ratio) so only a seam the codec added fails. Returns metrics and checks.
     """
@@ -1670,8 +1672,8 @@ def evaluate_transport(reference: Sequence[np.ndarray], decoded: Iterable[np.nda
             ref_motion.append(float(np.abs(ref_alpha - previous[0][..., 3].astype(np.int16)).mean()))
             dec_motion.append(float(np.abs(dec_alpha - previous[1][..., 3].astype(np.int16)).mean()))
             if loop:
-                ref_steps.append(forge_core.transition_mae(previous[0], ref))
-                dec_steps.append(forge_core.transition_mae(previous[1], frame))
+                ref_steps.append(raster.transition_mae(previous[0], ref))
+                dec_steps.append(raster.transition_mae(previous[1], frame))
         else:
             first = (ref, frame)
         previous = (ref, frame)
@@ -1717,8 +1719,8 @@ def evaluate_transport(reference: Sequence[np.ndarray], decoded: Iterable[np.nda
                              "decoded": round(metrics["decodedAlphaMotionMax"], 6)},
                    "threshold": {"source": limits["sourceAlphaMotion"], "decoded": limits["decodedAlphaMotion"]}})
     if loop and ref_steps and first is not None and count == expected:
-        ref_ratio = _seam_ratio(forge_core.transition_mae(previous[0], first[0]), ref_steps)
-        dec_ratio = _seam_ratio(forge_core.transition_mae(previous[1], first[1]), dec_steps)
+        ref_ratio = _seam_ratio(raster.transition_mae(previous[0], first[0]), ref_steps)
+        dec_ratio = _seam_ratio(raster.transition_mae(previous[1], first[1]), dec_steps)
         limit = limits["seamTolerance"] * max(1.0, ref_ratio)
         metrics["seam"] = {"decodedSeamOverP95": round(dec_ratio, 6), "referenceSeamOverP95": round(ref_ratio, 6)}
         checks.append({"id": f"{label}.decoded_seam", "status": "pass" if dec_ratio <= limit else "fail",
@@ -1740,7 +1742,7 @@ def atlas_frames(package_dir: Path, manifest: Mapping) -> list[np.ndarray]:
     for page in sorted(fallback.get("pages") or [], key=lambda p: p.get("firstFrame", 0)):
         if page.get("firstFrame") != len(frames):
             raise ValueError("atlas pages must cover the frames contiguously from frame 0")
-        sheet = np.asarray(forge_core.load_rgba(package_dir / page["file"])[0])
+        sheet = np.asarray(raster.load_rgba(package_dir / page["file"])[0])
         columns = page["columns"]
         for k in range(page["frameCount"]):
             row, col = divmod(k, columns)
@@ -1809,7 +1811,7 @@ def verify_package(package_dir: Path, progress: Any = _no_progress) -> dict:
     checks, stale = [], []
     for role, record in media:
         path = package_dir / str(record.get("file", ""))
-        if not path.is_file() or forge_core.sha256_file(path) != record.get("sha256"):
+        if not path.is_file() or core_files.sha256_file(path) != record.get("sha256"):
             stale.append(record.get("file"))
     checks.append({"id": "files_match_manifest", "status": "fail" if stale else "pass", "value": stale,
                    "threshold": []})
@@ -1880,8 +1882,8 @@ REVIEW_NOTE = ("review verdict recorded in place by engine_export.py review: ani
 
 
 def _replace_json(path: Path, data: Any) -> None:
-    """Rewrite one package document atomically (staged beside it, then forge_core.replace_file)."""
-    forge_core.write_json(path, data, no_clobber=False)
+    """Rewrite one package document atomically (staged beside it, then core_files.replace_file)."""
+    core_files.write_json(path, data, no_clobber=False)
 
 
 def _verify_describes_media(package_dir: Path, report: Mapping) -> bool:
@@ -1893,7 +1895,7 @@ def _verify_describes_media(package_dir: Path, report: Mapping) -> bool:
         return False
     for item in refs:
         path = package_dir / str(item.get("path", ""))
-        if not path.is_file() or forge_core.sha256_file(path) != item.get("sha256"):
+        if not path.is_file() or core_files.sha256_file(path) != item.get("sha256"):
             return False
     return True
 
@@ -1920,7 +1922,7 @@ def _rebind_verify(package_dir: Path, manifest_path: Path, previous_sha: str | N
     report["inputs"] = [new_ref if item.get("path") == MANIFEST_FILE else item for item in report.get("inputs", [])]
     report["manifestSha256"] = new_ref["sha256"]
     report["manifestUpdates"] = list(report.get("manifestUpdates") or []) + [
-        {"at": forge_core.utc_timestamp(), "previousSha256": bound, "sha256": new_ref["sha256"],
+        {"at": core_files.utc_timestamp(), "previousSha256": bound, "sha256": new_ref["sha256"],
          "reason": REVIEW_NOTE}]
     _replace_json(verify_path, report)
     return str(verify_path.resolve()), True
@@ -1950,7 +1952,7 @@ def record_review(package_dir: Path, verdict_path: Path) -> dict:
     qa_doc = _read_object(qa_file, "animation-qa.json") if qa_file.is_file() else None
     stale = [record.get("file") for _, record in package_media(manifest)
              if not (package_dir / str(record.get("file", ""))).is_file()
-             or forge_core.sha256_file(package_dir / str(record["file"])) != record.get("sha256")]
+             or core_files.sha256_file(package_dir / str(record["file"])) != record.get("sha256")]
     if stale:
         raise ValueError(f"the package changed since it was made ({', '.join(map(str, stale[:6]))}); repackage it")
     digest_value = provenance.get("inputDigest")
@@ -1990,10 +1992,10 @@ def record_review(package_dir: Path, verdict_path: Path) -> dict:
     last = history[-1] if history else {}
     if not (last.get("sha256") == review["sha256"] and last.get("status") == review["status"]
             and last.get("previousStatus") == manifest.get("reviewStatus")):   # not the retry of an interrupted review
-        history.append({"at": forge_core.utc_timestamp(), "tool": f"{TOOL_NAME} review", "status": review["status"],
+        history.append({"at": core_files.utc_timestamp(), "tool": f"{TOOL_NAME} review", "status": review["status"],
                         "sha256": review["sha256"], "previousStatus": manifest.get("reviewStatus")})
     provenance["reviewHistory"] = history
-    old_manifest_sha = forge_core.sha256_file(manifest_path)
+    old_manifest_sha = core_files.sha256_file(manifest_path)
     manifest = dict(manifest)
     manifest["reviewStatus"] = review["status"]
     manifest["qa"] = qa
@@ -2041,7 +2043,7 @@ def add_package_arguments(parser: argparse.ArgumentParser) -> None:
                         help="ship frames that fail the key-residue gate; recorded in QA (legacy behaviour)")
     parser.add_argument("--pixel-art", action="store_true", help="nearest sampling and whole-factor reductions only")
     parser.add_argument("--sampling", choices=("nearest", "linear"), help="runtime texture sampling hint")
-    parser.add_argument("--resampler", choices=forge_core.RESAMPLERS, help="resize filter (default lanczos)")
+    parser.add_argument("--resampler", choices=raster.RESAMPLERS, help="resize filter (default lanczos)")
     parser.add_argument("--body-height-px", type=float, help="visible body height in source px")
     parser.add_argument("--shadow", help="ground shadow ellipse RX,RY[,OPACITY] in source px")
     parser.add_argument("--display-scale", type=float, help="runtime draw scale of source units")
@@ -2058,7 +2060,7 @@ def add_package_arguments(parser: argparse.ArgumentParser) -> None:
 
 def add_progress_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--progress-file", help=f"append one JSON line per stage to this file for a host (default: "
-                                                f"${forge_core.PROGRESS_ENV}, else none); stdout is unchanged")
+                                                f"${core_files.PROGRESS_ENV}, else none); stdout is unchanged")
 
 
 def add_verify_arguments(parser: argparse.ArgumentParser) -> None:
@@ -2074,7 +2076,7 @@ def cmd_package(args: argparse.Namespace) -> int:
     """``package``: one ASCII JSON line with the output folder and the metadata (animation.json) path (D20)."""
     manifest = package(args)
     output = Path(args.out_dir).resolve()
-    provenance = forge_core.read_json(output / PROVENANCE_FILE)
+    provenance = core_files.read_json(output / PROVENANCE_FILE)
     summary = {"output": str(output), "metadata": str(output / MANIFEST_FILE), "manifest": str(output / MANIFEST_FILE),
                "qa": str(output / QA_FILE), "provenance": str(output / PROVENANCE_FILE),
                "status": manifest["qa"]["status"], "reviewStatus": manifest["reviewStatus"],
@@ -2101,8 +2103,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         raise QualityGateError(f"verify failed {len(failed)} check(s): {details}; nothing was written")
     stage = report_path.with_name(f".{report_path.name}.{os.getpid()}.tmp")
     try:
-        forge_core.write_json(stage, report)
-        forge_core.publish_file_no_replace(stage, report_path)
+        core_files.write_json(stage, report)
+        core_files.publish_file_no_replace(stage, report_path)
     finally:
         stage.unlink(missing_ok=True)
     written = str(report_path.resolve())
@@ -2155,7 +2157,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _run(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    args.progress = forge_core.Progress("engine_export", getattr(args, "progress_file", None)) \
+    args.progress = core_files.Progress("engine_export", getattr(args, "progress_file", None)) \
         if args.command in ("package", "verify") else None
     try:
         return int(args.func(args))
@@ -2167,8 +2169,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Usage errors exit 2 (argparse), refused inputs and failed gates print ``error: ...`` and exit 1, and
-    anything unexpected prints ``error: internal error (...)`` and exits 1 (D26, D27; forge_core.run_cli)."""
-    return forge_core.run_cli(_run, argv, expected=CLI_ERRORS)
+    anything unexpected prints ``error: internal error (...)`` and exits 1 (D26, D27; _cli_legacy.run_cli)."""
+    return _cli_legacy.run_cli(_run, argv, expected=CLI_ERRORS)
 
 
 if __name__ == "__main__":

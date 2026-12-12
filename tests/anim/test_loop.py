@@ -17,7 +17,8 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
-from forge_testutils import assert_cli_help, assert_valid_contract, load_script, run_cli, script_path
+from tests.forge_testutils import assert_cli_help, assert_valid_contract, load_script, run_cli, script_path
+from galley.core import files
 
 G = load_script("video2dsprite", "gait_loop")
 SKILL = "video2dsprite"
@@ -578,6 +579,6 @@ def test_file_refs_are_forge_core_file_refs(tmp_path):
     target = tmp_path / "a" / "frame.png"
     target.parent.mkdir()
     target.write_bytes(b"png")
-    assert G.file_ref(target, tmp_path) == G.forge_core.file_ref(target, tmp_path)
+    assert G.file_ref(target, tmp_path) == files.file_ref(target, tmp_path)
     assert G.file_ref(target, tmp_path)["path"] == "a/frame.png" and G.file_ref(target, tmp_path)["bytes"] == 3
-    assert G.directory_ref(target.parent, tmp_path) == "a" and G.round_half_up is G.forge_core.round_half_up
+    assert G.directory_ref(target.parent, tmp_path) == "a" and G.round_half_up is files.round_half_up

@@ -1,60 +1,53 @@
-"""Tests for the forge_core 1.1 promotions of the Phase 3 integration (D30, with D9, D14, D26-D29).
+"""image/raster.py 里上游 1.1 版"提升"进公共库的函数（D30，及 D9、D14）。
 
-Each promoted helper is checked against verbatim copies of the private
-helpers it replaces (the ``_oracle_*`` functions below, copied from the Wave B
-modules as merged on asf/integration), so the equivalence keeps its meaning
-after the modules swap their copies for forge_core. Where the copies
-differed, the test names the choice. All inputs are synthetic and seeded,
-except the fox fixture (tests/fixtures/real/PROVENANCE.json).
+每个函数都和它取代的私有副本（下面的 ``_oracle_*``，从上游 Wave B 各模块原样拷来）对照，所以换成公共库
+之后这种等价仍然成立。副本之间本来就不一致的地方，测试写明了取哪一边。输入都是合成、带种子的，除了
+狐狸序列图（tests/fixtures/anim/real/PROVENANCE.json）。和图片无关的提升（manifest_path、read_json、
+round_half_up 等）的测试在 tests/core/test_files.py。
+
+上游测试：agent-sprite-forge 0.7.0 的 tests/test_forge_core_promotions.py。
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
+import inspect
 import json
 import math
-import os
 import re
-import subprocess
-import sys
 import time
-from datetime import datetime, timedelta, timezone
-from decimal import Decimal
-from fractions import Fraction
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from PIL import Image, ImageFilter, ImageOps
 
-from forge_testutils import (REPO_ROOT, assert_valid_contract, load_shared, make_magenta_sheet, real_fixture)
+from galley.image import raster as fc
+from tests.forge_testutils import REPO_ROOT, assert_valid_contract, make_magenta_sheet, real_fixture
 
-fc = load_shared("forge_core")
 EPSILON = 1e-6
+
+type UInt8Array = npt.NDArray[np.uint8]
+type BoolArray = npt.NDArray[np.bool_]
+type FloatArray = npt.NDArray[np.float64]
+type Box = tuple[int, int, int, int]
 
 
 # --------------------------------------------------------------------------- API surface
 
-def test_api_version_and_package_version():
+def test_api_version_and_package_version() -> None:
     """D29, D30: API 1.1 is additive; the package version is the integrated release."""
-    assert fc.FORGE_CORE_API_VERSION == "1.1"
-    assert fc.FORGE_PACKAGE_VERSION == "0.7.0"
+    assert fc.UPSTREAM_CORE_API == "1.1"
+    assert fc.UPSTREAM_VERSION == "0.7.0"
     assert fc.EDGE_SEAM_VERDICTS == ("continuous", "seam", "duplicate_edge", "flat", "too_small")
     assert fc.EDGE_SEAM_DEFECTS == ("seam", "duplicate_edge") and fc.EDGE_SEAM_NOMINAL_RATIO == 1.25
     assert fc.HAZE_POLICIES == ("keep", "drop")
     assert fc.ASPECT_POLICIES == ("expand", "fixed-height", "fixed-width")
 
 
-def test_new_signatures_keep_extras_keyword_only():
-    import inspect
+def test_new_signatures_keep_extras_keyword_only() -> None:
     expected = {
-        "run_cli": (["main", "argv"], ["expected"]),
-        "utc_timestamp": (["moment"], []),
-        "manifest_path": (["path", "base"], []),
-        "file_ref": (["path", "base"], ["sha256", "size"]),
-        "parse_json": (["data"], ["strict"]),
-        "read_json": (["path"], ["strict"]),
-        "round_half_up": (["value"], []),
         "parse_aspect": (["text"], []),
         "aspect_viewport": (["viewport", "aspect", "policy"], []),
         "cover_window": (["size", "aspect", "zoom", "focus"], []),
@@ -71,396 +64,9 @@ def test_new_signatures_keep_extras_keyword_only():
         assert [p.name for p in parameters if p.kind is p.KEYWORD_ONLY] == keyword_only, name
 
 
-# --------------------------------------------------------------------------- run_cli (D26, D27)
-
-def _main_returning(value):
-    return lambda argv=None: value
-
-
-def test_run_cli_statuses_and_messages(capsys, monkeypatch):
-    monkeypatch.delenv("FORGE_DEBUG", raising=False)
-    assert fc.run_cli(_main_returning(None)) == 0
-    assert fc.run_cli(_main_returning(3)) == 3
-    seen = []
-    assert fc.run_cli(lambda argv=None: seen.append(argv), ["--x", "1"]) == 0 and seen == [["--x", "1"]]
-
-    def broken_input(argv=None):
-        raise ValueError("--rows must be positive \u2192 got 0")
-
-    assert fc.run_cli(broken_input) == 1
-    assert capsys.readouterr().err == "error: --rows must be positive -> got 0\n"
-
-    def missing(argv=None):
-        raise FileNotFoundError(2, "No such file or directory", "sheet.png")
-
-    assert fc.run_cli(missing) == 1
-    assert capsys.readouterr().err.startswith("error: [Errno 2] No such file or directory")
-
-    def bomb(argv=None):
-        raise Image.DecompressionBombError("Image size (300000000 pixels) exceeds limit")
-
-    assert fc.run_cli(bomb) == 1
-    assert capsys.readouterr().err == "error: Image size (300000000 pixels) exceeds limit\n"
-
-    def bug(argv=None):
-        return {}["frames"]
-
-    assert fc.run_cli(bug) == 1
-    assert capsys.readouterr().err == "error: internal error (KeyError: 'frames')\n"  # D27's exact form
-
-    class ToolError(Exception):
-        pass
-
-    def tool_error(argv=None):
-        raise ToolError("palette has 300 colours")
-
-    assert fc.run_cli(tool_error) == 1
-    assert "internal error (ToolError" in capsys.readouterr().err
-    assert fc.run_cli(tool_error, expected=(ToolError, ValueError, OSError)) == 1
-    assert capsys.readouterr().err == "error: palette has 300 colours\n"
-
-    def interrupted(argv=None):
-        raise KeyboardInterrupt
-
-    assert fc.run_cli(interrupted) == 130
-    assert capsys.readouterr().err == "error: interrupted\n"
-
-
-def test_run_cli_lets_argparse_and_explicit_exits_through(capsys):
-    """D26: usage errors keep argparse's exit 2 and 'usage: ... error: ...'; --help exits 0."""
-    def main(argv=None):
-        parser = argparse.ArgumentParser(prog="tool")
-        parser.add_argument("--rows", type=int, required=True)
-        parser.parse_args(argv)
-        return 0
-
-    with pytest.raises(SystemExit) as usage:
-        fc.run_cli(main, [])
-    assert usage.value.code == 2
-    err = capsys.readouterr().err
-    assert err.startswith("usage: tool") and "error: the following arguments are required: --rows" in err
-    with pytest.raises(SystemExit) as helped:
-        fc.run_cli(main, ["--help"])
-    assert helped.value.code == 0
-    with pytest.raises(SystemExit) as explicit:
-        fc.run_cli(lambda argv=None: sys.exit(4))
-    assert explicit.value.code == 4
-
-
-def test_run_cli_debug_reraises(monkeypatch):
-    monkeypatch.setenv("FORGE_DEBUG", "1")
-    with pytest.raises(ZeroDivisionError):
-        fc.run_cli(lambda argv=None: 1 / 0)
-    with pytest.raises(ValueError):
-        fc.run_cli(lambda argv=None: int("x"))
-
-
-class PanicException(BaseException):
-    """Stands in for pyo3_runtime.PanicException (a Rust panic in a PyO3 extension such as resvg_py), which
-    derives from BaseException, not Exception."""
-
-
-def test_run_cli_reports_any_other_base_exception_as_an_internal_error(capsys, monkeypatch):
-    """r2-conventions F1, defence in depth (D27): a PanicException passed the `except Exception` catch-all and
-    reached the user as a traceback. Any BaseException but SystemExit and KeyboardInterrupt is one internal
-    error line with exit 1 now; FORGE_DEBUG=1 still re-raises it."""
-    monkeypatch.delenv("FORGE_DEBUG", raising=False)
-
-    def panics(argv=None):
-        raise PanicException("called `Option::unwrap()` on a `None` value")
-
-    assert fc.run_cli(panics) == 1
-    assert capsys.readouterr().err == ("error: internal error (PanicException: called `Option::unwrap()` on a "
-                                       "`None` value)\n")
-
-    def generator_exit(argv=None):
-        raise GeneratorExit("stray")
-
-    assert fc.run_cli(generator_exit) == 1
-    assert capsys.readouterr().err == "error: internal error (GeneratorExit: stray)\n"
-    assert fc.run_cli(panics, expected=(PanicException,)) == 1  # an expected BaseException reads as a plain error
-    assert capsys.readouterr().err == "error: called `Option::unwrap()` on a `None` value\n"
-    with pytest.raises(SystemExit) as explicit:  # unchanged: SystemExit passes, Ctrl+C is 130
-        fc.run_cli(lambda argv=None: sys.exit(4))
-    assert explicit.value.code == 4
-
-    def interrupted(argv=None):
-        raise KeyboardInterrupt
-
-    assert fc.run_cli(interrupted) == 130 and capsys.readouterr().err == "error: interrupted\n"
-    monkeypatch.setenv("FORGE_DEBUG", "1")
-    with pytest.raises(PanicException):
-        fc.run_cli(panics)
-
-
-def test_run_cli_in_a_real_process_prints_one_ascii_line_and_no_traceback(tmp_path):
-    """D27 end to end: a CLI built on run_cli never shows a traceback, whatever fails."""
-    script = tmp_path / "tool.py"
-    script.write_text(
-        "import sys\n"
-        "from galley.image import raster as forge_core\n"
-        "class PanicException(BaseException):\n"
-        "    pass\n"
-        "def main(argv=None):\n"
-        "    mode = sys.argv[1]\n"
-        "    if mode == 'bug':\n"
-        "        return [][1]\n"
-        "    if mode == 'input':\n"
-        "        raise ValueError('bad \\u00d7 value')\n"
-        "    if mode == 'panic':\n"
-        "        raise PanicException('called `Option::unwrap()` on a `None` value')\n"
-        "    return 0\n"
-        "raise SystemExit(forge_core.run_cli(main))\n", encoding="utf-8")
-    environment = {**os.environ, "PYTHONIOENCODING": "cp1252"}
-    environment.pop("FORGE_DEBUG", None)
-    for mode, status, message in (("ok", 0, ""), ("input", 1, "error: bad x value\n"),
-                                  ("bug", 1, "error: internal error (IndexError: list index out of range)\n"),
-                                  ("panic", 1, "error: internal error (PanicException: called `Option::unwrap()` "
-                                               "on a `None` value)\n")):
-        done = subprocess.run([sys.executable, str(script), mode], capture_output=True, env=environment)
-        assert done.returncode == status, (mode, done.stderr)
-        assert done.stderr.decode("ascii").replace("\r\n", "\n") == message
-        assert b"Traceback" not in done.stderr
-
-
-# --------------------------------------------------------------------------- utc_timestamp (A4 twin)
-
-def _oracle_media_ledger_utc_timestamp(moment=None):
-    """media_ledger.utc_timestamp (A4), verbatim."""
-    moment = moment or datetime.now(timezone.utc)
-    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
-
-
-def test_utc_timestamp_matches_media_ledger_and_the_common_timestamp():
-    moment = datetime(2026, 10, 5, 4, 16, 0, 987654, tzinfo=timezone.utc)
-    assert fc.utc_timestamp(moment) == _oracle_media_ledger_utc_timestamp(moment) == "2026-10-05T04:16:00.987Z"
-    taipei = moment.astimezone(timezone(timedelta(hours=8)))
-    assert fc.utc_timestamp(taipei) == "2026-10-05T04:16:00.987Z"  # converted, not mislabelled as Z
-    assert fc.utc_timestamp(moment.replace(tzinfo=None)) == "2026-10-05T04:16:00.987Z"  # naive means UTC
-    now = fc.utc_timestamp()
-    assert_valid_contract(now, "common", "timestamp")
-    parsed = datetime.fromisoformat(now.replace("Z", "+00:00"))
-    assert abs((datetime.now(timezone.utc) - parsed).total_seconds()) < 60
-
-
-# --------------------------------------------------------------------------- manifest_path and file_ref
-
-_REL_PATH_B13 = re.compile(r"^(?!/)(?![A-Za-z][A-Za-z0-9+.-]*:)[^\\]+$")
-
-
-def _oracle_b11(relative, path):  # extract_platform_strip / extract_terrain_tiles / forge_palette
-    return Path(path).name if relative.startswith("/") or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", relative) \
-        else relative
-
-
-def _oracle_b12(relative, path):  # compose, conform, export_godot, validate_*, build_scene_preview, export_engine
-    return Path(path).name if relative.startswith("/") or re.match(r"^[A-Za-z]:", relative) else relative
-
-
-def _oracle_b13(relative, path):  # map_bundle._local_file_ref
-    return relative if _REL_PATH_B13.match(relative) else Path(path).name
-
-
-def _oracle_b02(relative, path):  # assemble_frames.manifest_path
-    return Path(path).name if PurePosixPath(relative).is_absolute() or PureWindowsPath(relative).drive else relative
-
-
-def _oracle_b07(relative, path):  # gait_loop._relative_or_name
-    return Path(path).resolve().name if relative.startswith("/") or (len(relative) > 1 and relative[1] == ":") \
-        else relative
-
-
-ORACLES = (_oracle_b11, _oracle_b12, _oracle_b13, _oracle_b02, _oracle_b07)
-
-
-@pytest.mark.parametrize("answer", [
-    "frames/f0.png", "../input/sheet.png", "x.png", ".", "../../a b/c.png", "sub/name:with-colon.png",
-    "C:/Users/me/sheet.png", "z:/x.png", "//server/share/x.png", "/home/me/x.png",
-])
-def test_manifest_path_unifies_the_four_regexes(tmp_path, monkeypatch, answer):
-    """map-core review: four regexes decided 'no relative route'; one relPath rule now does.
-
-    For every answer portable_path really gives (a relative path, or an absolute POSIX path,
-    drive or UNC, when there is no relative route) all private copies agree with manifest_path.
-    """
-    target = tmp_path / "x.png"
-    target.write_bytes(b"png")
-    monkeypatch.setattr(fc, "portable_path", lambda path, base: answer)
-    result = fc.manifest_path(target, tmp_path)
-    assert _REL_PATH_B13.match(result)
-    for oracle in ORACLES:
-        assert oracle(answer, target) == result, oracle.__name__
-
-
-def test_manifest_path_documents_where_the_copies_differed(tmp_path, monkeypatch):
-    """Answers no Windows or POSIX portable_path gives, where the copies split: the relPath rule wins."""
-    target = tmp_path / "x.png"
-    target.write_bytes(b"png")
-    monkeypatch.setattr(fc, "portable_path", lambda path, base: "http:/x.png")  # scheme-like: B12/B02 kept it
-    assert fc.manifest_path(target, tmp_path) == "x.png" == _oracle_b13("http:/x.png", target)
-    assert _oracle_b12("http:/x.png", target) == "http:/x.png"  # an invalid relPath, now refused
-    monkeypatch.setattr(fc, "portable_path", lambda path, base: "a\\b.png")  # a backslash (POSIX file name)
-    assert fc.manifest_path(target, tmp_path) == "x.png" == _oracle_b13("a\\b.png", target)
-
-
-def test_manifest_path_real_paths_and_unrepresentable_names(tmp_path, monkeypatch):
-    (tmp_path / "out").mkdir()
-    (tmp_path / "in").mkdir()
-    source = tmp_path / "in" / "sheet.png"
-    source.write_bytes(b"png")
-    assert fc.manifest_path(source, tmp_path / "out") == "../in/sheet.png"
-    assert fc.manifest_path(tmp_path / "out", tmp_path / "out") == "."
-    monkeypatch.setattr(fc, "portable_path", lambda path, base: "Z:/elsewhere/dir")
-    monkeypatch.chdir(tmp_path / "in")
-    assert fc.manifest_path(".", tmp_path) == "in"  # no name of its own: the resolved folder's name
-    assert fc.manifest_path("..", tmp_path) == tmp_path.name
-    with pytest.raises(ValueError, match="cannot be stored"):
-        fc.manifest_path(f"{tmp_path.as_posix()}/in/a:b", tmp_path)  # a POSIX-only name no relPath can hold
-
-
-def test_manifest_path_across_real_drives(tmp_path):
-    """On Windows the temp folder and the repository usually sit on different drives."""
-    if tmp_path.drive.lower() == REPO_ROOT.drive.lower() or not tmp_path.drive:
-        pytest.skip("needs two drives (Windows): the temp folder is on the repository's drive")
-    source = tmp_path / "sheet.png"
-    source.write_bytes(b"png")
-    assert fc.portable_path(source, REPO_ROOT).startswith(tmp_path.drive[0])  # absolute: no relative route
-    assert fc.manifest_path(source, REPO_ROOT) == "sheet.png"
-    ref = fc.file_ref(source, REPO_ROOT)
-    assert ref == {"path": "sheet.png", "sha256": hashlib.sha256(b"png").hexdigest(), "bytes": 3}
-
-
-def test_file_ref_shape_passthrough_and_validation(tmp_path):
-    data = b"\x89PNG fake"
-    source = tmp_path / "a.png"
-    source.write_bytes(data)
-    digest = hashlib.sha256(data).hexdigest()
-    ref = fc.file_ref(source, tmp_path)
-    assert list(ref) == ["path", "sha256", "bytes"] and ref == {"path": "a.png", "sha256": digest, "bytes": 9}
-    assert_valid_contract(ref, "common", "fileRef")
-    assert fc.file_ref(source, tmp_path, sha256=digest.upper(), size=9) == ref  # values the caller holds
-    assert fc.file_ref(source, tmp_path, sha256="", size=None) == ref  # an empty digest means "hash it"
-    with pytest.raises(ValueError, match="64 hexadecimal"):
-        fc.file_ref(source, tmp_path, sha256="abc")
-    with pytest.raises(ValueError, match="size"):
-        fc.file_ref(source, tmp_path, size=-1)
-    with pytest.raises(TypeError):
-        fc.file_ref(source, tmp_path, size=9.0)
-
-
-# --------------------------------------------------------------------------- read_json / parse_json (D28)
-
-class _BundleError(ValueError):
-    pass
-
-
-def _oracle_map_bundle_read_json(path):
-    """map_bundle._local_read_json (B13), verbatim apart from the error class."""
-    def unique_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"duplicate key {key!r}")
-            result[key] = value
-        return result
-
-    def no_constants(name):
-        raise ValueError(f"{name} is not valid JSON")
-
-    try:
-        text = Path(path).read_text(encoding="utf-8-sig")
-        return json.loads(text, object_pairs_hook=unique_pairs, parse_constant=no_constants)
-    except (OSError, UnicodeDecodeError, ValueError) as error:
-        raise _BundleError(f"cannot read JSON {Path(path).name}: {error}") from error
-
-
-def _wrapped(path):
-    """What map_bundle does after the swap: forge_core.read_json(strict=True) plus its own wrapper."""
-    try:
-        return fc.read_json(path, strict=True)
-    except (OSError, ValueError) as error:
-        raise _BundleError(f"cannot read JSON {Path(path).name}: {error}") from error
-
-
-@pytest.mark.parametrize("text", [
-    '{"a": 1, "b": [1.5, "x", null, true]}', '\ufeff{"bom": "PowerShell 5.1"}', '[]', '"\u00e9t\u00e9"',
-    '{"a": 1, "a": 2}', '{"x": NaN}', '{"x": -Infinity}', '{"a": }', '', '{"a": 1} trailing',
-])
-def test_strict_read_json_matches_map_bundle(tmp_path, text):
-    """D28 and B13's request: strict reading gives map_bundle's values and messages."""
-    path = tmp_path / "doc.json"
-    path.write_bytes(text.encode("utf-8"))
-    try:
-        expected = _oracle_map_bundle_read_json(path)
-    except _BundleError as error:
-        with pytest.raises(_BundleError) as raised:
-            _wrapped(path)
-        assert str(raised.value) == str(error)
-    else:
-        assert _wrapped(path) == expected
-
-
-def test_read_json_lenient_is_stdlib_plus_bom_and_strict_refuses_more(tmp_path):
-    path = tmp_path / "profile.json"
-    path.write_bytes(b'\xef\xbb\xbf{"scale": 2.5, "nan": NaN, "k": 1, "k": 2}')
-    lenient = fc.read_json(path)
-    assert lenient["scale"] == 2.5 and math.isnan(lenient["nan"]) and lenient["k"] == 2  # json.loads semantics
-    with pytest.raises(ValueError, match="NaN is not valid JSON"):
-        fc.read_json(path, strict=True)
-    assert fc.parse_json(b'{"big": 1e999}')["big"] == math.inf
-    with pytest.raises(ValueError, match="1e999 is not a finite JSON number"):
-        fc.parse_json(b'{"big": 1e999}', strict=True)  # an overflowing literal is Infinity in disguise
-    assert fc.parse_json('\ufeff[1, 2]') == [1, 2] == fc.parse_json(bytearray(b"[1, 2]"))
-    assert fc.parse_json(b'{"n": 12345678901234567890}', strict=True)["n"] == 12345678901234567890
-    with pytest.raises(UnicodeDecodeError):  # UTF-16 is not D28's encoding; still a ValueError
-        fc.parse_json('{"a": 1}'.encode("utf-16"))
-    with pytest.raises(TypeError):
-        fc.parse_json(Path("x.json"))
-    with pytest.raises(FileNotFoundError):
-        fc.read_json(tmp_path / "missing.json")
-
-
-# --------------------------------------------------------------------------- round_half_up
-
-def _oracle_float(value):  # forge_core 1.0, compose, export_engine, scale_frames, register_clip, ...
-    return int(math.floor(value + 0.5))
-
-
-def _oracle_fraction(value):  # gait_loop.round_half_up / engine_export._local_round_half_up
-    if isinstance(value, Fraction):
-        return int(math.floor(value + Fraction(1, 2)))
-    return int(math.floor(value + 0.5))
-
-
-def test_round_half_up_matches_every_private_copy():
-    rng = np.random.default_rng(20261005)
-    floats = np.concatenate([rng.uniform(-1e4, 1e4, 4000), np.arange(-50, 50) + 0.5, rng.integers(-99, 99, 200)
-                             + rng.choice([0.4999999, 0.5, 0.5000001], 200)])
-    for value in floats.tolist() + [np.float32(2.5), np.float64(-2.5), 0.49999999999999994]:
-        assert fc.round_half_up(value) == _oracle_float(value) == _oracle_fraction(value), value
-    for numerator, denominator in rng.integers(-10_000, 10_000, (2000, 2)).tolist():
-        if denominator:
-            value = Fraction(numerator, denominator)
-            assert fc.round_half_up(value) == _oracle_fraction(value), value
-    assert [fc.round_half_up(v) for v in (2.5, -2.5, 3.5, -3.5, 0.5, -0.5)] == [3, -2, 4, -3, 1, 0]
-
-
-def test_round_half_up_is_exact_for_integers_fractions_and_decimals():
-    big = 2 ** 60 + 1
-    assert fc.round_half_up(big) == big and _oracle_float(big) != big  # the float path loses the last bit
-    assert fc.round_half_up(np.int64(-7)) == -7 and isinstance(fc.round_half_up(np.int64(-7)), int)
-    assert fc.round_half_up(Fraction(1001, 2)) == 501 and fc.round_half_up(Fraction(-1001, 2)) == -500
-    assert fc.round_half_up(Fraction(10 ** 30 + 1, 2)) == (10 ** 30 + 2) // 2
-    assert fc.round_half_up(Decimal("2.5")) == 3 and fc.round_half_up(Decimal("-2.5")) == -2
-    with pytest.raises(ValueError):
-        fc.round_half_up(float("nan"))
-    with pytest.raises(OverflowError):
-        fc.round_half_up(float("inf"))
-
-
 # --------------------------------------------------------------------------- screen aspect helpers (B12)
 
-def _oracle_parse_aspect_parallax(text):
+def _oracle_parse_aspect_parallax(text: str) -> tuple[float, float]:
     """validate_parallax._local_parse_aspect, verbatim."""
     match = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*(?:[:/]\s*([0-9]*\.?[0-9]+))?\s*", str(text))
     if not match:
@@ -471,7 +77,7 @@ def _oracle_parse_aspect_parallax(text):
     return width, height
 
 
-def _oracle_parse_aspect_conform(text):
+def _oracle_parse_aspect_conform(text: str) -> tuple[float, float]:
     """conform_background._local_parse_aspect, verbatim (no finiteness check)."""
     match = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*(?:[:/]\s*([0-9]*\.?[0-9]+))?\s*", str(text))
     if not match:
@@ -482,7 +88,7 @@ def _oracle_parse_aspect_conform(text):
     return width, height
 
 
-def _oracle_aspect_viewport(viewport, aspect, policy):
+def _oracle_aspect_viewport(viewport: list[float], aspect: tuple[float, float], policy: str) -> list[float]:
     """validate_parallax._local_aspect_viewport, verbatim."""
     width, height = viewport
     share_w, share_h = aspect
@@ -491,7 +97,8 @@ def _oracle_aspect_viewport(viewport, aspect, policy):
     return [width, width * share_h / share_w]
 
 
-def _oracle_cover_window(size, aspect, zoom=1.0, focus=(0.5, 0.5)):
+def _oracle_cover_window(size: tuple[int, int], aspect: tuple[float, float], zoom: float = 1.0,
+                         focus: tuple[float, float] = (0.5, 0.5)) -> tuple[float, float, float, float]:
     """conform_background._local_cover_window, verbatim."""
     width, height = size
     share_w, share_h = aspect
@@ -506,9 +113,9 @@ def _oracle_cover_window(size, aspect, zoom=1.0, focus=(0.5, 0.5)):
 
 @pytest.mark.parametrize("text", ["16:9", "19.5:9", "16/9", " 4 : 3 ", "1.7778", ".5", "21:9", "9:19.5",
                                   "0:9", "16:0", "abc", "16:9:1", "-4:3", "", "1e3", "9" * 400])
-def test_parse_aspect_matches_both_copies(text):
+def test_parse_aspect_matches_both_copies(text: str) -> None:
     """B12 request: shares, not a ratio. The copies differ only on a share too large for a float."""
-    def outcome(function):
+    def outcome(function: Callable[[str], tuple[float, float]]) -> tuple[float, float] | str:
         try:
             return function(text)
         except ValueError as error:
@@ -523,7 +130,7 @@ def test_parse_aspect_matches_both_copies(text):
         assert 540 * share_w / share_h == 1170.0
 
 
-def test_aspect_viewport_and_cover_window_match_their_copies():
+def test_aspect_viewport_and_cover_window_match_their_copies() -> None:
     rng = np.random.default_rng(7)
     for _ in range(3000):
         viewport = [float(rng.uniform(64, 4096)), float(rng.uniform(64, 4096))]
@@ -541,7 +148,7 @@ def test_aspect_viewport_and_cover_window_match_their_copies():
             fc.cover_window((100, 100), (16, 9), zoom)
 
 
-def test_cover_window_equals_imageops_fit():
+def test_cover_window_equals_imageops_fit() -> None:
     """B12's ValidateCropsTests: the centred cover window is the crop ImageOps.fit takes (whole-pixel cases)."""
     rng = np.random.default_rng(3)
     for size, aspect in (((512, 300), (4, 3)), ((512, 300), (16, 9)), ((512, 288), (9, 16)), ((512, 300), (1, 1)),
@@ -556,7 +163,7 @@ def test_cover_window_equals_imageops_fit():
 
 # --------------------------------------------------------------------------- dilate_square and distance_to
 
-def _oracle_grow(mask):
+def _oracle_grow(mask: BoolArray) -> BoolArray:
     """forge_matte._grow (A2), verbatim."""
     grown = mask.copy()
     grown[:, 1:] |= mask[:, :-1]
@@ -567,7 +174,7 @@ def _oracle_grow(mask):
     return result
 
 
-def _oracle_distance_to(mask, cap):
+def _oracle_distance_to(mask: BoolArray, cap: int) -> npt.NDArray[np.uint8]:
     """forge_matte._distance_to (A2), verbatim."""
     distance = np.full(mask.shape, cap + 1, np.uint8)
     distance[mask] = 0
@@ -579,7 +186,7 @@ def _oracle_distance_to(mask, cap):
     return distance
 
 
-def _oracle_dilate(mask, radius):
+def _oracle_dilate(mask: BoolArray, radius: int) -> BoolArray:
     """forge_matte._dilate = forge_core 1.0 _dilate_square = B01/B03/B10 copies, verbatim."""
     if radius <= 0:
         return mask.copy()
@@ -588,7 +195,7 @@ def _oracle_dilate(mask, radius):
     return (table[size:, size:] - table[:-size, size:] - table[size:, :-size] + table[:-size, :-size]) > 0
 
 
-def _oracle_dilate_validate_stage(mask, radius):
+def _oracle_dilate_validate_stage(mask: BoolArray, radius: int) -> BoolArray:
     """validate_stage._local_dilate (B15): the int64 variant, verbatim."""
     if radius <= 0:
         return mask.copy()
@@ -599,7 +206,7 @@ def _oracle_dilate_validate_stage(mask, radius):
     return window > 0
 
 
-def test_dilate_square_matches_every_copy_and_pillow():
+def test_dilate_square_matches_every_copy_and_pillow() -> None:
     rng = np.random.default_rng(11)
     for case in range(400):
         height, width = int(rng.integers(1, 48)), int(rng.integers(1, 48))
@@ -619,11 +226,12 @@ def test_dilate_square_matches_every_copy_and_pillow():
     assert fc.dilate_square(np.zeros((0, 4), bool), 3).shape == (0, 4)
     with pytest.raises(ValueError, match="2-D"):
         fc.dilate_square(np.zeros((2, 2, 2), bool), 1)
+    not_an_int: Any = 1.5
     with pytest.raises(TypeError):
-        fc.dilate_square(mask, 1.5)
+        fc.dilate_square(mask, not_an_int)
 
 
-def test_distance_to_matches_forge_matte_and_dilate_square():
+def test_distance_to_matches_forge_matte_and_dilate_square() -> None:
     rng = np.random.default_rng(12)
     for case in range(300):
         height, width = int(rng.integers(1, 40)), int(rng.integers(1, 40))
@@ -647,7 +255,7 @@ def test_distance_to_matches_forge_matte_and_dilate_square():
 
 # --------------------------------------------------------------------------- merge_rects (B13)
 
-def _oracle_merge_rects(mask):
+def _oracle_merge_rects(mask: BoolArray) -> list[tuple[int, int, int, int]]:
     """map_bundle.merge_rects (B13), verbatim."""
     blocked = np.asarray(mask, bool)
     if blocked.ndim != 2:
@@ -660,7 +268,7 @@ def _oracle_merge_rects(mask):
         if not free.any():
             continue
         edges = np.flatnonzero(np.diff(np.concatenate(([False], free, [False])).astype(np.int8)))
-        for x0, x1 in zip(edges[0::2], edges[1::2]):
+        for x0, x1 in zip(edges[0::2], edges[1::2], strict=False):
             y1 = y + 1
             while y1 < rows and blocked[y1, x0:x1].all() and not used[y1, x0:x1].any():
                 y1 += 1
@@ -669,14 +277,14 @@ def _oracle_merge_rects(mask):
     return rects
 
 
-def _union(rects, shape):
+def _union(rects: list[tuple[int, int, int, int]], shape: tuple[int, ...]) -> npt.NDArray[np.int32]:
     cover = np.zeros(shape, np.int32)
     for x, y, w, h in rects:
         cover[y:y + h, x:x + w] += 1
     return cover
 
 
-def test_merge_rects_is_b13s_cover_rectangle_for_rectangle():
+def test_merge_rects_is_b13s_cover_rectangle_for_rectangle() -> None:
     rng = np.random.default_rng(13)
     for case in range(2500):
         height, width = int(rng.integers(0, 33)), int(rng.integers(0, 33))
@@ -696,7 +304,7 @@ def test_merge_rects_is_b13s_cover_rectangle_for_rectangle():
 
 
 @pytest.mark.perf
-def test_merge_rects_scales_on_a_fine_collision_raster():
+def test_merge_rects_scales_on_a_fine_collision_raster() -> None:
     """A per-pixel collision raster (B21 layout_build) stays fast: 512^2 cells of 50% noise, about 58,000 runs."""
     mask = np.random.default_rng(14).random((512, 512)) < 0.5
     started = time.perf_counter()
@@ -712,13 +320,13 @@ _SEAM_LOCAL_STEPS, _SEAM_WINDOW_ROWS, _SEAM_NEAR_STEPS = 8, 4, 3
 _SEAM_FLOOR, _DUPLICATE_RATIO, _DUPLICATE_FLOOR, _NOMINAL_SEAM_RATIO = 1.0, 0.25, 2.0, 1.25
 
 
-def _oracle_premultiplied(pixels):
+def _oracle_premultiplied(pixels: UInt8Array) -> FloatArray:
     values = pixels.astype(np.float64)
     values[..., :3] *= values[..., 3:] / 255.0
     return values
 
 
-def _oracle_window_max(values, window):
+def _oracle_window_max(values: FloatArray, window: int) -> float:
     if values.size == 0:
         return 0.0
     window = min(window, values.shape[0])
@@ -726,7 +334,8 @@ def _oracle_window_max(values, window):
     return float(((sums[window:] - sums[:-window]) / window).max())
 
 
-def _oracle_edge_seam_report(left, right, *, left_start=0, right_stop=None, gate=None):
+def _oracle_edge_seam_report(left: UInt8Array, right: UInt8Array, *, left_start: int = 0, right_stop: int | None = None,
+                             gate: float | None = None) -> dict[str, Any]:
     """extract_platform_strip._local_edge_seam_report (B11; extract_terrain_tiles holds the same), verbatim."""
     a = _oracle_premultiplied(left[:, left_start:][:, -(_SEAM_LOCAL_STEPS + 1):])
     b = _oracle_premultiplied(right[:, :right_stop][:, :_SEAM_LOCAL_STEPS + 1])
@@ -759,7 +368,7 @@ def _oracle_edge_seam_report(left, right, *, left_start=0, right_stop=None, gate
     }
 
 
-def _tile(rng, height, width, kind):
+def _tile(rng: np.random.Generator, height: int, width: int, kind: str) -> UInt8Array:
     if kind == "noise":
         pixels = rng.integers(0, 256, (height, width, 4), dtype=np.uint8)
     elif kind == "gradient":
@@ -773,7 +382,7 @@ def _tile(rng, height, width, kind):
     return pixels
 
 
-def test_edge_seam_report_is_b11s_metric_number_for_number():
+def test_edge_seam_report_is_b11s_metric_number_for_number() -> None:
     """D9: B11's metric, ported exactly; its three verdicts hold wherever it applies."""
     rng = np.random.default_rng(15)
     compared = 0
@@ -796,7 +405,7 @@ def test_edge_seam_report_is_b11s_metric_number_for_number():
     assert compared > 1300
 
 
-def test_edge_seam_report_d9_verdicts():
+def test_edge_seam_report_d9_verdicts() -> None:
     flat = np.zeros((10, 10, 4), np.uint8)
     flat[...] = (40, 160, 90, 255)
     report = fc.edge_seam_report(flat, flat)
@@ -820,13 +429,14 @@ def test_edge_seam_report_d9_verdicts():
     assert fc.edge_seam_report(ramp, ramp)["verdict"] == "seam"  # the ramp's wrap jumps from 220 back to 0
     assert fc.edge_seam_report(ramp[:, :6], ramp[:, 5:])["verdict"] == "duplicate_edge"  # column 5 twice
     assert fc.edge_seam_report(ramp[:, :6], ramp[:, 6:])["verdict"] == "continuous"
-    for report in (report, small):
-        assert report["verdict"] in fc.EDGE_SEAM_VERDICTS
-        assert_valid_contract(report, "common", "seamReport")
+    for each in (report, small):
+        assert each["verdict"] in fc.EDGE_SEAM_VERDICTS
+        assert_valid_contract(each, "common", "seamReport")
     # D9, one schema def: every verdict's report is a valid common edgeSeam, whose verdict enum is
     # exactly EDGE_SEAM_VERDICTS (map platform-strip joins and terrain wraps use the def, and map
     # parallaxSeam its verdict enum).
-    schema = json.loads((REPO_ROOT / "src" / "galley" / "anim" / "schemas" / "common.schema.json").read_text(encoding="utf-8"))
+    schema_path = REPO_ROOT / "src" / "galley" / "anim" / "schemas" / "common.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
     assert set(schema["$defs"]["edgeSeam"]["properties"]["verdict"]["enum"]) == set(fc.EDGE_SEAM_VERDICTS)
     by_verdict = {"flat": fc.edge_seam_report(flat, flat), "too_small": small,
                   "seam": fc.edge_seam_report(ramp, ramp),
@@ -838,7 +448,7 @@ def test_edge_seam_report_d9_verdicts():
         assert_valid_contract(result, "common", "edgeSeam")
 
 
-def test_edge_seam_report_inputs():
+def test_edge_seam_report_inputs() -> None:
     rgb = np.full((6, 5, 3), 80, np.uint8)
     rgba = np.dstack([rgb, np.full((6, 5), 255, np.uint8)])
     assert fc.edge_seam_report(rgb, Image.fromarray(rgba)) == fc.edge_seam_report(rgba, rgba)
@@ -860,7 +470,7 @@ _B02_NEIGHBOURS = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0),
 _PROTOTYPE_NEIGHBOURS = ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1))
 
 
-def _oracle_b02_shift(array, dy, dx, fill):
+def _oracle_b02_shift(array: npt.NDArray[np.int32], dy: int, dx: int, fill: int) -> npt.NDArray[np.int32]:
     height, width = array.shape
     result = np.full_like(array, fill)
     result[max(0, dy):height + min(0, dy), max(0, dx):width + min(0, dx)] = \
@@ -868,8 +478,10 @@ def _oracle_b02_shift(array, dy, dx, fill):
     return result
 
 
-def _oracle_b02_ownership_slice(rgba, boxes, *, threshold=16, min_area=4, attach_radius=6,
-                                neighbours=_B02_NEIGHBOURS):
+def _oracle_b02_ownership_slice(
+        rgba: UInt8Array, boxes: list[tuple[str, Box]], *, threshold: int = 16, min_area: int = 4,
+        attach_radius: int = 6, neighbours: tuple[tuple[int, int], ...] = _B02_NEIGHBOURS,
+) -> tuple[list[UInt8Array], dict[str, Any], list[dict[str, Any]]]:
     """assemble_frames.ownership_slice (B02), verbatim except the neighbour order is a parameter."""
     alpha = rgba[..., 3]
     labels, count = fc.label_components(alpha > threshold, 8)
@@ -918,7 +530,7 @@ def _oracle_b02_ownership_slice(rgba, boxes, *, threshold=16, min_area=4, attach
     pad_left, pad_top = -left, -top
     canvas = (right - left, bottom - top)
     frames, records = [], []
-    for index, (item_id, (x0, y0, x1, y1)) in enumerate(boxes):
+    for index, (_item_id, (x0, y0, x1, y1)) in enumerate(boxes):
         lo, hi = splits[index], splits[index + 1]
         frame = np.zeros((canvas[1], canvas[0], 4), np.uint8)
         fy, fx = ys[lo:hi], xs[lo:hi]
@@ -943,7 +555,7 @@ class _QcError(ValueError):
     pass
 
 
-def _oracle_b03_dilate(mask, radius):
+def _oracle_b03_dilate(mask: BoolArray, radius: int) -> BoolArray:
     if radius <= 0:
         return mask.copy()
     size = 2 * radius + 1
@@ -951,7 +563,7 @@ def _oracle_b03_dilate(mask, radius):
     return (table[size:, size:] - table[:-size, size:] - table[size:, :-size] + table[:-size, :-size]) > 0
 
 
-def _oracle_b03_attach_soft(owner, soft, radius):
+def _oracle_b03_attach_soft(owner: npt.NDArray[np.int16], soft: BoolArray, radius: int) -> npt.NDArray[np.int16]:
     height, width = owner.shape
     owner = owner.copy()
     ys, xs = np.nonzero(soft & _oracle_b03_dilate(owner >= 0, radius))
@@ -972,7 +584,9 @@ def _oracle_b03_attach_soft(owner, soft, radius):
     return owner
 
 
-def _oracle_b03_ownership_slice(rgba, boxes, *, threshold=127, min_area=64, attach_radius=6, count=None):
+def _oracle_b03_ownership_slice(
+        rgba: UInt8Array, boxes: list[Box], *, threshold: int = 127, min_area: int = 64, attach_radius: int = 6,
+        count: int | None = None) -> tuple[list[UInt8Array], dict[str, Any]]:
     """sheet_qc.ownership_slice (B03) with _cell_map and _components, verbatim (QcError local)."""
     height, width = rgba.shape[:2]
     alpha = rgba[..., 3]
@@ -986,8 +600,8 @@ def _oracle_b03_ownership_slice(rgba, boxes, *, threshold=127, min_area=64, atta
     labels, total = fc.label_components(alpha > threshold, 8)
     ys, xs = np.nonzero(labels)
     ids = labels[ys, xs]
-    counts = np.bincount(ids.astype(np.int64) * cells + cell_map[ys, xs], minlength=(total + 1) * cells)
-    counts = counts.reshape(total + 1, cells)
+    counts = np.bincount(ids.astype(np.int64) * cells + cell_map[ys, xs], minlength=(total + 1) * cells).reshape(
+        total + 1, cells)
     area = counts.sum(axis=1)
     owner_of = np.full(total + 1, -1, np.int16)
     big = area >= min_area
@@ -1013,7 +627,7 @@ def _oracle_b03_ownership_slice(rgba, boxes, *, threshold=127, min_area=64, atta
     canvas = (cell_h + pad_t + pad_b, cell_w + pad_l + pad_r)
     frames = []
     for index, (x0, y0, _x1, _y1) in enumerate(boxes):
-        frame = np.zeros(canvas + (4,), np.uint8)
+        frame = np.zeros((*canvas, 4), np.uint8)
         ys, xs = np.nonzero(owner == index)
         frame[ys - y0 + pad_t, xs - x0 + pad_l] = rgba[ys, xs]
         frames.append(frame)
@@ -1030,7 +644,7 @@ def _oracle_b03_ownership_slice(rgba, boxes, *, threshold=127, min_area=64, atta
     return frames, info
 
 
-def _random_sheet(rng, rows, cols, cell):
+def _random_sheet(rng: np.random.Generator, rows: int, cols: int, cell: int) -> UInt8Array:
     """Soft blobs that cross cell lines, faint haze bridges and isolated specks, on transparency."""
     height, width = rows * cell, cols * cell
     yy, xx = np.mgrid[:height, :width]
@@ -1048,24 +662,24 @@ def _random_sheet(rng, rows, cols, cell):
     return rgba
 
 
-def _b02_view(report):
+def _b02_view(report: dict[str, Any]) -> dict[str, Any]:
     keys = ("mode", "threshold", "min_area", "attach_radius", "connectivity", "canvas", "padding", "attached_px",
             "cell_fallback_px", "dropped_px")
     return {key: report[key] for key in keys}
 
 
-def _b03_view(report):
+def _b03_view(report: dict[str, Any]) -> dict[str, Any]:
     keys = ("threshold", "min_area", "attach_radius", "cells_used", "unused_cells_px", "padding", "canvas",
             "frame_origins_in_sheet", "dropped_px", "dropped_max_alpha")
     return {key: report[key] for key in keys}
 
 
-def _records(report):
+def _records(report: dict[str, Any]) -> list[dict[str, Any]]:
     return [{key: frame[key] for key in ("sheet_origin", "owned_components", "pixels_from_outside_cell")}
             for frame in report["frames"]]
 
 
-def test_ownership_slice_haze_drop_is_b03s_slicer():
+def test_ownership_slice_haze_drop_is_b03s_slicer() -> None:
     """D14: spill QC (B03) policy, drop haze at alpha > 127 and 64 px; frames and info unchanged."""
     rng = np.random.default_rng(16)
     for case in range(40):
@@ -1078,11 +692,12 @@ def test_ownership_slice_haze_drop_is_b03s_slicer():
             continue  # B03 refuses a sheet with an empty cell; the wrapper keeps doing that (empty_cells)
         frames, report = fc.ownership_slice(sheet, rows, cols, alpha_threshold=127, min_area=16, haze="drop")
         assert _b03_view(report) == expected, case
-        assert all(np.array_equal(a, b) for a, b in zip(frames, expected_frames)) and len(frames) == len(expected_frames)
+        assert all(np.array_equal(a, b) for a, b in zip(frames, expected_frames, strict=False))
+        assert len(frames) == len(expected_frames)
         assert report["empty_cells"] == []
 
 
-def test_ownership_slice_haze_keep_is_b02s_slicer_up_to_the_neighbour_order():
+def test_ownership_slice_haze_keep_is_b02s_slicer_up_to_the_neighbour_order() -> None:
     """D14: frame assembly (B02) policy, keep haze at alpha > 16 and 4 px. With the prototype's neighbour
     order B02's slicer gives the same frames, report and records; its own order only breaks ties."""
     rng = np.random.default_rng(17)
@@ -1096,10 +711,10 @@ def test_ownership_slice_haze_keep_is_b02s_slicer_up_to_the_neighbour_order():
         frames, report = fc.ownership_slice(sheet, rows, cols, alpha_threshold=16, min_area=4, haze="keep")
         assert _b02_view(report) == expected, case
         assert _records(report) == records, case
-        assert all(np.array_equal(a, b) for a, b in zip(frames, expected_frames)), case
+        assert all(np.array_equal(a, b) for a, b in zip(frames, expected_frames, strict=False)), case
 
 
-def test_ownership_tie_break_follows_the_report_v2_prototype():
+def test_ownership_tie_break_follows_the_report_v2_prototype() -> None:
     """A haze pixel two owners reach in the same step goes to its left neighbour's owner (prototype order:
     left, right, above, below, diagonals); B02's private copy preferred the lower right."""
     sheet = np.zeros((8, 20, 4), np.uint8)
@@ -1112,7 +727,7 @@ def test_ownership_tie_break_follows_the_report_v2_prototype():
     assert b02_frames[1][3, 9 - 10 + 1, 3] == 6  # B02's order gave it to cell 1 (one px outside, padded left)
 
 
-def test_ownership_slice_on_the_fox_fixture_both_policies():
+def test_ownership_slice_on_the_fox_fixture_both_policies() -> None:
     """Real fixture (PROVENANCE.json): report v2 5.4 bytes for B03; B02's slicer byte for byte."""
     with Image.open(real_fixture("raw-fox-run-v1.png")) as image:
         fox = np.asarray(image.convert("RGBA"))
@@ -1125,11 +740,11 @@ def test_ownership_slice_on_the_fox_fixture_both_policies():
     expected_frames, expected, records = _oracle_b02_ownership_slice(fox, boxes)  # B02's own neighbour order
     frames, report = fc.ownership_slice(fox, 2, 4, alpha_threshold=16, min_area=4, haze="keep")
     assert _b02_view(report) == expected and _records(report) == records
-    assert all(np.array_equal(a, b) for a, b in zip(frames, expected_frames))
+    assert all(np.array_equal(a, b) for a, b in zip(frames, expected_frames, strict=False))
     assert report["dropped_px"] == 0 and report["canvas"] == [398, 512] and report["padding"] == [13, 0, 1, 0]
 
 
-def test_ownership_slice_boxes_count_and_validation():
+def test_ownership_slice_boxes_count_and_validation() -> None:
     sheet = np.array(make_magenta_sheet(1, 3, 48, spill_px=6))
     keyed = sheet.copy()
     keyed[(keyed[..., :3] == (255, 0, 255)).all(-1)] = 0
@@ -1137,7 +752,7 @@ def test_ownership_slice_boxes_count_and_validation():
     assert report["padding"] == [0, 0, 6, 0] and report["canvas"] == [54, 48]
     same, crop = fc.ownership_slice(keyed, boxes=[(0, 0, 48, 48), (48, 0, 96, 48), (96, 0, 144, 48)],
                                     alpha_threshold=16, min_area=4, haze="keep")
-    assert all(np.array_equal(a, b) for a, b in zip(frames, same)) and crop == report
+    assert all(np.array_equal(a, b) for a, b in zip(frames, same, strict=False)) and crop == report
     spare = np.zeros((48, 192, 4), np.uint8)
     spare[:, :144] = keyed
     frames, report = fc.ownership_slice(spare, 1, 4, alpha_threshold=16, min_area=4, haze="drop", count=3)
@@ -1159,7 +774,7 @@ def test_ownership_slice_boxes_count_and_validation():
     assert frames[0][1 + pad_t, 45 + pad_l, 3] == 3 and report["frames"][1]["owned_components"] == 2
     for kwargs, message in (({"haze": "maybe"}, "haze"), ({"count": 4}, "count"), ({"count": 0}, "count"),
                             ({"alpha_threshold": 255}, "alpha_threshold"), ({"min_area": -1}, "min_area")):
-        arguments = {"alpha_threshold": 16, "min_area": 4, "haze": "keep", **kwargs}
+        arguments: dict[str, Any] = {"alpha_threshold": 16, "min_area": 4, "haze": "keep", **kwargs}
         with pytest.raises(ValueError, match=message):
             fc.ownership_slice(keyed, 1, 3, **arguments)
     with pytest.raises(ValueError, match="rows and cols"):
@@ -1169,4 +784,5 @@ def test_ownership_slice_boxes_count_and_validation():
     with pytest.raises(ValueError, match="inside"):
         fc.ownership_slice(keyed, boxes=[(0, 0, 200, 48)], alpha_threshold=16, min_area=4, haze="keep")
     with pytest.raises(TypeError):
-        fc.ownership_slice(keyed, 1, 3, alpha_threshold=16, min_area=4)  # the policy is always explicit (D14)
+        no_policy: dict[str, Any] = {"alpha_threshold": 16, "min_area": 4}
+        fc.ownership_slice(keyed, 1, 3, **no_policy)  # the policy is always explicit (D14)

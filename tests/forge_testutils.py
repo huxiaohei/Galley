@@ -22,7 +22,7 @@ import unittest
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal, overload
 
 import numpy as np
 from PIL import Image
@@ -47,10 +47,9 @@ MODULES = {
 _BY_PATH: dict[str, str] = {}
 
 __all__ = [
-    "REPO_ROOT", "SHARED_SCHEMAS_DIR", "MODULES", "FIXTURES_DIR", "REAL_FIXTURES_DIR",
-    "script_path", "load_script", "load_shared", "run_cli", "assert_cli_help", "make_magenta_sheet",
-    "require_ffmpeg", "require_node", "require_resvg", "real_fixture",
-    "contract_errors", "assert_valid_contract",
+    "FIXTURES_DIR", "MODULES", "REAL_FIXTURES_DIR", "REPO_ROOT", "SHARED_SCHEMAS_DIR",
+    "assert_cli_help", "assert_valid_contract", "contract_errors", "load_script", "load_shared", "make_magenta_sheet",
+    "real_fixture", "require_ffmpeg", "require_node", "require_resvg", "run_cli", "script_path",
 ]
 
 
@@ -96,9 +95,9 @@ def _load(module_name: str, fresh: bool) -> ModuleType:
     return copy
 
 
-def run_cli(argv: Sequence[str | os.PathLike], encoding: str | None = None, *,
-            cwd: str | os.PathLike | None = None, env: Mapping[str, str] | None = None,
-            timeout: float = 300.0, input_text: str | None = None) -> subprocess.CompletedProcess:
+def run_cli(argv: Sequence[str | os.PathLike[str]], encoding: str | None = None, *,
+            cwd: str | os.PathLike[str] | None = None, env: Mapping[str, str] | None = None,
+            timeout: float = 300.0, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run ``python <argv...>`` in a subprocess and return the completed process.
 
     ``argv`` starts with the script path (see ``script_path``). ``encoding`` sets the
@@ -122,7 +121,7 @@ def run_cli(argv: Sequence[str | os.PathLike], encoding: str | None = None, *,
         completed.stderr.decode(codec, errors="replace"))
 
 
-def _as_module(argv: Sequence[str | os.PathLike]) -> list[str]:
+def _as_module(argv: Sequence[str | os.PathLike[str]]) -> list[str]:
     parts = [os.fspath(part) for part in argv]
     if parts and parts[0] in _BY_PATH:
         return ["-m", _BY_PATH[parts[0]], *parts[1:]]
@@ -144,12 +143,30 @@ def assert_cli_help(skill: str, name: str, encodings: Sequence[str] = ("cp1252",
 
 # --------------------------------------------------------------------------- synthetic images
 
+@overload
 def make_magenta_sheet(rows: int = 2, cols: int = 2, cell: int | tuple[int, int] = 64, *,
                        key: tuple[int, int, int] = (255, 0, 255),
                        color: tuple[int, int, int] = (40, 160, 210),
                        outline: tuple[int, int, int] = (20, 30, 40),
                        margin: int = 12, fringe: bool = False, spill_px: int = 0,
-                       return_boxes: bool = False):
+                       return_boxes: Literal[False] = False) -> Image.Image: ...
+
+
+@overload
+def make_magenta_sheet(rows: int = 2, cols: int = 2, cell: int | tuple[int, int] = 64, *,
+                       key: tuple[int, int, int] = (255, 0, 255),
+                       color: tuple[int, int, int] = (40, 160, 210),
+                       outline: tuple[int, int, int] = (20, 30, 40),
+                       margin: int = 12, fringe: bool = False, spill_px: int = 0,
+                       return_boxes: Literal[True]) -> tuple[Image.Image, list[list[int]]]: ...
+
+
+def make_magenta_sheet(rows: int = 2, cols: int = 2, cell: int | tuple[int, int] = 64, *,
+                       key: tuple[int, int, int] = (255, 0, 255),
+                       color: tuple[int, int, int] = (40, 160, 210),
+                       outline: tuple[int, int, int] = (20, 30, 40),
+                       margin: int = 12, fringe: bool = False, spill_px: int = 0,
+                       return_boxes: bool = False) -> Image.Image | tuple[Image.Image, list[list[int]]]:
     """Build a deterministic, fully opaque chroma-key sheet with one subject per cell.
 
     Each subject is an outlined rectangle body with a head block, inset ``margin``
@@ -170,7 +187,7 @@ def make_magenta_sheet(rows: int = 2, cols: int = 2, cell: int | tuple[int, int]
     pixels = np.empty((rows * cell_h, cols * cell_w, 4), np.uint8)
     pixels[...] = (*key, 255)
     key_rgb = np.array(key, np.uint16)
-    boxes = []
+    boxes: list[list[int]] = []
     for index in range(rows * cols):
         row, col = divmod(index, cols)
         x0 = col * cell_w + margin + index % 3
@@ -212,15 +229,14 @@ def require_node() -> str:
 def require_resvg() -> ModuleType:
     """Return the ``resvg_py`` module, or skip the test when it is not installed."""
     try:
-        import resvg_py
+        return importlib.import_module("resvg_py")
     except ImportError:
         raise unittest.SkipTest("resvg-py is not installed (pip install -r requirements-codeart.txt)") from None
-    return resvg_py
 
 
 # --------------------------------------------------------------------------- real fixtures
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _verified_real_fixtures() -> dict[str, str]:
     provenance = json.loads((REAL_FIXTURES_DIR / "PROVENANCE.json").read_text(encoding="utf-8"))
     return {entry["file"]: entry["sha256"] for entry in provenance["fixtures"]}

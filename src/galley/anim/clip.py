@@ -51,10 +51,12 @@ from PIL import Image, ImageDraw, ImageFont
 
 _HERE = str(Path(__file__).resolve().parent)
 from galley.anim import video as fa
-from galley.image import raster as fc
+from galley.core import files
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.anim import matte as fm
 
-TOOL_VERSION = fc.FORGE_PACKAGE_VERSION  # QA envelopes record the package version (D29)
+TOOL_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 RAW_DIR, CLEAN_DIR = "frames-raw", "frames-clean"
 PIPELINE_META, MATTE_REPORT = "pipeline-meta.json", "matte-report.json"
 TRIAGE_REPORT, TRIAGE_SHEET = "raw-triage.json", "triage-sheet.png"
@@ -84,7 +86,7 @@ _HEX = re.compile(r"^#?([0-9a-f]{6})$")
 
 def _log(message: str) -> None:
     """Progress and warnings go to stderr, so stdout carries only the one-line JSON summary."""
-    print(fc.ascii_text(message), file=sys.stderr, flush=True)
+    print(files.ascii_text(message), file=sys.stderr, flush=True)
 
 
 def _ensure_dir(path: Path) -> Path:
@@ -133,7 +135,7 @@ def _short_list(values: Sequence[int], limit: int = 8) -> str:
 
 def _load_pixels(path: Path) -> tuple[np.ndarray, dict]:
     """A writable 8-bit straight RGBA array plus forge_core provenance (sha256, mode, conversion)."""
-    image, info = fc.load_rgba(path)
+    image, info = raster.load_rgba(path)
     return np.array(image), info
 
 
@@ -431,7 +433,7 @@ def load_matte_profile(path: Path) -> dict:
     """Read the ``matte`` block a character profile (video2dsprite.character_profile.v1) pins."""
     path = Path(path)
     try:
-        document = fc.read_json(path, strict=True)  # UTF-8 with or without a BOM (D28)
+        document = files.read_json(path, strict=True)  # UTF-8 with or without a BOM (D28)
     except ValueError as exc:
         raise ValueError(f"matte profile {path.name} is not valid JSON: {exc}") from None
     if not isinstance(document, dict) or document.get("schema") != PROFILE_SCHEMA:
@@ -449,7 +451,7 @@ def load_matte_profile(path: Path) -> dict:
         raise ValueError("matte profile params must be a KeyParams object")
     pinned = {"matte": matte["mode"], "key": _normalise_key(matte["key"]), "erode": int(erode),
               "unmix": matte["unmix"], "despill_mode": matte["despill"]}
-    return {"path": path, "sha256": fc.sha256_file(path), "id": document.get("id"), "pinned": pinned,
+    return {"path": path, "sha256": files.sha256_file(path), "id": document.get("id"), "pinned": pinned,
             "params": params}
 
 
@@ -758,7 +760,7 @@ def _local_pair_flip_counts(previous_rgb: np.ndarray, current_rgb: np.ndarray, p
 def _visible_box(rgba: np.ndarray) -> tuple[int, int, int, int] | None:
     """Box of the alpha > 0 pixels: matte_qa and pocket removal read and change only these and their
     transparent or off-canvas neighbours, so running them on this crop is exact (tests prove it)."""
-    return fc.subject_bbox(rgba[..., 3], 0)
+    return raster.subject_bbox(rgba[..., 3], 0)
 
 
 def _local_matte_qa(rgba: np.ndarray, key_rgb: np.ndarray) -> dict:
@@ -938,7 +940,7 @@ def _matte_report(settings: MatteSettings, plan: _ClipPlan, rows: list[dict], ou
     if plan.at_risk:
         report["design_colours_at_risk"] = plan.at_risk
     if profile is not None:
-        report["profile"] = {"file": fc.file_ref(profile["path"], base, sha256=profile["sha256"]), "id": profile["id"],
+        report["profile"] = {"file": files.file_ref(profile["path"], base, sha256=profile["sha256"]), "id": profile["id"],
                              "pinned": profile["pinned"], "deviations": profile["deviations"]}
         if profile["params"] is not None:
             report["profile"]["params"] = profile["params"]
@@ -948,8 +950,8 @@ def _matte_report(settings: MatteSettings, plan: _ClipPlan, rows: list[dict], ou
         "method": _QA_METHOD,
         "notProven": not_proven,
         "checks": checks,
-        "inputs": [fc.file_ref(path, base, sha256=digest) for path, digest in zip(plan.paths, plan.sha256)],
-        "outputs": [fc.file_ref(path, base, sha256=digest) for path, digest in zip(outputs, output_sha256)],
+        "inputs": [files.file_ref(path, base, sha256=digest) for path, digest in zip(plan.paths, plan.sha256)],
+        "outputs": [files.file_ref(path, base, sha256=digest) for path, digest in zip(outputs, output_sha256)],
         "tool": {"name": tool, "version": TOOL_VERSION},
     })
     return report
@@ -1057,16 +1059,16 @@ def key_frames(raw_dir: Path, clean_dir: Path, settings: MatteSettings = MatteSe
                 qa = {**qa, **{name: final[name] for name in ("outer_ring_spill_fraction", "semitransparent_fraction",
                                                               "visible_px")}}
             target = clean_dir / f"clean_{index:04d}.png"
-            fc.save_png(keyed, target)
+            raster.save_png(keyed, target)
             outputs.append(target)
-            digests.append(fc.sha256_file(target))
+            digests.append(files.sha256_file(target))
             rows.append({"index": index, "key": _round_key(key_rgb), "passthrough": plan.passthrough[index],
                          **{name: qa[name] for name in _FRAME_FIELDS}, **stats})
             if log and ((index + 1) % 25 == 0 or index + 1 == len(paths)):
                 log(f"  keyed {index + 1}/{len(paths)}")
     flips = (flips_before / pairs, flips_after / pairs) if pairs else None
     report = _matte_report(settings, plan, rows, outputs, digests, flips, profile, clean_dir, tool)
-    fc.write_json(clean_dir / MATTE_REPORT, report)
+    files.write_json(clean_dir / MATTE_REPORT, report)
     return report
 
 
@@ -1130,7 +1132,7 @@ def preview_durations(count: int, duration: float | None = None,
         if centiseconds < count:
             raise ValueError(f"--playback-duration {duration:g} s is too short for {count} preview frames "
                              "(GIF frames last at least 10 ms)")
-        return [10 * c for c in fc.frame_durations(centiseconds, count)], max(10, round(duration * 1000 / count))
+        return [10 * c for c in raster.frame_durations(centiseconds, count)], max(10, round(duration * 1000 / count))
     nominal = next(ms for floor, ms in _LEGACY_PREVIEW_MS if (requested or count) >= floor)
     return [max(10, nominal // 10 * 10)] * count, nominal
 
@@ -1153,7 +1155,7 @@ def build_exports(
     paths = []
     for i, sp in enumerate(sprites):
         p = sub / f"sprite_{i + 1:02d}.png"
-        fc.save_png(sp, p)
+        raster.save_png(sp, p)
         paths.append(str(p))
 
     size = sprites[0].size[0]
@@ -1161,7 +1163,7 @@ def build_exports(
     for i, sp in enumerate(sprites):
         strip.paste(sp, (i * size, 0))
     strip_path = out_sprite_dir / f"run-strip-{n_frames}.png"
-    fc.save_png(strip, strip_path)
+    raster.save_png(strip, strip_path)
 
     cols = 8 if n_frames >= 16 else 4
     rows = int(math.ceil(len(sprites) / cols))
@@ -1170,7 +1172,7 @@ def build_exports(
         r, c = divmod(i, cols)
         grid.paste(sp, (c * size, r * size))
     grid_path = out_sprite_dir / f"run-grid-{n_frames}.png"
-    fc.save_png(grid, grid_path)
+    raster.save_png(grid, grid_path)
 
     if durations_ms is None:
         if gif_ms is None:
@@ -1235,7 +1237,7 @@ def sample_and_export(
     out_dir = Path(out_dir)
     sprite_dir = _ensure_dir(out_dir / "sprite")
     n_total = len(cleans)
-    original = [fc.load_rgba(path)[0] for path in cleans]
+    original = [raster.load_rgba(path)[0] for path in cleans]
     if registration == "legacy-per-frame":
         normalized = [normalize_sprite(im, cell, body_height, foot_y, anchor) for im in original]
         registration_info = {"mode": "legacy-per-frame", "warning": "Per-frame resize changes body scale and erases contact motion."}
@@ -1256,9 +1258,9 @@ def sample_and_export(
             build_exports(sprites, sprite_dir, tag="x8", n_frames=n_want, gif_ms=gif_ms, durations_ms=durations)
         else:
             info = build_exports(sprites, sprite_dir, tag=tag, n_frames=n_want, gif_ms=gif_ms, durations_ms=durations)
-        info["sprites"] = [fc.manifest_path(Path(p), out_dir) for p in info["sprites"]]
+        info["sprites"] = [files.manifest_path(Path(p), out_dir) for p in info["sprites"]]
         for name in ("strip", "grid", "gif"):
-            info[name] = fc.manifest_path(Path(info[name]), out_dir)
+            info[name] = files.manifest_path(Path(info[name]), out_dir)
         info["indices"] = idxs
         info["requestedCount"] = n_want
         info["count"] = len(sprites)
@@ -1300,7 +1302,7 @@ def _border_subject(frame: np.ndarray, key_rgb: np.ndarray | None, ring: int) ->
     counts = {}
     for edge, strip in strips.items():
         if key_rgb is None:
-            subject = strip[..., 3] >= fc.ALPHA_GEOMETRY_THRESHOLD
+            subject = strip[..., 3] >= raster.ALPHA_GEOMETRY_THRESHOLD
         else:
             colour = strip[..., :3].astype(np.float32)
             far = np.sqrt(((colour - key_rgb) ** 2).sum(-1)) > fm.KEY_TOLERANCE
@@ -1389,7 +1391,7 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
         raise FrameInputError(f"no frames decoded from {video.name}")
     fps_text = info["fps_rational"]
     if fps_text is None and info["duration"]:
-        fps_text = fc.rational_fps(count, max(1, int(round(info["duration"] * 1000))))
+        fps_text = raster.rational_fps(count, max(1, int(round(info["duration"] * 1000))))
     if fps_text is None:
         raise ValueError(f"{video.name} reports no frame rate or duration")
     drift = None
@@ -1425,8 +1427,8 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
     outputs = []
     if thumbs:
         sheet = out_dir / TRIAGE_SHEET
-        fc.save_png(_contact_sheet(thumbs, set(flagged), Fraction(fps_text)), sheet)
-        outputs.append(fc.file_ref(sheet, out_dir))
+        raster.save_png(_contact_sheet(thumbs, set(flagged), Fraction(fps_text)), sheet)
+        outputs.append(files.file_ref(sheet, out_dir))
     report = {
         "schema": TRIAGE_SCHEMA,
         "size": [info["width"], info["height"]],
@@ -1458,7 +1460,7 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
             "Audio and cover art are only reported; extract and process drop them.",
         ],
         "checks": checks,
-        "inputs": [fc.file_ref(video, out_dir)],
+        "inputs": [files.file_ref(video, out_dir)],
         "outputs": outputs,
         "tool": {"name": "video2dsprite.py triage", "version": TOOL_VERSION},
     }
@@ -1466,7 +1468,7 @@ def triage_clip(video: Path, out_dir: Path, *, key: str = "auto", border_px: int
         report["keyDrift"] = drift
     if thumbs:
         report["overview"] = {"file": TRIAGE_SHEET, "frames": sorted(thumbs)}
-    fc.write_json(out_dir / TRIAGE_REPORT, report)
+    files.write_json(out_dir / TRIAGE_REPORT, report)
     return report
 
 
@@ -1505,7 +1507,7 @@ def _keyed_master(pixels: np.ndarray) -> tuple[np.ndarray | None, dict]:
     if np.mean(np.sqrt(((samples - backdrop) ** 2).sum(-1)) <= fm.KEY_TOLERANCE) < 0.5:
         return None, {"method": "none", "reason": "the master has no transparency and no uniform backdrop"}
     near = np.sqrt(((pixels[..., :3].astype(np.float32) - backdrop) ** 2).sum(-1)) <= fm.KEY_TOLERANCE
-    inside = fc.distance_to(near, 2) > 2
+    inside = raster.distance_to(near, 2) > 2
     if not inside.any():
         return None, {"method": "none", "reason": "the master is all backdrop"}
     keyed = pixels.copy()
@@ -1526,7 +1528,7 @@ def key_plan(master: Path, candidates: Sequence[str] = KEY_PLAN_CANDIDATES) -> d
     names = [_normalise_key(candidate) for candidate in candidates]
     if not names or "auto" in names:
         raise ValueError("--candidates lists magenta, green, blue or #rrggbb keys")
-    image, info = fc.load_rgba(master)
+    image, info = raster.load_rgba(master)
     pixels = np.asarray(image)
     choice = fm.choose_key_color(pixels, names)
     name = choice["key"] if choice["key"] in fm.DECLARED_KEYS else "key"
@@ -1576,7 +1578,7 @@ def _fps_label(fps: str) -> str:
 
 def cmd_extract(args: argparse.Namespace) -> int:
     final = Path(args.output_dir)
-    with fc.staged_output(final) as stage:
+    with files.staged_output(final) as stage:
         frames = extract_frames(Path(args.video), stage, fps=args.fps, start=args.start, duration=args.duration,
                                 decoder=args.decoder, alpha=args.alpha)
     _summary(output=_published(final), metadata=None, frames=len(frames), first=frames[0].name,
@@ -1589,7 +1591,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
     reference = _load_reference(args.reference)
     final = Path(args.output_dir)
     started = time.perf_counter()
-    with fc.staged_output(final) as stage:
+    with files.staged_output(final) as stage:
         report = key_frames(Path(args.raw_dir), stage, settings, reference=reference, profile=profile,
                             tool="video2dsprite.py clean", log=_log, workers=args.workers)
         _check_matte_gate(report, settings)
@@ -1604,15 +1606,15 @@ def cmd_sample(args: argparse.Namespace) -> int:
     counts = _parse_counts(args.frame_counts)
     clean_dir = Path(args.clean_dir)
     final = Path(args.output_dir)
-    with fc.staged_output(final) as stage:
+    with files.staged_output(final) as stage:
         meta = sample_and_export(clean_dir, stage, counts, cell=args.cell_size, body_height=args.body_height,
                                  foot_y=args.foot_y, anchor=args.anchor, registration=args.registration,
                                  duration=args.playback_duration)
         full = {"mode": "sample", "tool": {"name": "video2dsprite.py sample", "version": TOOL_VERSION},
-                "clean_dir": fc.manifest_path(clean_dir, stage), **meta}
+                "clean_dir": files.manifest_path(clean_dir, stage), **meta}
         if (clean_dir / MATTE_REPORT).is_file():
-            full["matte_report"] = fc.file_ref(clean_dir / MATTE_REPORT, stage)
-        fc.write_json(stage / PIPELINE_META, full)
+            full["matte_report"] = files.file_ref(clean_dir / MATTE_REPORT, stage)
+        files.write_json(stage / PIPELINE_META, full)
         write_readme(stage, full)
     _summary(output=_published(final), metadata=_published(final / PIPELINE_META),
              sets=[{"count": s["count"], "gif": s["gif"]} for s in meta["sets"]])
@@ -1627,7 +1629,7 @@ def cmd_process(args: argparse.Namespace) -> int:
         raise FileNotFoundError(video)
     reference = _load_reference(args.reference)
     final = Path(args.output_dir)
-    with fc.staged_output(final) as stage:
+    with files.staged_output(final) as stage:
         probe = fa.probe(video)
         _log(f"extract {video.name}")
         frames = extract_frames(video, stage / RAW_DIR, fps=args.fps, start=args.start, duration=args.duration,
@@ -1661,7 +1663,7 @@ def cmd_process(args: argparse.Namespace) -> int:
             "platform": "provider-independent offline processor",
             "tool": {"name": "video2dsprite.py process", "version": TOOL_VERSION},
             "name": args.name,
-            "video": fc.file_ref(video, stage),
+            "video": files.file_ref(video, stage),
             "probe": {name: probe[name] for name in ("codec", "width", "height", "pix_fmt", "fps_rational",
                                                      "nb_frames", "duration", "has_alpha", "audio_streams",
                                                      "attached_pics")},
@@ -1678,7 +1680,7 @@ def cmd_process(args: argparse.Namespace) -> int:
             **meta_sample,
             "outputs": outputs,
         }
-        fc.write_json(stage / PIPELINE_META, meta)
+        files.write_json(stage / PIPELINE_META, meta)
         write_readme(stage, meta)
     _summary(output=_published(final), metadata=_published(final / PIPELINE_META),
              outputs={name: _published(final / relative) for name, relative in outputs.items()},
@@ -1692,7 +1694,7 @@ def cmd_process(args: argparse.Namespace) -> int:
 
 def cmd_triage(args: argparse.Namespace) -> int:
     final = Path(args.output_dir)
-    with fc.staged_output(final) as stage:
+    with files.staged_output(final) as stage:
         report = triage_clip(Path(args.video), stage, key=args.key or "auto", border_px=args.border_px,
                              border_min_px=args.border_min_px, log=_log)
         touching = report["borderTouchFrames"]
@@ -1905,8 +1907,8 @@ def _run(argv: Sequence[str] | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     """Usage errors exit 2 (argparse); refused input and failed gates print ``error: ...`` and exit 1; anything
     unexpected prints ``error: internal error (...)`` and exits 1 (D26, D27; forge_core.run_cli)."""
-    expected = fc.CLI_EXPECTED_ERRORS + (FrameInputError, fa.ForgeAVError, engine_module().PackageError)
-    return fc.run_cli(_run, argv, expected=expected)
+    expected = _cli_legacy.CLI_EXPECTED_ERRORS + (FrameInputError, fa.ForgeAVError, engine_module().PackageError)
+    return _cli_legacy.run_cli(_run, argv, expected=expected)
 
 
 if __name__ == "__main__":

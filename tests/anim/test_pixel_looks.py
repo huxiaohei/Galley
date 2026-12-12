@@ -13,9 +13,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_pixel_fixtures import (COLOURS, HEAD_ROWS, LINE, on_canvas, toy_sprite, video_frame, walk_frames, with_arm,
+from tests.forge_pixel_fixtures import (COLOURS, HEAD_ROWS, LINE, on_canvas, toy_sprite, video_frame, walk_frames, with_arm,
                                   with_blade)
-from forge_testutils import assert_cli_help, load_script, require_ffmpeg, run_cli, script_path
+from tests.forge_testutils import assert_cli_help, load_script, require_ffmpeg, run_cli, script_path
 
 TOOL = script_path("video2dsprite", "pixel_motion")
 motion = load_script("video2dsprite", "pixel_motion")

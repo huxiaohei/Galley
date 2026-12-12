@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_testutils import assert_valid_contract, load_script, run_cli, script_path
+from tests.forge_testutils import assert_valid_contract, load_script, run_cli, script_path
 
 FF = load_script("video2dsprite", "finish_frames")
 FP = load_script("video2dsprite", "forge_palette")

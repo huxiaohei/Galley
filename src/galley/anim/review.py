@@ -23,7 +23,9 @@ import numpy as np
 from PIL import Image
 
 _HERE = Path(__file__).resolve().parent
-from galley.image import raster as forge_core
+from galley.core import files
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.anim import loop as gait_loop
 
 
@@ -157,11 +159,11 @@ def review(directory: Path, out: Path, fps: float, minimum: int, maximum: int, p
     adjacent = np.abs(np.diff(values, axis=0)).mean(axis=tuple(range(1, values.ndim)))
     with Image.open(paths[0]) as im:
         size = list(im.size)
-    # Paths are relative to the review folder, or only the name across drives (forge_core.manifest_path; the
+    # Paths are relative to the review folder, or only the name across drives (files.manifest_path; the
     # sha256 values are the binding). The reviewer page saves selections with the bare folder name: a
     # downloaded file has no known location, and cut checks the hashes (r2-conventions finding 5).
     report = {"schema": "forge-animation-review/v1", "status": "needs-visual-review",
-              "sourceDirectory": forge_core.manifest_path(directory, out),
+              "sourceDirectory": files.manifest_path(directory, out),
               "sourceDirectoryName": directory.resolve().name, "sourceSize": size,
               "fps": fps, "previewMaxSide": preview_size, "candidates": proposed,
               "diagnostics": {"frameCount": len(paths), "durationSeconds": len(paths) / fps,
@@ -171,7 +173,7 @@ def review(directory: Path, out: Path, fps: float, minimum: int, maximum: int, p
                               "largestSteps": [{"from": int(i), "to": int(i+1), "MAE": round(float(adjacent[i]), 7)} for i in np.argsort(adjacent)[-8:][::-1]],
                               "candidateGate": "recurrenceMAE < adjacentMedianMAE; heuristic improvement over ordinary frame-to-frame change, not loop approval",
                               "limits": "Recurrence is not gait/contact/identity validation. Candidate lengths may be partial or multiple cycles. No interpolation or registration repair applied."},
-              "frames": [{"source": forge_core.manifest_path(p, out), "sha256": source_hashes[i], "bounds": bounds[i],
+              "frames": [{"source": files.manifest_path(p, out), "sha256": source_hashes[i], "bounds": bounds[i],
                           "preview": f"frames/frame-{i:04d}.png"} for i, p in enumerate(paths)]}
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".review-", dir=out.parent) as tmp:
@@ -181,7 +183,7 @@ def review(directory: Path, out: Path, fps: float, minimum: int, maximum: int, p
             with Image.open(path) as im:
                 im.thumbnail((preview_size, preview_size), Image.Resampling.LANCZOS)
                 # Straight alpha with RGB zeroed under alpha 0 (Appendix D): LANCZOS ringing leaves colour there.
-                forge_core.save_png(im, stage / report["frames"][i]["preview"])
+                raster.save_png(im, stage / report["frames"][i]["preview"])
         if [signature(path) for path in paths] != source_hashes:
             raise ValueError("source frames changed during review; no review published")
         (stage / "review.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -211,7 +213,7 @@ def cut(directory: Path, out: Path, start: int, end: int, fps: float, expected: 
     digests = [signature(p) for p in paths]
     if expected is not None and expected != digests:
         raise ValueError("selection hashes no longer match source frames")
-    result = {"schema": "forge-frame-cut/v1", "sourceDirectory": forge_core.manifest_path(directory, out),
+    result = {"schema": "forge-frame-cut/v1", "sourceDirectory": files.manifest_path(directory, out),
               "start": start, "endExclusive": end, "fps": fps, "durationSeconds": len(paths)/fps,
               "status": "selected-needs-visual-review", "sourceHashes": digests,
               "transforms": "none; byte-preserved shared canvases"}
@@ -298,7 +300,7 @@ def select(directory: Path, out: Path, fps, kind: str = "gait", state: str = "ru
     counts = {name: sum(e["class"] == name for e in entries) for name in CLASS_ORDER}
     review_text = (gait_loop.REVIEW_FIRST + " Candidates are classified by pixel evidence; "
                    "rejected ones say why. Confirm the chosen loop visually.")
-    with forge_core.staged_output(out) as stage:
+    with files.staged_output(out) as stage:
         selection = gait_loop.build_selection(
             analysis.clip, stage, indices, durations, policy=policy, kind=kind, review=review_text,
             window=(window["start"], window["endExclusive"]),
@@ -346,7 +348,7 @@ def cut_selection(directory: Path, out: Path, selection_path: Path) -> dict:
     gait_loop.verify_selection(selection, selection_path, directory)
     indices, durations, raw = selection["indices"], selection["durations"], selection["raw"]
     digests = {index: selection["hashes"][index - selection["start"]] for index in set(indices)}
-    with forge_core.staged_output(out) as stage:
+    with files.staged_output(out) as stage:
         names = []
         for position, index in enumerate(indices):
             copied = stage / f"frame-{position:04d}.png"
@@ -356,7 +358,7 @@ def cut_selection(directory: Path, out: Path, selection_path: Path) -> dict:
             names.append(copied.name)
         rebased = {**raw, "sourceDirectory": ".", "sourceHashes": [digests[i] for i in indices], "sourceFiles": names,
                    "start": 0, "endExclusive": len(indices), "sourceIndices": list(range(len(indices))),
-                   "durations_ms": durations, "fps": forge_core.rational_fps(len(indices), sum(durations)),
+                   "durations_ms": durations, "fps": raster.rational_fps(len(indices), sum(durations)),
                    "status": gait_loop.SELECTED_STATUS,
                    "method": f"animation_review cut (byte-preserved, played order) of: {raw['method']}",
                    "origin": {"sourceDirectory": gait_loop.directory_ref(directory, out),
@@ -418,7 +420,7 @@ def _run(argv=None) -> int:
         if args.selection:
             if any(v is not None for v in (args.start, args.end, args.fps)):
                 raise ValueError("use selection OR start/end/fps, not both")
-            data = forge_core.read_json(args.selection, strict=True)  # UTF-8 with or without a BOM (D28)
+            data = files.read_json(args.selection, strict=True)  # UTF-8 with or without a BOM (D28)
             if not isinstance(data, dict):
                 raise ValueError("selection must be a JSON object")
         if data is not None and data.get("schema") == gait_loop.SELECTION_V2:
@@ -448,7 +450,7 @@ def _run(argv=None) -> int:
 def main(argv=None) -> int:
     """Refused input prints ``error: ...`` and anything unexpected ``error: internal error (...)`` (D27); both
     leave through SystemExit(1), as the review and cut verbs always did. Usage errors exit 2."""
-    code = forge_core.run_cli(_run, argv, expected=forge_core.CLI_EXPECTED_ERRORS + (KeyError, TypeError))
+    code = _cli_legacy.run_cli(_run, argv, expected=_cli_legacy.CLI_EXPECTED_ERRORS + (KeyError, TypeError))
     if code:
         raise SystemExit(code)
     return 0

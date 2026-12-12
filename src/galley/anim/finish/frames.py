@@ -5,8 +5,8 @@
                  (output px of the rest-pose body; frame 0 or --rest-frame) or --scale-ref
                  (a sibling clip's finish.json: its scale x sqrt(rest-area ratio), clamped
                  to +-3 percent). Premultiplied box (area) downscale with
-                 forge_core.resample_rgba on a grid pinned to the anchor (the stance midpoint
-                 on the feet line), then forge_core.alpha_hygiene. Never nearest, never an
+                 raster.resample_rgba on a grid pinned to the anchor (the stance midpoint
+                 on the feet line), then raster.alpha_hygiene. Never nearest, never an
                  upscale. --display-sizes 1x,2x re-derives every size from the source frames.
   pixel          Bold pixel art from the same registration: a crisp downscale (each output
                  pixel takes the dominant of two OKLab colour clusters of its 4x4 sub-pixels,
@@ -71,13 +71,15 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 _HERE = Path(__file__).resolve().parent
-from galley.image import raster as forge_core
+from galley.core import files as core_files
+from galley.anim import _cli_legacy
+from galley.image import raster
 from galley.image.pixel import palette as fp
 from galley.image.pixel import hibit as fh
 from galley.anim import colour_lock as colour_lock_module
 
 TOOL_NAME = "finish_frames"
-TOOL_VERSION = forge_core.FORGE_PACKAGE_VERSION  # QA envelopes record the package version (D29)
+TOOL_VERSION = raster.UPSTREAM_VERSION  # QA envelopes record the package version (D29)
 FINISH_SCHEMA = "video2dsprite.finish.v1"
 LINEUP_SCHEMA = "video2dsprite.lineup.v1"
 FINISH_FILE = "finish.json"
@@ -142,8 +144,8 @@ TEXT_COLOUR = (220, 220, 228)
 
 HD_METHOD = ("finish_frames hd v1: one scale per clip from the rest pose (target height / rest height at the 50% "
              "alpha contour, rows with >= 6 px; or scale-ref x sqrt(rest-area ratio) clamped to +-3%), "
-             "forge_core.resample_rgba box (area) on premultiplied float channels with the output grid pinned to the "
-             "anchor (stance midpoint on the feet line, or the alpha centroid), forge_core.alpha_hygiene(both, floor "
+             "raster.resample_rgba box (area) on premultiplied float channels with the output grid pinned to the "
+             "anchor (stance midpoint on the feet line, or the alpha centroid), raster.alpha_hygiene(both, floor "
              "4), canvas = union of alpha > 4 plus 1 px; never nearest, never an upscale; display sizes re-derived "
              "from the source frames")
 PIXEL_METHOD = ("finish_frames pixel v1 (port of game-opus55 pixelate.py): the hd registration and box downscale, "
@@ -218,7 +220,7 @@ def _envelope(checks: list[dict[str, Any]], method: str, not_proven: Sequence[st
 
 
 def _load(path: Path) -> tuple[np.ndarray, dict[str, Any]]:
-    image, info = forge_core.load_rgba(path)
+    image, info = raster.load_rgba(path)
     return np.asarray(image, dtype=np.uint8), info
 
 
@@ -317,7 +319,7 @@ def measure_body(alpha: np.ndarray, min_run: int = REST_MIN_RUN) -> Body | None:
         if rows.size == 0:
             return None
     top, ground = int(rows[0]), int(rows[-1]) + 1
-    band = max(2, forge_core.round_half_up(STANCE_BAND * (ground - top)))
+    band = max(2, core_files.round_half_up(STANCE_BAND * (ground - top)))
     contact = np.flatnonzero(mask[max(0, ground - band):ground].any(axis=0))
     ys, xs = np.nonzero(mask)
     return Body(top, ground, int(xs.size), (int(contact[0]) + int(contact[-1]) + 1) / 2,
@@ -345,7 +347,7 @@ def load_finish(value: Any) -> tuple[dict[str, Any], Path | None]:
         if not path.is_file():
             raise FinishError(f"finish.json not found: {path}")
         try:
-            document = forge_core.read_json(path)
+            document = core_files.read_json(path)
         except ValueError as error:
             raise FinishError(f"{path.name} is not valid JSON: {error}") from None
     if not isinstance(document, dict) or document.get("schema") != FINISH_SCHEMA:
@@ -416,14 +418,14 @@ def full_grid(source_size: Sequence[int], anchor_src: Sequence[float], scale: fl
 
 def reduce_frame(pixels: np.ndarray, box: tuple[int, int, int, int] | None, anchor_src: Sequence[float],
                  grid: Grid) -> np.ndarray:
-    """One source frame on ``grid``: forge_core.resample_rgba box (area) on premultiplied channels, the
+    """One source frame on ``grid``: raster.resample_rgba box (area) on premultiplied channels, the
     source anchor landing exactly on the grid anchor. The frame is first cut to ``box`` (its visible
     pixels) with the anchor shifted by the same whole pixels, which resample_rgba guarantees gives
     byte-identical output for less work."""
     if box is None:
         return np.zeros((grid.size[1], grid.size[0], 4), np.uint8)
     x0, y0, x1, y1 = box
-    return np.asarray(forge_core.resample_rgba(pixels[y0:y1, x0:x1], grid.scale, "box",
+    return np.asarray(raster.resample_rgba(pixels[y0:y1, x0:x1], grid.scale, "box",
                                                anchor_src=(anchor_src[0] - x0, anchor_src[1] - y0),
                                                anchor_dst=grid.anchor, out_size=grid.size), np.uint8)
 
@@ -517,7 +519,7 @@ def contact_sheet(frames: Sequence[np.ndarray]) -> np.ndarray:
 
 def _contact_indices(count: int) -> list[int]:
     shown = min(CONTACT_FRAMES, count)
-    return sorted({forge_core.round_half_up(i * (count - 1) / max(1, shown - 1)) for i in range(shown)})
+    return sorted({core_files.round_half_up(i * (count - 1) / max(1, shown - 1)) for i in range(shown)})
 
 
 # --------------------------------------------------------------------------- finish
@@ -991,7 +993,7 @@ class _Pass:
 
 
 def _no_progress(*_args: Any, **_kwargs: Any) -> None:
-    """The progress reporter of library calls that pass none (forge_core.Progress has the same signature)."""
+    """The progress reporter of library calls that pass none (core_files.Progress has the same signature)."""
 
 
 def _source_pass(files: Sequence[Path], rest_frame: int, rest: tuple[np.ndarray, dict[str, Any]],
@@ -1046,7 +1048,7 @@ def _source_pass(files: Sequence[Path], rest_frame: int, rest: tuple[np.ndarray,
         visible = _bbox(pixels[..., 3] > 0)
         for grid in grids:
             reduced = reduce_frame(pixels, visible, anchor_src, grid)
-            clean_image, report = forge_core.alpha_hygiene(reduced, mode="both", floor=HYGIENE_FLOOR)
+            clean_image, report = raster.alpha_hygiene(reduced, mode="both", floor=HYGIENE_FLOOR)
             clean = np.asarray(clean_image, np.uint8)
             small[grid.factor].append(reduced)
             cleaned[grid.factor].append(clean)
@@ -1142,7 +1144,7 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
     (default: a colour taken from the image), a #RRGGBB colour, selective, dark or none. Hibit only:
     ``coverage`` (a cell less covered is transparent, default 0.45). ``canvas`` (WxH) and
     ``canvas_anchor`` (X,Y) put every frame on a fixed cell. ``colour_lock`` (hd and pixel: a keyed
-    master image or "rest") locks the design colours (colour_lock.py). ``progress`` (a forge_core.Progress)
+    master image or "rest") locks the design colours (colour_lock.py). ``progress`` (a core_files.Progress)
     hears the stages: load, palette (hibit), downscale (per frame), colour-lock, quantize, qa, publish.
     Returns the summary the CLI prints (paths, scale, palette colours, QA).
     """
@@ -1491,7 +1493,7 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
                           "frames: the lock only moves chroma toward colours found at the same body height)")
 
     progress("publish", None, None, None)
-    with forge_core.staged_output(final) as stage:
+    with core_files.staged_output(final) as stage:
         written: list[Path] = []
         records: list[dict[str, Any]] = []
         for entry in sizes:
@@ -1499,52 +1501,52 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
             (stage / entry["dir"]).mkdir()
             for index, (frame, path) in enumerate(zip(outputs[factor], files)):
                 target = stage / entry["dir"] / path.name
-                forge_core.save_png(frame, target)
+                raster.save_png(frame, target)
                 written.append(target)
                 if factor == 1.0:
-                    records.append({"file": f"{entry['dir']}/{path.name}", "sha256": forge_core.sha256_file(target),
+                    records.append({"file": f"{entry['dir']}/{path.name}", "sha256": core_files.sha256_file(target),
                                     **sources[index], "opaquePx": int((frame[..., 3] > CONTOUR).sum())})
         shown = _contact_indices(count)
-        forge_core.save_png(contact_sheet([base[index] for index in shown]), stage / CONTACT_FILE)
+        raster.save_png(contact_sheet([base[index] for index in shown]), stage / CONTACT_FILE)
         written.append(stage / CONTACT_FILE)
         palette_doc = None
         if mode in PALETTED:
             if palette_path is None:
                 fp.write_palette(pal, stage / PALETTE_FILE, "json")
                 written.append(stage / PALETTE_FILE)
-                palette_ref = forge_core.file_ref(stage / PALETTE_FILE, stage)
+                palette_ref = core_files.file_ref(stage / PALETTE_FILE, stage)
             else:
-                palette_ref = forge_core.file_ref(palette_path, stage)
+                palette_ref = core_files.file_ref(palette_path, stage)
             palette_doc = {**palette_ref, "colors": len(pal), "built": built,
                            "reserved": int(sum(pal.reserved)), "transparentIndex": pal.transparent_index}
             if hibit:
                 palette_doc["outlineIndex"] = outline_index
                 palette_doc["outlineColor"] = None if outline_index is None else fh.hex_of(pal.rgb[outline_index])
-                palette_doc["derivedFrom"] = None if palette_base is None else forge_core.file_ref(palette_base, stage)
+                palette_doc["derivedFrom"] = None if palette_base is None else core_files.file_ref(palette_base, stage)
         sheet_doc = None
         if mode in PALETTED and indexed_sheet:
             sheet, columns, rows = _indexed_sheet(qa1["maps"], pal.transparent_index)
             fp.save_indexed_png(sheet, pal, stage / SHEET_FILE, pal.transparent_index)
             written.append(stage / SHEET_FILE)
-            sheet_doc = {**forge_core.file_ref(stage / SHEET_FILE, stage), "columns": columns, "rows": rows,
+            sheet_doc = {**core_files.file_ref(stage / SHEET_FILE, stage), "columns": columns, "rows": rows,
                          "frameSize": list(sizes[0]["size"]), "frames": count,
                          "transparentIndex": pal.transparent_index}
-        inputs = [{"path": forge_core.manifest_path(path, stage), "sha256": source["sourceSha256"]}
+        inputs = [{"path": core_files.manifest_path(path, stage), "sha256": source["sourceSha256"]}
                   for path, source in zip(files, sources)]
         if registration is not None:
-            inputs.append(forge_core.file_ref(registration, stage))
+            inputs.append(core_files.file_ref(registration, stage))
         if plan.reference_path is not None:
-            inputs.append(forge_core.file_ref(plan.reference_path, stage))
+            inputs.append(core_files.file_ref(plan.reference_path, stage))
         for given in (palette_path, palette_base):
             if given is not None:
-                inputs.append(forge_core.file_ref(given, stage))
+                inputs.append(core_files.file_ref(given, stage))
         if lock_source is not None and lock_source.get("path") is not None:
-            lock_ref = forge_core.file_ref(lock_source["path"], stage)
+            lock_ref = core_files.file_ref(lock_source["path"], stage)
             inputs.append(lock_ref)
             lock_doc["master"] = lock_ref
         elif lock_doc is not None:
             lock_doc["master"] = {"source": lock_source.get("source")}
-        output_refs = [forge_core.file_ref(path, stage) for path in written]
+        output_refs = [core_files.file_ref(path, stage) for path in written]
         failed = [item["id"] for item in checks if item["status"] == "fail"]
         warned = [item["id"] for item in checks if item["status"] == "warn"]
         if failed:
@@ -1568,9 +1570,9 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
             "clip": clip_name,
             "character": character,
             "role": role,
-            "source": {"frames": forge_core.manifest_path(folder, stage), "count": count,
+            "source": {"frames": core_files.manifest_path(folder, stage), "count": count,
                        "size": list(source_size), "pattern": pattern,
-                       "registration": None if registration is None else forge_core.file_ref(registration, stage)},
+                       "registration": None if registration is None else core_files.file_ref(registration, stage)},
             "rest": {"frame": rest_frame, "topPx": body.top, "feetPx": body.ground, "heightPx": body.height,
                      "areaPx": body.area, "stanceX": body.stance_x, "centroid": list(body.centroid),
                      "minRun": REST_MIN_RUN},
@@ -1580,7 +1582,7 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
             "scaleSource": plan.source,
             "targetHeight": nominal,
             "scaleRef": None if plan.reference is None else {
-                **({} if plan.reference_path is None else forge_core.file_ref(plan.reference_path, stage)),
+                **({} if plan.reference_path is None else core_files.file_ref(plan.reference_path, stage)),
                 **plan.reference},
             "size": list(sizes[0]["size"]),
             "anchor": list(sizes[0]["anchor"]),
@@ -1625,9 +1627,9 @@ def finish_clip(frames_dir: str | os.PathLike, out_dir: str | os.PathLike, *, mo
             "review": {"path": CONTACT_FILE, "frames": shown},
             "qa": qa,
         }
-        forge_core.write_json(stage / FINISH_FILE, document)
+        core_files.write_json(stage / FINISH_FILE, document)
     for warning in warned:
-        print(forge_core.ascii_text(f"warning: {warning}"), file=sys.stderr)
+        print(core_files.ascii_text(f"warning: {warning}"), file=sys.stderr)
     flips = {"alpha": None, "index": None, "noise": None, "edge": None}
     if qa1["flicker"] is not None:
         flips = {"alpha": qa1["flicker"]["alphaFlipsPerPair"], "index": qa1["flicker"]["indexFlipsPerPair"],
@@ -1736,7 +1738,7 @@ def _publish_files(pairs: Sequence[tuple[Path, Path]]) -> None:
     done: list[Path] = []
     try:
         for staged, final in pairs:
-            forge_core.publish_file_no_replace(staged, final)
+            core_files.publish_file_no_replace(staged, final)
             done.append(final)
     except BaseException:
         for final in done:
@@ -1990,13 +1992,13 @@ def lineup(set_specs: Sequence[str | tuple[str | None, str | os.PathLike]], out:
         clip_rows = []
         for clip in entry["clips"]:
             if clip["finish"] is not None:
-                inputs.append(forge_core.file_ref(clip["finish"], base))
-            inputs.append({"path": forge_core.manifest_path(clip["frame"], base), "sha256": clip["frameSha256"]})
+                inputs.append(core_files.file_ref(clip["finish"], base))
+            inputs.append({"path": core_files.manifest_path(clip["frame"], base), "sha256": clip["frameSha256"]})
             clip_rows.append({"name": clip["name"], "mode": clip["mode"], "heightPx": clip["heightPx"],
                               "areaPx": clip["areaPx"], "measuredHeightPx": clip["body"].height,
                               "measuredAreaPx": clip["body"].area,
-                              "restFrame": forge_core.manifest_path(clip["frame"], base)})
-        rows.append({"name": entry["name"], "role": entry["role"], "folder": forge_core.manifest_path(entry["folder"],
+                              "restFrame": core_files.manifest_path(clip["frame"], base)})
+        rows.append({"name": entry["name"], "role": entry["role"], "folder": core_files.manifest_path(entry["folder"],
                                                                                                     base),
                      "metric": metric, "ratio": round(ratio, 6), "rule": None if rule is None else _rule_text(rule),
                      "status": rule_check["status"], "heightPx": entry["heightPx"], "areaPx": entry["areaPx"],
@@ -2004,9 +2006,9 @@ def lineup(set_specs: Sequence[str | tuple[str | None, str | os.PathLike]], out:
     picture = render_lineup(sets, ref_h)
     stage = _stage_dir(final_png)
     try:
-        forge_core.save_png(picture, stage / final_png.name)
-        png_ref = {"path": forge_core.manifest_path(final_png, base),
-                   "sha256": forge_core.sha256_file(stage / final_png.name),
+        raster.save_png(picture, stage / final_png.name)
+        png_ref = {"path": core_files.manifest_path(final_png, base),
+                   "sha256": core_files.sha256_file(stage / final_png.name),
                    "bytes": (stage / final_png.name).stat().st_size}
         qa = _envelope(checks, "finish_frames lineup v1: rest-pose body heights from finish.json (rest height x scale; "
                                "frame 0 measured at the 50% contour for plain folders), area roles by sqrt(opaque "
@@ -2021,7 +2023,7 @@ def lineup(set_specs: Sequence[str | tuple[str | None, str | os.PathLike]], out:
                                   "areaPx": ref_a},
                     "rules": [dict(rule, metric="area" if rule["role"] in area_set else "height") for rule in parsed],
                     "tolerances": {"exact": exact, "about": about}, "sets": rows, "qa": qa}
-        forge_core.write_json(stage / final_json.name, document)
+        core_files.write_json(stage / final_json.name, document)
         _publish_files([(stage / final_png.name, final_png), (stage / final_json.name, final_json)])
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -2094,7 +2096,7 @@ def _common_finish_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--lock-strength", type=float, default=1.0, help="colour-lock strength 0..1 (default 1)")
     parser.add_argument("--progress-file",
                         help=f"append one JSON line per stage to this file for a host (default: "
-                             f"${forge_core.PROGRESS_ENV}, else none); stdout is unchanged")
+                             f"${core_files.PROGRESS_ENV}, else none); stdout is unchanged")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2218,7 +2220,7 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_finish(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     pixel = args.mode == "pixel"
     paletted = args.mode in PALETTED
-    progress = forge_core.Progress(TOOL_NAME, args.progress_file)
+    progress = core_files.Progress(TOOL_NAME, args.progress_file)
     args.progress = progress
     summary = finish_clip(
         args.frames, args.output_dir, mode=args.mode, target_height=args.target_height, scale_ref=args.scale_ref,
@@ -2242,13 +2244,13 @@ def cmd_lineup(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     summary = lineup(args.sets, args.out, rules=args.rules, reference_role=args.reference_role, area_roles=roles,
                      exact=args.exact_tolerance, about=args.about_tolerance, report=args.report)
     for warning in summary["warnings"]:
-        print(forge_core.ascii_text(f"warning: {warning}"), file=sys.stderr)
+        print(core_files.ascii_text(f"warning: {warning}"), file=sys.stderr)
     if summary["status"] == "fail":
         for item in summary["failed"]:
-            print(forge_core.ascii_text(f"error: lineup rule failed: {item['set']} ({item['role']}) is "
+            print(core_files.ascii_text(f"error: lineup rule failed: {item['set']} ({item['role']}) is "
                                         f"{item['ratio']:g}x the reference by {item['metric']}, rule "
                                         f"{item['role']}:{item['rule']}; see {summary['metadata']}"), file=sys.stderr)
-        return summary, forge_core.EXIT_PUBLISHED_FAIL
+        return summary, _cli_legacy.EXIT_PUBLISHED_FAIL
     return summary, 0
 
 
@@ -2277,9 +2279,9 @@ def _progress_error(args: argparse.Namespace, error: BaseException) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Usage errors exit 2; refused input and failed QA exit 1 with ``error: ...`` (nothing published); a lineup
-    whose rules fail writes its report and exits 4 (forge_core.EXIT_PUBLISHED_FAIL); anything unexpected prints
-    ``error: internal error (...)`` (D26, D27; forge_core.run_cli)."""
-    return forge_core.run_cli(_run, argv)
+    whose rules fail writes its report and exits 4 (_cli_legacy.EXIT_PUBLISHED_FAIL); anything unexpected prints
+    ``error: internal error (...)`` (D26, D27; _cli_legacy.run_cli)."""
+    return _cli_legacy.run_cli(_run, argv)
 
 
 if __name__ == "__main__":

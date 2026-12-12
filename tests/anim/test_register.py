@@ -14,13 +14,14 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from forge_testutils import (assert_cli_help, assert_valid_contract, load_script, require_ffmpeg, run_cli,
+from tests.forge_testutils import (assert_cli_help, assert_valid_contract, load_script, require_ffmpeg, run_cli,
                              script_path)
+from galley.core import files
+from galley.image import raster
 
 SKILL = "video2dsprite"
 PREP = load_script(SKILL, "prepare_i2v_input")
 RC = load_script(SKILL, "register_clip")
-CORE = RC.forge_core  # the scripts' own vendored forge_core
 
 MAGENTA = (255, 0, 255)
 BOOT = (96, 62, 32)
@@ -65,14 +66,14 @@ def read_png(path: Path) -> np.ndarray:
 def write_frames(folder: Path, frames) -> Path:
     folder.mkdir(parents=True)
     for index, frame in enumerate(frames):
-        CORE.save_png(np.asarray(frame), folder / f"frame_{index:06d}.png")
+        raster.save_png(np.asarray(frame), folder / f"frame_{index:06d}.png")
     return folder
 
 
 def prepare(tmp_path: Path, name: str, *extra: str, master: np.ndarray | None = None, action: str = "idle",
             canvas: str = "320,180", master_name: str | None = None) -> tuple[Path, dict]:
     master_path = tmp_path / (master_name or f"{name}-master.png")
-    CORE.save_png(make_master() if master is None else master, master_path)
+    raster.save_png(make_master() if master is None else master, master_path)
     out = tmp_path / name
     PREP.run(["prepare", "--master", str(master_path), "--action", action, "--canvas", canvas,
               "--output-dir", str(out), *extra])
@@ -86,7 +87,7 @@ def placed(job_path: Path, dy: float = 0.0) -> np.ndarray:
     view = RC.load_master_view(job)
     if job.pixel_art:
         return PREP.place_master(view, job.scale, job.offset, job.canvas, True)
-    return np.asarray(CORE.resample_rgba(view, job.scale, "lanczos", anchor_src=(0.0, 0.0),
+    return np.asarray(raster.resample_rgba(view, job.scale, "lanczos", anchor_src=(0.0, 0.0),
                                          anchor_dst=(job.offset[0], job.offset[1] + dy), out_size=job.canvas))
 
 
@@ -105,7 +106,7 @@ def weighted_centroid(rgba: np.ndarray) -> np.ndarray:
 
 def ground(rgba: np.ndarray) -> int:
     """Foot line of the body: the 50% alpha contour, as register_clip measures it."""
-    return CORE.ground_row(rgba[..., 3] > 127, min_run=3)
+    return raster.ground_row(rgba[..., 3] > 127, min_run=3)
 
 
 def over_key(rgba: np.ndarray, key=MAGENTA) -> np.ndarray:
@@ -127,9 +128,9 @@ def test_job_roundtrip_schema(tmp_path):
     folder = job_path.parent
     assert {path.name for path in folder.iterdir()} == {"registration_job.json", "input.png", "prompt.txt",
                                                        "master.png", "review-guide.png"}
-    assert CORE.sha256_file(folder / "master.png") == job["master"]["sha256"]
-    assert CORE.sha256_file(folder / "prompt.txt") == job["prompt"]["sha256"]
-    assert CORE.sha256_file(folder / "input.png") == job["input"]["sha256"]
+    assert files.sha256_file(folder / "master.png") == job["master"]["sha256"]
+    assert files.sha256_file(folder / "prompt.txt") == job["prompt"]["sha256"]
+    assert files.sha256_file(folder / "input.png") == job["input"]["sha256"]
 
     loaded = RC.load_job(job_path)
     assert loaded.source_size == tuple(job["sourceSize"]) == (64, 72)
@@ -263,7 +264,7 @@ def test_opaque_master_on_a_key_backdrop_is_keyed(tmp_path, key, extra):
     assert job["master"]["path"] == "master.png"
     keyed = read_png(job_path.parent / "master.png")
     assert (keyed[..., 3] == 0).mean() > 0.5 and keyed[..., 3].max() == 255
-    assert job["master"]["sha256"] == CORE.sha256_file(job_path.parent / "master.png")
+    assert job["master"]["sha256"] == files.sha256_file(job_path.parent / "master.png")
     view = RC.load_master_view(RC.load_job(job_path))  # register_clip accepts the keyed master
     assert view.shape == keyed.shape
     assert_requested(job, "registration_job_v1")
@@ -320,10 +321,10 @@ def test_anchor_error_within_half_pixel(tmp_path, variant):
     if variant == "crop-1264":       # Grok 1264x720 from 1280x720: a fixed centre crop
         video, extra = reference[:, 2:-2], []
     elif variant == "stretch-1264":  # a provider that resizes to the new width instead
-        video = np.asarray(CORE.resample_rgba(reference, 1.0, "lanczos", out_size=(316, 180)))
+        video = np.asarray(raster.resample_rgba(reference, 1.0, "lanczos", out_size=(316, 180)))
         extra = ["--fit", "stretch"]
     elif variant == "square-960":    # the Ryo clip: 512x512 input, 960x960 output
-        video, extra = np.asarray(CORE.resample_rgba(reference, 1.875, "lanczos")), []
+        video, extra = np.asarray(raster.resample_rgba(reference, 1.875, "lanczos")), []
     else:
         video, extra = reference, []
     frames = write_frames(tmp_path / "frames", [video, video])
@@ -350,7 +351,7 @@ def test_action_padding_canvas_and_anchor(tmp_path):
     master = np.zeros((448, 448, 4), np.uint8)
     master[110:430, 64:384] = make_master()[4:68].repeat(5, axis=0).repeat(5, axis=1)  # ground line 430, stance 224
     master_path = tmp_path / "big-master.png"
-    CORE.save_png(master, master_path)
+    raster.save_png(master, master_path)
     PREP.run(["prepare", "--master", str(master_path), "--action", "attack", "--output-dir", str(tmp_path / "big")])
     job_path = tmp_path / "big" / "registration_job.json"
     job = json.loads(job_path.read_text(encoding="utf-8"))
@@ -377,7 +378,7 @@ def test_registration_is_deterministic_and_validates(tmp_path):
     assert documents[0] == documents[1]
     for record in first["frames"]:
         assert (tmp_path / "det-a" / record["file"]).read_bytes() == (tmp_path / "det-b" / record["file"]).read_bytes()
-    assert first["jobSha256"] == CORE.sha256_file(job_path) and first["job"]["path"] == "../det/registration_job.json"
+    assert first["jobSha256"] == files.sha256_file(job_path) and first["job"]["path"] == "../det/registration_job.json"
     assert [record["sourceIndex"] for record in first["frames"]] == [0, 1, 2]
     assert (tmp_path / "det-a" / "review-contact.png").is_file()
     assert_requested(first, "registration_v1")
@@ -472,7 +473,7 @@ def _qc_frames(input_rgb: np.ndarray, count: int, zoom: float = 0.0, flare: bool
     frames = []
     for index in range(count):
         scale = 1.0 + zoom * index / (count - 1)
-        frame = np.asarray(CORE.resample_rgba(opaque, scale, "lanczos", anchor_src=(width / 2, height / 2),
+        frame = np.asarray(raster.resample_rgba(opaque, scale, "lanczos", anchor_src=(width / 2, height / 2),
                                               anchor_dst=(width / 2, height / 2), out_size=(width, height)))[..., :3]
         frame = np.clip(frame.astype(np.int16) + rng.integers(-2, 3, frame.shape), 0, 255).astype(np.uint8)
         if count // 3 <= index < 2 * count // 3:
@@ -510,7 +511,7 @@ def test_qc_flags_push_in_and_keeps_locked_clip(tmp_path):
     locked_line = _take_line(takes, "locked-1")
     inputs = locked_line["qa"]["inputs"]
     assert inputs[0]["path"] == "registration_job.json" and len(inputs) == 31
-    assert inputs[1] == {"path": "../locked/frame_000000.png", "sha256": CORE.sha256_file(locked / "frame_000000.png")}
+    assert inputs[1] == {"path": "../locked/frame_000000.png", "sha256": files.sha256_file(locked / "frame_000000.png")}
     assert abs(locked_line["metrics"]["cameraScale"]["end"] - 1) < 0.01
     assert locked_line["metrics"]["landmarks"]["perFrame"][0]["matched"] >= 3
     assert locked_line["metrics"]["identity"]["minCalm"] > 0.9
@@ -538,7 +539,7 @@ def test_qc_reads_a_video_take(tmp_path):
     assert result["take"] == "take-1" and result["status"] == "kept", result["reasons"]
     line = _take_line(job_path.parent / "takes.jsonl", "take-1")
     assert line["source"]["kind"] == "video" and line["source"]["fps"] == 24.0 and line["source"]["frames"] == 24
-    assert line["qa"]["inputs"][1] == {"path": "take-1.mp4", "sha256": CORE.sha256_file(video)}
+    assert line["qa"]["inputs"][1] == {"path": "take-1.mp4", "sha256": files.sha256_file(video)}
     assert_requested(line, "take_v1")
 
 
@@ -572,7 +573,7 @@ def test_fx_profile_fades_edges(tmp_path):
 def test_palette_repair_alpha_unchanged(tmp_path):
     master = make_master()
     master_path = tmp_path / "master.png"
-    CORE.save_png(master, master_path)
+    raster.save_png(master, master_path)
     frames = []
     for index in range(3):
         frame = master.copy()
@@ -620,7 +621,7 @@ def test_cli_help_cp1252():
 
 def test_cli_refuses_existing_output(tmp_path):
     master = tmp_path / "master.png"
-    CORE.save_png(make_master(), master)
+    raster.save_png(make_master(), master)
     existing = tmp_path / "existing"
     existing.mkdir()
     (existing / "keep.txt").write_text("keep", encoding="utf-8")
@@ -647,7 +648,7 @@ def test_cli_refuses_existing_output(tmp_path):
 
 def test_cli_no_partial_output_on_qc_failure(tmp_path):
     master = tmp_path / "master.png"
-    CORE.save_png(make_master(), master)
+    raster.save_png(make_master(), master)
     result = run_cli([script_path(SKILL, "prepare_i2v_input"), "prepare", "--master", master, "--action", "idle",
                       "--canvas", "320,180", "--scale", "9", "--output-dir", tmp_path / "too-big"])
     assert result.returncode == 1 and "Placement QC failed" in result.stderr
@@ -655,7 +656,7 @@ def test_cli_no_partial_output_on_qc_failure(tmp_path):
     job_path, _ = prepare(tmp_path, "job")
     job = RC.load_job(job_path)
     view = RC.load_master_view(job)
-    stray = np.asarray(CORE.resample_rgba(view, job.scale, "lanczos", anchor_src=(0.0, 0.0),
+    stray = np.asarray(raster.resample_rgba(view, job.scale, "lanczos", anchor_src=(0.0, 0.0),
                                           anchor_dst=(job.offset[0] - 60, job.offset[1]), out_size=job.canvas))
     frames = write_frames(tmp_path / "frames", [placed(job_path), stray])
     result = run_cli([script_path(SKILL, "register_clip"), "apply", "--job", job_path, "--frames", frames,
