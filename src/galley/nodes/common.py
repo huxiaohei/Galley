@@ -183,7 +183,7 @@ def size_input() -> tuple[list[str], dict[str, Any]]:
         "默认的三个选项是 gpt-image-1 支持的全部尺寸：1024x1024（方）、1536x1024（横）、1024x1536（竖）。"
         "需要别的比例（如 16:9）时，选最接近的尺寸出图后再裁剪。\n"
         "Gemini 图片模型没有固定尺寸，只按宽高比出图：1536x1024 会换算成 3:2，实际得到约 1248x832 的图。\n"
-        "换了出图模型、想增减选项：改 ~/.game_art/config.yaml 里的 image_sizes，然后刷新本页面。")})
+        "换了出图模型、想增减选项：改 ~/.galley/config.yaml 里的 image_sizes，然后刷新本页面。")})
 
 
 def model_input(default: str, what: str) -> tuple[list[str], dict[str, Any]]:
@@ -200,4 +200,4 @@ def model_input(default: str, what: str) -> tuple[list[str], dict[str, Any]]:
         "带冒号的选项里，排在前面的是配置文件里用到的，后面是服务商当前提供的全部模型（自动获取，每小时更新一次，"
         "可在弹出的列表顶部输入文字筛选）。注意列表不区分用途：这里要选能做「" + what + "」的模型，"
         "选错类型（比如给出图节点选了聊天模型）运行时会报错。\n"
-        "想增加服务商（包括本机运行的模型服务）：编辑 ~/.game_art/config.yaml，然后刷新本页面。")})
+        "想增加服务商（包括本机运行的模型服务）：编辑 ~/.galley/config.yaml，然后刷新本页面。")})

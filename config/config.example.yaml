@@ -1,14 +1,14 @@
-# game_art 示例配置。复制到 ~/.game_art/config.yaml 后按需修改。
+# Galley 示例配置。复制到 ~/.galley/config.yaml 后按需修改（从旧版 ~/.game_art 迁过来用 tools/migrate_from_game_art.py）。
 # 密钥和接口地址写在同目录的 .env 文件里（或设置同名环境变量）：
-#   COMFYUI_LLM_BASE_KEY=sk-...
-#   COMFYUI_LLM_BASE_URL=https://aihubmix.com/v1
-# 这里只写变量名；.env 没写 COMFYUI_LLM_BASE_URL 时回退到下面的 base_url。
+#   GALLEY_API_KEY=sk-...
+#   GALLEY_BASE_URL=https://aihubmix.com/v1
+# 这里只写变量名；.env 没写 GALLEY_BASE_URL 时回退到下面的 base_url。
 providers:
   aihubmix:
     type: openai_compatible
-    base_url_env: COMFYUI_LLM_BASE_URL
+    base_url_env: GALLEY_BASE_URL
     base_url: https://aihubmix.com/v1
-    api_key_env: COMFYUI_LLM_BASE_KEY
+    api_key_env: GALLEY_API_KEY
     # aihubmix 的 /v1/models 不列出 gpt-image-1，但 /v1/images/generations 实际支持（2026-11 实测）
     # gpt-image-2 / 2.5-sunburst / 2.6-sunburst 同样不在列表里，改图接口实测可用（2026-11）
     unlisted_models: [gpt-image-1, gpt-image-2, gpt-image-2.5-sunburst, gpt-image-2.6-sunburst]
@@ -98,7 +98,7 @@ pricing:
 comfy_url: http://127.0.0.1:8188
 # ComfyUI 的安装目录（里面有 custom_nodes/ 和 main.py 的那一层），必须改成你自己机器上的路径
 comfy_root: ~/Documents/ComfyUI
-data_dir: ~/.game_art
+data_dir: ~/.galley
 max_retries: 2
 
 # 节点"尺寸"下拉里的选项（宽x高）。下面是 gpt-image-1 支持的全部尺寸；换出图模型时按它支持的尺寸改。

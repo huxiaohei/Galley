@@ -977,7 +977,7 @@ def test_router_cache_reloads_on_dotenv_mtime_change(tmp_path: pathlib.Path, mon
     import os
     cfg = write_cfg(tmp_path)
     env = tmp_path / ".env"
-    env.write_text("COMFYUI_LLM_BASE_KEY=a\n")
+    env.write_text("GALLEY_API_KEY=a\n")
     monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
     monkeypatch.setattr(common, "_STATE", {"key": None, "router": None})
     r1 = common.get_router()
@@ -1130,7 +1130,7 @@ def test_model_dropdown_includes_upstream_models(tmp_path: pathlib.Path, monkeyp
 
     catalog._MEM.clear()
     monkeypatch.setenv("GALLEY_CONFIG", str(write_cfg(tmp_path, data_dir=str(tmp_path / "data"))))
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     with responses.RequestsMock() as rsps:
         rsps.get("https://example.test/v1/models", json={"data": [{"id": "chat-x"}, {"id": "flux-y"}]})
         choices = nodes.GalleyPromptExpand.INPUT_TYPES()["required"]["profile"][0]

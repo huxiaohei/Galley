@@ -85,7 +85,7 @@ class Settings(BaseModel):
     pricing: dict[str, Pricing] = Field(default_factory=dict)
     comfy_url: str = "http://127.0.0.1:8188"
     comfy_root: Path
-    data_dir: Path = Field(default_factory=lambda: Path.home() / ".game_art")
+    data_dir: Path = Field(default_factory=lambda: Path.home() / ".galley")
     max_retries: int = 2
     # 节点"尺寸"下拉里的选项（宽x高）。能用哪些尺寸由出图模型决定，换模型时改这里
     image_sizes: list[str] = Field(default_factory=lambda: ["1024x1024", "1536x1024", "1024x1536"])
@@ -179,7 +179,7 @@ def find_config_path() -> Path:
     env = os.environ.get("GALLEY_CONFIG")
     if env:
         return Path(os.path.expanduser(env))
-    user = Path.home() / ".game_art" / "config.yaml"
+    user = Path.home() / ".galley" / "config.yaml"
     if user.is_file():
         return user
     return EXAMPLE_CONFIG

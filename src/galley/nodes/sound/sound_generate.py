@@ -31,7 +31,7 @@ def sound_model_input() -> tuple[list[str], dict[str, Any]]:
         choices.insert(0, "sound")
     return (choices, {"default": "sound", "tooltip": (
         "出音效用哪个模型。sound 是配置文件里排好的一组（按顺序尝试，出错自动换下一个），平时用它就行；"
-        "带冒号的是直接指定某一个。想换厂商或模型，编辑 ~/.game_art/config.yaml 的 profiles.sound。")})
+        "带冒号的是直接指定某一个。想换厂商或模型，编辑 ~/.galley/config.yaml 的 profiles.sound。")})
 
 
 class GalleySoundGenerate:

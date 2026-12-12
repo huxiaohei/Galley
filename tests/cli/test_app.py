@@ -282,7 +282,7 @@ CB = "http://comfy.test:8188"
 
 @responses.activate
 def test_config_check_all_ok(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "sk-secret")
+    monkeypatch.setenv("GALLEY_API_KEY", "sk-secret")
     responses.get("https://example.test/v1/models", json={"data": [{"id": "img-model-a"}, {"id": "txt-model"}]})
     responses.get(f"{CB}/api/system_stats", json={})
     responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
@@ -300,7 +300,7 @@ def test_config_check_reports_missing_key(cfg: Path) -> None:
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 3
     line = next(x for x in r.stdout.splitlines() if x.startswith("✗"))
-    assert "COMFYUI_LLM_BASE_KEY" in line
+    assert "GALLEY_API_KEY" in line
     assert ".env" in r.stdout
     assert not any("example.test" in (c.request.url or "") for c in responses.calls)  # 无密钥不探活
 
@@ -308,10 +308,10 @@ def test_config_check_reports_missing_key(cfg: Path) -> None:
 @responses.activate
 def test_config_check_base_url_from_dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     p = write_cfg(tmp_path, comfy_url="http://comfy.test:8188",
-                  providers={"aihubmix": {"type": "openai_compatible", "base_url_env": "COMFYUI_LLM_BASE_URL",
-                                          "api_key_env": "COMFYUI_LLM_BASE_KEY"}})
+                  providers={"aihubmix": {"type": "openai_compatible", "base_url_env": "GALLEY_BASE_URL",
+                                          "api_key_env": "GALLEY_API_KEY"}})
     monkeypatch.setenv("GALLEY_CONFIG", str(p))
-    (tmp_path / ".env").write_text("COMFYUI_LLM_BASE_KEY=k\nCOMFYUI_LLM_BASE_URL=https://proxy.test/v1\n")
+    (tmp_path / ".env").write_text("GALLEY_API_KEY=k\nGALLEY_BASE_URL=https://proxy.test/v1\n")
     responses.get("https://proxy.test/v1/models", json={"data": [{"id": "img-model-a"}, {"id": "txt-model"}]})
     responses.get(f"{CB}/api/system_stats", json={})
     responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
@@ -323,16 +323,16 @@ def test_config_check_base_url_from_dotenv(tmp_path: Path, monkeypatch: pytest.M
 @responses.activate
 def test_config_check_reports_missing_base_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     p = write_cfg(tmp_path, comfy_url="http://comfy.test:8188",
-                  providers={"aihubmix": {"type": "openai_compatible", "base_url_env": "COMFYUI_LLM_BASE_URL",
-                                          "api_key_env": "COMFYUI_LLM_BASE_KEY"}})
+                  providers={"aihubmix": {"type": "openai_compatible", "base_url_env": "GALLEY_BASE_URL",
+                                          "api_key_env": "GALLEY_API_KEY"}})
     monkeypatch.setenv("GALLEY_CONFIG", str(p))
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     responses.get(f"{CB}/api/system_stats", json={})
     responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 3
     line = next(x for x in r.stdout.splitlines() if x.startswith("✗"))
-    assert "COMFYUI_LLM_BASE_URL" in line
+    assert "GALLEY_BASE_URL" in line
 
 
 def _ok_comfy() -> None:
@@ -343,7 +343,7 @@ def _ok_comfy() -> None:
 @responses.activate
 def test_config_check_rejects_non_model_list_response(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # base_url 少了 /v1 时，官网 /models 页面也会返回 200（HTML），不能算通过
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     responses.get("https://example.test/v1/models", body="<html>models page</html>",
                   content_type="text/html")
     _ok_comfy()
@@ -356,7 +356,7 @@ def test_config_check_rejects_non_model_list_response(cfg: Path, monkeypatch: py
 
 @responses.activate
 def test_config_check_rejects_json_without_data_list(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     responses.get("https://example.test/v1/models", json={"message": "hello"})
     _ok_comfy()
     r = runner.invoke(cli.app, ["config", "check"])
@@ -365,7 +365,7 @@ def test_config_check_rejects_json_without_data_list(cfg: Path, monkeypatch: pyt
 
 @responses.activate
 def test_config_check_reports_profile_models_missing_upstream(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     responses.get("https://example.test/v1/models", json={"data": [{"id": "txt-model"}]})
     _ok_comfy()
     r = runner.invoke(cli.app, ["config", "check", "--json"])
@@ -380,9 +380,9 @@ def test_config_check_accepts_declared_unlisted_models(tmp_path: Path, monkeypat
     # 有的厂商 /models 不列出出图模型，但接口实际可用：在 provider 里声明 unlisted_models 即视为可用
     p = write_cfg(tmp_path, comfy_url="http://comfy.test:8188",
                   providers={"aihubmix": {"type": "openai_compatible", "base_url": "https://example.test/v1",
-                                          "api_key_env": "COMFYUI_LLM_BASE_KEY", "unlisted_models": ["img-model-a"]}})
+                                          "api_key_env": "GALLEY_API_KEY", "unlisted_models": ["img-model-a"]}})
     monkeypatch.setenv("GALLEY_CONFIG", str(p))
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     responses.get("https://example.test/v1/models", json={"data": [{"id": "txt-model"}]})
     _ok_comfy()
     r = runner.invoke(cli.app, ["config", "check"])
@@ -392,7 +392,7 @@ def test_config_check_accepts_declared_unlisted_models(tmp_path: Path, monkeypat
 
 @responses.activate
 def test_config_check_upstream_unreachable_exit_4(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     responses.get("https://example.test/v1/models", body=requests.ConnectionError("down"))
     responses.get(f"{CB}/api/system_stats", body=requests.ConnectionError("down"))
     r = runner.invoke(cli.app, ["config", "check", "--json"])
@@ -403,7 +403,7 @@ def test_config_check_upstream_unreachable_exit_4(cfg: Path, monkeypatch: pytest
 
 @responses.activate
 def test_config_check_nodes_missing_and_auth_rejected(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     responses.get("https://example.test/v1/models", status=401)
     responses.get(f"{CB}/api/system_stats", json={})
     responses.get(f"{CB}/api/object_info", json={"Other": {}})
@@ -505,12 +505,12 @@ def test_config_check_says_sound_model_is_declared_not_probed(tmp_path: Path, mo
     # 音效模型和出图同一家：不在 /models 里，按 sound_models 声明放行，并照实说接口没查
     p = write_cfg(tmp_path, comfy_url=CB,
                   providers={"aihubmix": {"type": "openai_compatible", "base_url": "https://example.test/v1",
-                                          "api_key_env": "COMFYUI_LLM_BASE_KEY", "sound_models": ["eleven_*"]}},
+                                          "api_key_env": "GALLEY_API_KEY", "sound_models": ["eleven_*"]}},
                   profiles={"text": ["aihubmix:txt-model"], "sound": [
                       {"provider": "aihubmix", "model": "eleven_sfx", "params": {"output_format": "pcm_44100"}}]},
                   pricing={"aihubmix:txt-model": {"per_1k_input_tokens": 0.001}})
     monkeypatch.setenv("GALLEY_CONFIG", str(p))
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "sk-secret")
+    monkeypatch.setenv("GALLEY_API_KEY", "sk-secret")
     responses.get("https://example.test/v1/models", json={"data": [{"id": "txt-model"}]})
     responses.get(f"{CB}/api/system_stats", json={})
     responses.get(f"{CB}/api/object_info", json={"GalleyCloudGenerate": {}})

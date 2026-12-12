@@ -22,16 +22,16 @@ def _isolate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("GALLEY_CONFIG", raising=False)
     # 先 set 再 del，确保 load_settings 写入 os.environ 的 .env 值在测试后被还原
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "x")
-    monkeypatch.delenv("COMFYUI_LLM_BASE_KEY")
-    monkeypatch.setenv("COMFYUI_LLM_BASE_URL", "x")
-    monkeypatch.delenv("COMFYUI_LLM_BASE_URL")
+    monkeypatch.setenv("GALLEY_API_KEY", "x")
+    monkeypatch.delenv("GALLEY_API_KEY")
+    monkeypatch.setenv("GALLEY_BASE_URL", "x")
+    monkeypatch.delenv("GALLEY_BASE_URL")
 
 
 def write_cfg(tmp_path: Path, **overrides: Any) -> Path:
     cfg = {
         "providers": {"aihubmix": {"type": "openai_compatible", "base_url": "https://example.test/v1",
-                                   "api_key_env": "COMFYUI_LLM_BASE_KEY"}},
+                                   "api_key_env": "GALLEY_API_KEY"}},
         "profiles": {"image": ["aihubmix:img-model-a"], "text": ["aihubmix:txt-model"]},
         "pricing": {"aihubmix:img-model-a": {"per_image": 0.04}},
         "comfy_root": "~/ComfyUI",

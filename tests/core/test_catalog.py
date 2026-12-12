@@ -18,7 +18,7 @@ def _clean_mem() -> None:
 
 
 def _settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **kw: object) -> Settings:
-    monkeypatch.setenv("COMFYUI_LLM_BASE_KEY", "k")
+    monkeypatch.setenv("GALLEY_API_KEY", "k")
     return load_settings(write_cfg(tmp_path, data_dir=str(tmp_path / "data"), **kw))
 
 
@@ -57,7 +57,7 @@ def test_provider_models_never_raises(tmp_path: Path, monkeypatch: pytest.Monkey
     s = _settings(tmp_path, monkeypatch)
     responses.get(URL, status=401)
     assert catalog.provider_models(s, "aihubmix") == []
-    monkeypatch.delenv("COMFYUI_LLM_BASE_KEY")
+    monkeypatch.delenv("GALLEY_API_KEY")
     catalog._MEM.clear()
     assert catalog.provider_models(s, "aihubmix") == []        # 缺密钥：不请求、不报错
     assert len(responses.calls) == 1
@@ -71,7 +71,7 @@ def test_provider_models_never_raises(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_all_model_choices_puts_config_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     s = _settings(tmp_path, monkeypatch, providers={"aihubmix": {
         "type": "openai_compatible", "base_url": "https://example.test/v1",
-        "api_key_env": "COMFYUI_LLM_BASE_KEY", "unlisted_models": ["hidden"]}})
+        "api_key_env": "GALLEY_API_KEY", "unlisted_models": ["hidden"]}})
     responses.get(URL, json={"data": [{"id": "zeta"}, {"id": "txt-model"}, {"id": "alpha"}]})
     assert catalog.all_model_choices(s) == [
         "image", "text", "aihubmix:img-model-a", "aihubmix:txt-model",

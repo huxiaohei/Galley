@@ -42,7 +42,7 @@ class FakeComfy:
         qc = wf["qc"]["inputs"]
         job = json.loads(qc["fix"]) if qc["fix"] else None
         tag = qc["tag"]
-        ledger = Path.home() / ".game_art" / "ledger.jsonl"
+        ledger = Path.home() / ".galley" / "ledger.jsonl"
         ledger.parent.mkdir(parents=True, exist_ok=True)
         with ledger.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"tag": tag, "cost": 0.01}) + "\n")

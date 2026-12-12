@@ -1,12 +1,12 @@
 """端到端冒烟：真实配置 + 运行中的 ComfyUI + 真实云端密钥，会产生费用（预期合计 < 2 美元）。
 
 默认跳过。运行：  GALLEY_E2E=1 uv run pytest -m e2e tests/e2e -s
-前置：~/.game_art/config.yaml 与 .env 已就绪，已执行 galley comfy install 并重启 ComfyUI，galley config check 全部通过。
+前置：~/.galley/config.yaml 与 .env 已就绪，已执行 galley comfy install 并重启 ComfyUI，galley config check 全部通过。
 可选环境变量：GA_E2E_REF_IMAGE=<参考图路径>（缺省则用测试里生成的纯色图）。
 
 通过 CLI 子进程驱动（--json），因此测的是用户真正会用的入口。
 注意：tests/conftest.py 会把 HOME 指到临时目录做隔离，这里要把真实 HOME 还给子进程，
-才能读到 ~/.game_art 下的真实配置、密钥与账本。
+才能读到 ~/.galley 下的真实配置、密钥与账本。
 """
 from __future__ import annotations
 
