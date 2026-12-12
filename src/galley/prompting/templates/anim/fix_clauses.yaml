@@ -1,0 +1,90 @@
+# 修正语句库：视频某次生成失败后，下一次往提示词里加的一句话。改写自 agent-sprite-forge 0.7.0 的
+# video2dsprite/references/motion-prompts.md（每一句都是上游在实测中修好过某种失败的写法）。
+# 占位：{facing}（LEFT/RIGHT/the viewer/away from the viewer）、{pos}（their）、{key}（底色名）、{action}。
+# label 是面板和命令行里给美术看的中文说明。
+clauses:
+  never-turn:
+    label: 不许转身
+    text: "The character keeps facing {facing} the whole time: never turns around, never shows {pos} back and never faces the camera."
+  camera-locked:
+    label: 锁定镜头和大小
+    text: "Locked camera and constant character size: no zoom, no push-in, no pull-out, no pan; the character is exactly the same size in every frame, before and after the action."
+  constant-size:
+    label: 比例不变
+    text: "The character keeps exactly the same size and proportions as the still in every frame; arms, legs and the weapon never grow longer."
+  feet-planted:
+    label: 双脚不动
+    text: "Both feet stay planted on the same ground line and the body stays centered in the frame; no stepping away, no sliding, no drifting."
+  feet-ground-line:
+    label: 每步落在同一条地面线
+    text: "Every step lands on the same ground line and the body stays centered in the frame; the character never drifts forward, backward, up or down."
+  inside-frame:
+    label: 不许出画
+    text: "The whole body, the weapon and every moving part stay fully inside the frame with a clear margin on every side; nothing is cut off by the frame edge."
+  flat-background:
+    label: 背景保持纯色
+    text: "The background stays solid flat pure {key} for the whole shot: no floor, no ground, no shadow, no gradient, no glow, no haze, no light."
+  no-extras:
+    label: 不许多出东西
+    text: "Nothing else appears in the frame: no dust, no dirt, no smoke, no puffs, no pebbles, no particles, no orbs, no sparks, no flashes, no projectiles, no arrows, no motion trails, no effects of any kind."
+  identity-lock:
+    label: 人物不许变样
+    text: "CHARACTER LOCK for the whole clip: the face, hair, colours, costume, proportions and every design detail stay exactly as in the still; nothing new grows or appears on the character (no horns, no crests, no extra straps or weapons)."
+  face-visible:
+    label: 脸不许被挡
+    text: "The whole face is visible in every frame: no hand, weapon, sleeve, hair or effect ever passes in front of the face."
+  keep-colours:
+    label: 颜色不许变
+    text: "The colours stay exactly as in the still in every frame: no tint, no colour shift, no darkening and no glow on the character."
+  same-start-end:
+    label: 首尾回到原画姿势
+    text: "The clip starts AND ends in exactly the same pose as the still and holds that pose still at the end."
+  starts-from-still:
+    label: 从原画开始动
+    text: "The first frame is exactly the supplied image: the same pose, position and size; the motion starts from there."
+  single-action:
+    label: 只做一次
+    text: "Only one {action}: no repeats, no second strike, no spinning, no jumping, no leaving the frame."
+  weapon-shape:
+    label: 兵器不许变形
+    text: "The weapon stays one single weapon of the same length and shape the whole time: never bending, never doubling, no second blade, no ghost blades."
+  no-text:
+    label: 不许出现文字
+    text: "No text, letters, glyphs, writing or logos anywhere."
+  no-flares:
+    label: 不许出现光芒
+    text: "No cross flares, no starbursts, no four-point sparkles, no lens flares."
+  visible-motion:
+    label: 动作要看得清
+    text: "The motion is clearly visible at game size: a full, readable {action} with real movement of the body, not a still image."
+  in-place:
+    label: 原地不走位
+    text: "The character stays in the same spot and never travels across the frame; the game moves the sprite."
+  fluid-motion:
+    label: 动作连贯不停顿
+    text: "One continuous, fluid motion at natural speed: no pauses, no frozen poses, no hovering, no slow motion."
+  steady-cycle:
+    label: 步子均匀
+    text: "A steady, evenly timed cycle: every step looks the same, the legs clearly alternate and the pose at the end of each cycle matches its start."
+  no-blur:
+    label: 不许拖影
+    text: "No motion-blur smears, no afterimages, no colour fringing on the weapon."
+
+# 数值初检的哪一项没过，就自动加哪几句（每句每个动作只加一次）。
+# 走、跑的 feet 项用 feet-ground-line 代替 feet-planted：叫跑步"双脚不动"会把步子冻住。
+gatefix:
+  area: [constant-size, camera-locked]
+  feet: [feet-planted, in-place]
+  identity: [identity-lock, face-visible]
+  zoom: [camera-locked]
+  turn: [never-turn]
+  edge: [inside-frame]
+  background: [flat-background]
+  extra: [no-extras]
+  motion: [visible-motion, single-action]
+  end-pose: [same-start-end]
+  colour: [keep-colours]
+  timing: [fluid-motion]
+  loop: [steady-cycle, in-place]
+  registration: [starts-from-still, camera-locked]
+  keying: [flat-background, inside-frame]
