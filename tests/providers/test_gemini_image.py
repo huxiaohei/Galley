@@ -9,7 +9,7 @@ from PIL import Image
 
 from galley.core.config import ProviderConfig
 from galley.core.errors import InputError, UpstreamError
-from galley.imaging import to_png_bytes
+from galley.core.pictures import to_png_bytes
 from galley.providers import gemini_image
 from galley.providers.base import ImageRequest
 from galley.providers.openai_compat import OpenAICompatProvider

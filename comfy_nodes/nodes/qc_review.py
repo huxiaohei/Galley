@@ -23,20 +23,20 @@ from typing import Any, NamedTuple
 import torch
 from PIL import Image
 
-from galley import imaging
 from galley.core.errors import GAError, InputError, UpstreamError
-from galley.providers.base import ImageRequest
-from galley.steps import (
+from galley.image import subject
+from galley.prompting.fix import fix_instruction
+from galley.prompting.qc import (
     DEFAULT_QC_STANDARD,
     DEFAULT_QC_THRESHOLD,
     QC_STANDARDS,
     CommonIssue,
     QCResult,
     common_issues,
-    fix_instruction,
     qc_score,
 )
-from galley.style import StyleCard
+from galley.prompting.style import StyleCard
+from galley.providers.base import ImageRequest
 
 from .. import common
 from ..common import (
@@ -237,14 +237,14 @@ class GAQCReview:
                     "关闭：不自动质检，节省看图模型的费用，适合一次出好几张先挑一挑的阶段。"
                     "图片照常显示和保存；想看哪一张的问题，选中它再点「质检这张」，只给这一张质检。"
                     "没质检的图也可以直接「修这张」，把要改的地方写在「我的补充」里即可。")}),
-                "subject_ratio": ("FLOAT", {"default": imaging.DEFAULT_SUBJECT_RATIO, "min": 0.3, "max": 0.95,
+                "subject_ratio": ("FLOAT", {"default": subject.DEFAULT_SUBJECT_RATIO, "min": 0.3, "max": 0.95,
                                             "step": 0.05, "tooltip": (
                     "主体应该占画面高度的几成，默认 0.7。节点上会显示每张图实测的占比（按透明度量，不问模型）；"
                     "点「调整大小」时，在本机把选中那张图的主体等比例缩放到这个占比并居中，不花钱。"
                     "只对带透明底的图有效。离这个占比差多少算偏离，由下面的 subject_tolerance 决定。"
                     "主体很宽（横着拿长兵器）时以宽度不超过画面的九成为准，高度会到不了这个占比。"
                     "放大超过三成左右线条会发虚，那种情况重新生成更好。")}),
-                "subject_tolerance": ("FLOAT", {"default": imaging.SUBJECT_TOLERANCE, "min": -1.0, "max": 0.5,
+                "subject_tolerance": ("FLOAT", {"default": subject.SUBJECT_TOLERANCE, "min": -1.0, "max": 0.5,
                                                 "step": 0.01, "tooltip": (
                     "主体占比离 subject_ratio 差多少以内算合适，默认 0.03（3 个百分点）。"
                     "超出这个范围，节点上才提示偏大或偏小并出现「调整大小」按钮。\n"
@@ -272,8 +272,8 @@ class GAQCReview:
             style: StyleCard | None = None, brief: str = "", edit_profile: str = "image_edit", fix: str = "",
             tag: str = "", refs: list[Image.Image] | None = None, fix_with_refs: bool = True,
             fix_quality: str = "high", fix_fidelity: str = "high", edit_model: str = "",
-            auto_qc: bool = True, subject_ratio: float = imaging.DEFAULT_SUBJECT_RATIO,
-            subject_tolerance: float = imaging.SUBJECT_TOLERANCE,
+            auto_qc: bool = True, subject_ratio: float = subject.DEFAULT_SUBJECT_RATIO,
+            subject_tolerance: float = subject.SUBJECT_TOLERANCE,
             standard: str = DEFAULT_QC_STANDARD) -> dict[str, Any]:
         job = parse_fix(fix)
         router = common.get_router()
@@ -282,9 +282,9 @@ class GAQCReview:
         if job is not None and job.resize:
             # 只在本机调整主体大小：不出图、不调模型。新的一张照常往下游送（去背景、保存）
             base, stored = _load_stored(job.file)
-            before = imaging.subject_ratio(base)
-            fitted = imaging.fit_subject(base, subject_ratio)
-            after = imaging.subject_ratio(fitted)
+            before = subject.subject_ratio(base)
+            fitted = subject.fit_subject(base, subject_ratio)
+            after = subject.subject_ratio(fitted)
             out_image, out_mask = pil_to_tensors([fitted])
             out_meta = dict(stored)
             out_meta.pop("qc", None)
@@ -294,7 +294,7 @@ class GAQCReview:
             ui = {"threshold": threshold, "note": "", "mode": "fix", "base": job.file, "model": "", "common": [],
                   "resized": True, "target": subject_ratio, "tolerance": subject_tolerance,
                   "results": [{"score": None, "passed": None, **files[0], "subject": after,
-                               "subject_target": imaging.subject_target(fitted, subject_ratio), "issues": []}]}
+                               "subject_target": subject.subject_target(fitted, subject_ratio), "issues": []}]}
             return {"ui": {"ga_qc": [ui]}, "result": (out_image, out_mask, out_meta, note)}
         if job is not None and job.only_qc:
             # 只给已经出好的某一张图补一次质检：不出图、不改图，也不往下游送东西
@@ -391,9 +391,9 @@ class GAQCReview:
               # 没质检的图：score 是 null，界面上显示"未质检"
               # subject：主体占画面高度的几成，程序量的；不带透明底的图量不出来，是 null
               "results": [{"score": r.score if r else None, "passed": r.passed if r else None, **f,
-                           "subject": imaging.subject_ratio(im),
+                           "subject": subject.subject_ratio(im),
                            # 这张图调整后实际能到几成：主体很宽时受宽度限制，到不了目标
-                           "subject_target": imaging.subject_target(im, subject_ratio),
+                           "subject_target": subject.subject_target(im, subject_ratio),
                            "issues": [d.model_dump() for d in r.details] if r else []}
                           for r, f, im in zip(results, files, pils, strict=True)],
               "common": [c.model_dump() for c in shared]}

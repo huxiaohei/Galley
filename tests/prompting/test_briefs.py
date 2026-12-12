@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pytest
 
-from galley.briefs import load_briefs, parse_briefs
 from galley.core.errors import InputError
 from galley.core.paths import REPO_ROOT
+from galley.prompting.briefs import load_briefs, parse_briefs
 
 ROOT = REPO_ROOT
 

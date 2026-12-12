@@ -6,7 +6,7 @@ from typing import Any
 
 from galley.core.errors import InputError
 from galley.core.paths import resolve_repo_path
-from galley.style import StyleCard, load_style_card
+from galley.prompting.style import StyleCard, load_style_card
 
 from ..common import CATEGORY, ga_errors
 

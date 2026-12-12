@@ -5,8 +5,8 @@ from typing import Any
 
 import torch
 
-from galley.steps import qc_score
-from galley.style import StyleCard
+from galley.prompting.qc import qc_score
+from galley.prompting.style import StyleCard
 
 from .. import common
 from ..common import CATEGORY, TAG_IN, always_changed, ga_errors, model_input, resolve_tag

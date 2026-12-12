@@ -5,7 +5,8 @@ from typing import Any
 
 import torch
 
-from galley import imaging
+from galley.core import pictures
+from galley.image import seamless
 
 from ..common import CATEGORY, ga_errors
 from ..tensors import pil_to_tensors, tensors_to_pils
@@ -39,7 +40,7 @@ class GAMakeSeamless:
     @ga_errors
     def run(self, image: torch.Tensor, blend: float = 0.25,
             mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        tiles = [imaging.make_seamless(im, blend) for im in tensors_to_pils(image, mask)]
+        tiles = [seamless.make_seamless(im, blend) for im in tensors_to_pils(image, mask)]
         out_image, out_mask = pil_to_tensors(tiles)
-        preview, _ = pil_to_tensors([imaging.flatten_for_review(imaging.tile_preview(t)) for t in tiles])
+        preview, _ = pil_to_tensors([pictures.flatten_for_review(seamless.tile_preview(t)) for t in tiles])
         return (out_image, out_mask, preview)

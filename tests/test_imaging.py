@@ -8,24 +8,11 @@ import pytest
 from PIL import Image
 
 from galley.core.errors import InputError
-from galley.imaging import (
-    clean_faint_alpha,
-    contact_sheet,
-    fit_canvas,
-    fit_subject,
-    flatten_for_review,
-    from_bytes,
-    has_transparency,
-    make_seamless,
-    remove_background,
-    subject_box,
-    subject_ratio,
-    subject_target,
-    tile_preview,
-    to_data_url,
-    to_png_bytes,
-    trim_alpha,
-)
+from galley.core.pictures import flatten_for_review, from_bytes, to_data_url, to_png_bytes
+from galley.image.alpha import clean_faint_alpha, fit_canvas, has_transparency, remove_background, trim_alpha
+from galley.image.seamless import make_seamless, tile_preview
+from galley.image.sheet_preview import contact_sheet
+from galley.image.subject import fit_subject, subject_box, subject_ratio, subject_target
 
 
 def test_png_roundtrip() -> None:
@@ -105,7 +92,7 @@ def test_rembg_hint_uses_comfy_root_from_settings(tmp_path: Path, monkeypatch: p
     cfg = tmp_path / "c.yaml"
     cfg.write_text(yaml.safe_dump({"comfy_root": str(tmp_path / "MyComfy")}))
     monkeypatch.setenv("GAME_ART_CONFIG", str(cfg))
-    from galley.imaging import _rembg_hint
+    from galley.image.alpha import _rembg_hint
     h = _rembg_hint()
     assert f"{tmp_path / 'MyComfy'}/.venv/bin/python3 -m pip install rembg" in h
     assert "uv sync --extra rembg" in h
@@ -113,7 +100,7 @@ def test_rembg_hint_uses_comfy_root_from_settings(tmp_path: Path, monkeypatch: p
 
 def test_rembg_hint_falls_back_when_config_broken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GAME_ART_CONFIG", str(tmp_path / "missing.yaml"))
-    from galley.imaging import _rembg_hint
+    from galley.image.alpha import _rembg_hint
     assert "Documents/ComfyUI/.venv/bin/python3 -m pip install rembg" in _rembg_hint()
 
 

@@ -14,10 +14,10 @@ from typing import Any, cast
 import torch
 from PIL import Image
 
-from galley import imaging
 from galley.core.catalog import all_model_choices
 from galley.core.config import Settings, Target, find_config_path, load_settings
 from galley.core.errors import GAError, InputError, UpstreamError
+from galley.image import alpha
 from galley.providers.base import ChatResult, ImageResult, Message
 from galley.providers.router import Router
 
@@ -113,7 +113,7 @@ def unify(images: list[Image.Image], size: tuple[int, int]) -> list[Image.Image]
     if not images:
         raise UpstreamError("no_images", "上游没有返回任何图片")
     if len({im.size for im in images}) > 1:
-        return [imaging.fit_canvas(im, size) for im in images]
+        return [alpha.fit_canvas(im, size) for im in images]
     return images
 
 

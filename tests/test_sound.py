@@ -6,8 +6,8 @@ import pytest
 
 from galley import audio, sound
 from galley.audio import SR, ProcessParams, QCLimits
-from galley.briefs import parse_briefs
 from galley.core.errors import InputError
+from galley.prompting.briefs import parse_briefs
 from tests.test_audio import hit
 
 

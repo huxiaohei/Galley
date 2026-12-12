@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import typer
 from PIL import Image
 
-from galley import audio, imaging, sound, sprite
+from galley import audio, sound, sprite
 from galley.cli import preset
 from galley.comfy.client import ComfyClient
 from galley.comfy.editor import to_editor_graph
@@ -29,7 +29,8 @@ from galley.core.errors import BudgetExceeded, GAError, InputError
 from galley.core.estimate import estimate_cost, unpriced
 from galley.core.ledger import Ledger
 from galley.core.paths import REPO_ROOT
-from galley.steps import feedback_lines
+from galley.image import subject
+from galley.prompting._common import feedback_lines
 
 if TYPE_CHECKING:
     from galley.batch.graph import BatchStatus
@@ -863,7 +864,7 @@ def fit_file(path: Path, ratio: float, tolerance: float, backup: bool, dry_run: 
     """量一张图的主体占比，超出允许范围就在原位置改掉它。返回这张图的处理结果。"""
     with Image.open(path) as opened:
         img = opened.copy()
-    before = imaging.subject_ratio(img)
+    before = subject.subject_ratio(img)
     row: dict[str, Any] = {"file": str(path), "before": before, "after": before, "action": "skip"}
     if before is None:
         row["reason"] = "没有透明底，量不出主体"
@@ -872,12 +873,12 @@ def fit_file(path: Path, ratio: float, tolerance: float, backup: bool, dry_run: 
     if side.is_file() and sprite.spec_from_record(records.read_record(path)) is not None:
         row["reason"] = "这是序列图，各帧由切帧时对齐，不调整整张图的主体大小"
         return row
-    goal = imaging.subject_target(img, ratio) or ratio
+    goal = subject.subject_target(img, ratio) or ratio
     if abs(before - goal) <= tolerance:
         row["reason"] = "已经合适" if goal >= ratio - 0.005 else "主体较宽，左右已经快到画面边缘"
         return row
-    fitted = imaging.fit_subject(img, ratio)
-    row.update(after=imaging.subject_ratio(fitted), action="would_fit" if dry_run else "fit")
+    fitted = subject.fit_subject(img, ratio)
+    row.update(after=subject.subject_ratio(fitted), action="would_fit" if dry_run else "fit")
     if dry_run:
         return row
     record = path.with_suffix(".json")
@@ -902,9 +903,9 @@ def fit_file(path: Path, ratio: float, tolerance: float, backup: bool, dry_run: 
 @app.command("fit")
 def fit(
     paths: list[Path] = typer.Argument(..., help="PNG 文件或文件夹，可以写多个；文件夹只处理里面的 PNG"),
-    ratio: float = typer.Option(imaging.DEFAULT_SUBJECT_RATIO, "--ratio", min=0.3, max=0.95,
+    ratio: float = typer.Option(subject.DEFAULT_SUBJECT_RATIO, "--ratio", min=0.3, max=0.95,
                                 help="主体应该占画面高度的几成"),
-    tolerance: float = typer.Option(imaging.SUBJECT_TOLERANCE, "--tolerance", min=0.0, max=0.3,
+    tolerance: float = typer.Option(subject.SUBJECT_TOLERANCE, "--tolerance", min=0.0, max=0.3,
                                     help="离目标差多少以内不动（缩放会损失一点清晰度，差得不多就不值得改）"),
     backup: bool = typer.Option(True, "--backup/--no-backup",
                                 help=f"改之前把原图和记录复制到同目录的 {FIT_BACKUP}/"),

@@ -11,8 +11,9 @@ from typing import Any
 import torch
 from PIL import Image
 
-from galley import imaging
-from galley.refs import fingerprint, load_ref_images, parse_ref_paths
+from galley.core import pictures
+from galley.image import alpha
+from galley.prompting.refs import fingerprint, load_ref_images, parse_ref_paths
 
 from ..common import CATEGORY, ga_errors
 from ..tensors import pil_to_tensors, tensors_to_pils
@@ -96,9 +97,9 @@ class GAReferenceImages:
             if tensor is not None:
                 refs += [im.convert("RGBA") for im in tensors_to_pils(tensor)]
         if shrink:
-            refs = [imaging.shrink_to(im, int(shrink_size)) for im in refs]
+            refs = [alpha.shrink_to(im, int(shrink_size)) for im in refs]
         if not refs:
             return (refs, torch.zeros((1, _PREVIEW_EMPTY[1], _PREVIEW_EMPTY[0], 3)))
         size = refs[0].size
-        preview, _mask = pil_to_tensors([imaging.flatten_for_review(imaging.fit_canvas(im, size)) for im in refs])
+        preview, _mask = pil_to_tensors([pictures.flatten_for_review(alpha.fit_canvas(im, size)) for im in refs])
         return (refs, preview)

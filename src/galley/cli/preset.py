@@ -24,13 +24,13 @@ from pathlib import Path
 from typing import Any
 
 from galley import sprite
-from galley.briefs import load_briefs
 from galley.comfy.editor import from_editor_graph, is_editor_graph
 from galley.comfy.workflow import load_workflow, resolve_repo_values
 from galley.core import records
 from galley.core.errors import InputError
 from galley.core.paths import resolve_repo_path
-from galley.steps import feedback_lines
+from galley.prompting._common import feedback_lines
+from galley.prompting.briefs import load_briefs
 
 EXPAND, QC, SAVE = "expand", "qc", "save"
 SHEET, GEN, PROC = "sheet", "gen", "proc"

@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from galley.briefs import load_briefs
 from galley.core.errors import InputError
 from galley.core.paths import resolve_repo_path
-from galley.steps import ASSET_TYPES, expand_key, expand_prompt, feedback_lines
-from galley.style import StyleCard
+from galley.prompting._common import feedback_lines
+from galley.prompting.briefs import load_briefs
+from galley.prompting.expand import ASSET_TYPES, expand_key, expand_prompt
+from galley.prompting.style import StyleCard
 
 from .. import common
 from ..common import CATEGORY, META_OUT, STYLE_IN, TAG_IN, Recorder, always_changed, ga_errors, model_input, resolve_tag

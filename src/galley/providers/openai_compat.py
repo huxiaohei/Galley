@@ -12,7 +12,7 @@ from PIL import Image, UnidentifiedImageError
 
 from galley.core.config import ProviderConfig
 from galley.core.errors import InputError, UpstreamError
-from galley.imaging import from_bytes, to_data_url, to_png_bytes
+from galley.core.pictures import from_bytes, to_data_url, to_png_bytes
 from galley.providers import gemini_image
 from galley.providers.base import ChatResult, ImageRequest, ImageResult, Message
 

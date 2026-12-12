@@ -20,7 +20,7 @@ import torch
 from galley import sound, sprite
 from galley.core.errors import InputError
 from galley.core.records import copy_with_record, read_record
-from galley.imaging import clean_faint_alpha
+from galley.image.alpha import clean_faint_alpha
 
 from ..common import CATEGORY, META_IN, ga_errors
 from ..tensors import tensors_to_pils

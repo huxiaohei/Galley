@@ -7,16 +7,13 @@ from PIL import Image
 from galley.core.config import Target
 from galley.core.errors import InputError, UpstreamError
 from galley.core.paths import REPO_ROOT
+from galley.prompting._common import feedback_lines
+from galley.prompting.analyze import analyze_reference
+from galley.prompting.expand import expand_prompt
+from galley.prompting.fix import fix_instruction
+from galley.prompting.qc import common_issues, qc_score
+from galley.prompting.style import StyleCard, load_style_card
 from galley.providers.base import ChatResult, Message
-from galley.steps import (
-    analyze_reference,
-    common_issues,
-    expand_prompt,
-    feedback_lines,
-    fix_instruction,
-    qc_score,
-)
-from galley.style import StyleCard, load_style_card
 
 ROOT = REPO_ROOT
 
@@ -173,7 +170,7 @@ def test_style_card_from_edit_text_only() -> None:
 
 
 def test_asset_type_description_reaches_the_model() -> None:
-    from galley.steps import ASSET_TYPES, describe_asset_type
+    from galley.prompting.expand import ASSET_TYPES, describe_asset_type
 
     assert describe_asset_type("prop").startswith("prop（道具")
     assert describe_asset_type("自定义类型") == "自定义类型"

@@ -11,11 +11,11 @@ from PIL import Image
 
 from comfy_nodes import common, nodes
 from comfy_nodes.tensors import pil_to_tensors, tensors_to_pils
-from galley import imaging
 from galley.core.config import Pricing, Target
 from galley.core.errors import InputError, UpstreamError
+from galley.image import alpha
+from galley.prompting.style import StyleCard
 from galley.providers.base import ChatResult, ImageRequest, ImageResult, Message
-from galley.style import StyleCard
 from tests.conftest import write_cfg
 
 ALL = {"GAStyleCard", "GAReferenceImages", "GAPromptExpand", "GAReferenceAnalyze", "GACloudGenerate", "GACloudEdit",
@@ -1004,7 +1004,7 @@ def test_remove_background_rembg_receives_composited_rgba(monkeypatch: pytest.Mo
         seen.append(im.mode)
         return im.convert("RGBA")
 
-    monkeypatch.setattr(imaging, "remove_background", fake_remove)
+    monkeypatch.setattr(alpha, "remove_background", fake_remove)
     mask = torch.zeros(1, 4, 4)
     mask[0, 0, 0] = 1.0
     _, out_mask = nodes.GARemoveBackground().run(image=torch.ones(1, 4, 4, 3), method="rembg", mask=mask)

@@ -15,8 +15,8 @@ from galley.core.config import Pricing, Settings
 from galley.core.errors import ExecutionError, GAError, InputError, TimeoutError_, UpstreamError
 from galley.core.ledger import Ledger
 from galley.core.paths import REPO_ROOT
-from galley.steps import QCResult
-from galley.style import StyleCard
+from galley.prompting.qc import QCResult
+from galley.prompting.style import StyleCard
 
 JSON = dict[str, Any]
 

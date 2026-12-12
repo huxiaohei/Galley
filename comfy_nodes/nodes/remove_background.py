@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 import torch
 
-from galley import imaging
+from galley.image import alpha
 
 from ..common import CATEGORY, ga_errors
 from ..tensors import pil_to_tensors, tensors_to_pils
@@ -37,5 +37,5 @@ class GARemoveBackground:
     @ga_errors
     def run(self, image: torch.Tensor, method: Literal["rembg", "none"] = "rembg",
             mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        outs = [imaging.remove_background(im, method) for im in tensors_to_pils(image, mask)]
+        outs = [alpha.remove_background(im, method) for im in tensors_to_pils(image, mask)]
         return pil_to_tensors(outs)

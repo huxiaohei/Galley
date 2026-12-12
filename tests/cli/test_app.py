@@ -442,7 +442,7 @@ def _sprite(path: Path, top: int, bottom: int) -> None:
 def test_fit_adjusts_only_out_of_range_and_backs_up(tmp_path: Path) -> None:
     from PIL import Image
 
-    from galley import imaging
+    from galley.image import subject
     _sprite(tmp_path / "small.png", 60, 140)   # 占 40%：要放大
     _sprite(tmp_path / "ok.png", 30, 170)      # 占 70%：不动
     Image.new("RGB", (20, 20), "red").save(tmp_path / "icon.png")  # 没有透明底：不动
@@ -453,10 +453,10 @@ def test_fit_adjusts_only_out_of_range_and_backs_up(tmp_path: Path) -> None:
     rows = {Path(r["file"]).name: r for r in json.loads(res.stdout)["files"]}
     assert rows["small.png"]["action"] == "fit" and rows["ok.png"]["action"] == rows["icon.png"]["action"] == "skip"
     with Image.open(tmp_path / "small.png") as im:
-        assert abs((imaging.subject_ratio(im) or 0) - 0.7) < 0.02
+        assert abs((subject.subject_ratio(im) or 0) - 0.7) < 0.02
     assert (tmp_path / "ok.png").read_bytes() == ok_before
     with Image.open(tmp_path / "_fit_backup" / "small.png") as im:
-        assert abs((imaging.subject_ratio(im) or 0) - 0.4) < 0.01  # 备份的是原图
+        assert abs((subject.subject_ratio(im) or 0) - 0.4) < 0.01  # 备份的是原图
     assert json.loads((tmp_path / "small.json").read_text(encoding="utf-8"))["resize"]["from"] == 0.4
     assert json.loads((tmp_path / "_fit_backup" / "small.json").read_text(encoding="utf-8")) == {"brief": "x"}
 
