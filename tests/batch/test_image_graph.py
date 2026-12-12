@@ -147,7 +147,7 @@ def test_happy_path_pauses_at_selection(fake_env: Env) -> None:
     assert "galley batch select" in (st.next_command or "")
     wf = fake_env.client.workflows[0]
     assert wf["expand"]["inputs"]["brief"] == "描述1" and wf["gen"]["inputs"]["n"] == 2
-    assert wf["save"]["inputs"]["subfolder"] == "ga/b1/i1/1"
+    assert wf["save"]["inputs"]["subfolder"] == "galley/b1/i1/1"
     assert wf["expand"]["inputs"]["tag"] == "b1/i1/1" and wf["gen"]["inputs"]["tag"] == "b1/i1/1"
     assert wf["style"]["inputs"]["path"] == str(CARD)
     assert fake_env.qc.calls == ["b1/i1/1"] * 2 + ["b1/i2/1"] * 2 + ["b1/i3/1"] * 2

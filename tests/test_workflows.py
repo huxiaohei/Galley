@@ -81,7 +81,7 @@ def test_expected_structure() -> None:
     assert [t[k]["class_type"] for k in ("style", "expand", "gen", "bg", "save")] == [
         "GalleyStyleCard", "GalleyPromptExpand", "GalleyCloudGenerate", "GalleyRemoveBackground", "GalleySaveAsset"]
     assert t["gen"]["inputs"]["transparent"] is True and t["bg"]["inputs"]["method"] == "none"
-    assert t["save"]["inputs"]["subfolder"] == "ga/text_to_asset" and t["save"]["inputs"]["name"] == "asset"
+    assert t["save"]["inputs"]["subfolder"] == "galley/text_to_asset" and t["save"]["inputs"]["name"] == "asset"
     assert t["bg"]["inputs"]["image"] == ["gen", 0] and t["bg"]["inputs"]["mask"] == ["gen", 1]
     assert t["save"]["inputs"]["image"] == ["bg", 0] and t["save"]["inputs"]["mask"] == ["bg", 1]
     # 参考图由 ref 节点提供（默认留空 = 纯文字出图），不再经过风格卡

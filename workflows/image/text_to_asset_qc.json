@@ -127,7 +127,7 @@
         "bg",
         0
       ],
-      "subfolder": "ga/text_to_asset_qc",
+      "subfolder": "galley/text_to_asset_qc",
       "name": "asset",
       "mask": [
         "bg",

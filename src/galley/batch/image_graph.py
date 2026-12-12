@@ -160,7 +160,7 @@ def build_workflow(m: Manifest, item_id: str, brief: str, attempt: int) -> JSON:
     sets += [_set(k, v) for k, v in m.item(item_id).sets.items()]
     tag = _tag(m, item_id, attempt)
     if "save" in wf:
-        sets.append(_set("save.subfolder", f"ga/{tag}"))
+        sets.append(_set("save.subfolder", f"galley/{tag}"))
     wf = apply_sets(wf, sets)
     for node in wf.values():
         if "tag" in node["inputs"]:

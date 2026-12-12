@@ -33,7 +33,7 @@
         "compose",
         0
       ],
-      "subfolder": "ga/compose_template",
+      "subfolder": "galley/compose_template",
       "name": "asset",
       "mask": [
         "compose",

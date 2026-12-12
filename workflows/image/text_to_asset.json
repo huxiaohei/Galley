@@ -88,7 +88,7 @@
         "bg",
         0
       ],
-      "subfolder": "ga/text_to_asset",
+      "subfolder": "galley/text_to_asset",
       "name": "asset",
       "mask": [
         "bg",

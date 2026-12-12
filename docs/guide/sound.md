@@ -4,10 +4,10 @@
 
 **准备（只做一次）**
 
-1. **不用另开账号。** 音效模型（Eleven SFX v3）走的是出图那家中转站，用 `~/.game_art/.env` 里已有的 `COMFYUI_LLM_BASE_KEY` 和 `COMFYUI_LLM_BASE_URL`。
+1. **不用另开账号。** 音效模型（Eleven SFX v3）走的是出图那家中转站，用 `~/.galley/.env` 里已有的 `GALLEY_API_KEY` 和 `GALLEY_BASE_URL`。
 2. 配置里要有三处，照抄 `config/config.example.yaml`：`providers.aihubmix.sound_models`（声明哪些模型是出音效的）、模型组 `profiles.sound`、`pricing` 里它的单价。从旧版本升级的，把原来单独的 `providers.elevenlabs` 那一段删掉或留着都行，只要 `profiles.sound` 指向中转站。
 3. 装 ffmpeg（`brew install ffmpeg`），接口给的 mp3 要靠它解码。从 Dock 启动的 ComfyUI 找不到它时，在配置里写 `ffmpeg: /opt/homebrew/bin/ffmpeg`。
-4. 运行 `uv run ga config check`。音效模型那一行会写"按 sound_models 声明放行，音效接口通不通没查"：它不在中转站的模型列表里，也没有不花钱的探测办法，通不通要出一条才知道。
+4. 运行 `uv run galley config check`。音效模型那一行会写"按 sound_models 声明放行，音效接口通不通没查"：它不在中转站的模型列表里，也没有不花钱的探测办法，通不通要出一条才知道。
 5. 更新过本仓库的代码要重启 ComfyUI；只改配置和 `.env` 不用重启，刷新页面即可。
 
 想直连 ElevenLabs（不经中转站）也可以，示例配置里有注释掉的另一种写法，需要 ElevenLabs 自己的账号和密钥。
@@ -15,7 +15,7 @@
 **给项目生成自己的预设**：不用手抄工作流，一条命令把风格卡、清单、保存位置换成项目的，直接存进项目（要开着 ComfyUI）：
 
 ```bash
-ga comfy export-editor --only sound_effect --out <项目>/sfx.json --set style.path=<风格卡.yaml> --set expand.briefs_path=<清单.yaml> --set save.subfolder=<保存的文件夹>
+galley comfy export-editor --only sound_effect --out <项目>/sfx.json --set style.path=<风格卡.yaml> --set expand.briefs_path=<清单.yaml> --set save.subfolder=<保存的文件夹>
 ```
 
 **在编辑器里**：打开 `sound_effect`，节点依次是 风格卡 → 提示词扩写 → 出音效 → 本机处理 → 保存音效，另接一个「预览音频」可以直接试听。
@@ -28,12 +28,12 @@ ga comfy export-editor --only sound_effect --out <项目>/sfx.json --set style.p
 **在命令行里**：把编辑器里填好的工作流另存进游戏项目当预设，然后：
 
 ```bash
-ga run --preset <项目>/sfx.json --item hit_1 [--dry-run] [--max-cost 0.01]   # 出一条（要开着 ComfyUI）
-ga regen <候选.wav> --note "更闷一点"                                       # 带意见重出，花钱
-ga fix   <候选.wav> --length 0.12 --gain -3                                 # 本机修：--start --length --gain --pitch --fade-in --fade-out
-ga qc    <候选.wav>                                                         # 本机重新量指标、重画波形频谱图
-ga final <候选.wav>                                                         # 定稿，输出 CREDITS 那一行
-ga compare <候选1.wav> <候选2.wav>                                          # 几条的波形频谱图拼成一张对照
+galley run --preset <项目>/sfx.json --item hit_1 [--dry-run] [--max-cost 0.01]   # 出一条（要开着 ComfyUI）
+galley regen <候选.wav> --note "更闷一点"                                       # 带意见重出，花钱
+galley fix   <候选.wav> --length 0.12 --gain -3                                 # 本机修：--start --length --gain --pitch --fade-in --fade-out
+galley qc    <候选.wav>                                                         # 本机重新量指标、重画波形频谱图
+galley final <候选.wav>                                                         # 定稿，输出 CREDITS 那一行
+galley compare <候选1.wav> <候选2.wav>                                          # 几条的波形频谱图拼成一张对照
 ```
 
 `fix`、`qc`、`final`、`compare` 不花钱，也不用开 ComfyUI。
