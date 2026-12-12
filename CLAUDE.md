@@ -103,7 +103,7 @@ tests/                           和 src/galley 一一对应
 |---|---|---|
 | 命令行 | `src/galley/cli/__init__.py` 的 `main` | 每组子命令一个文件（`cli/commands/`），每个子命令是一个函数，真正的逻辑在其内部的 `body()` 里，外层 `common.guarded()` 把错误统一转成中文提示和退出码 |
 | ComfyUI 加载节点 | `comfyui/__init__.py` | `galley comfy install` 在 `custom_nodes/` 下建符号链接 `galley_nodes` 指向 `comfyui/`；这个文件把 `src/` 加进搜索路径，从 `galley.nodes` 取 `NODE_CLASS_MAPPINGS`，`WEB_DIRECTORY` 写成 `src/galley/nodes/web` 的绝对路径（ComfyUI 按链接本身的路径拼接，相对路径里的 `..` 会退到 `custom_nodes/`） |
-| 编辑器里的脚本 | `src/galley/nodes/web/` | 按领域放在 `image/`、`sound/`、`anim/`，几个领域共用的在 `shared/`（ComfyUI 会递归加载子目录；脚本里引用 ComfyUI 自己的模块要写 `../../../scripts/app.js`）。每个文件服务一个节点，需要后台配合的接口在 `src/galley/nodes/routes.py`。`style_card.js`：把风格卡文件读进编辑框、支持拖入。`reference_images.js`：把拖进来的图片变成「加载图像」节点并连线。`prompt_expand.js`：读描述清单、点 `item` 选一项并填进 `brief`。`save_asset.js`：点 `subfolder` 弹系统的文件夹选择窗口；「保存为定稿」按钮调 `/galley/save_final`，后台不弹窗，用 `finalize_asset` 把图和记录存成 `subfolder` 里的 `<name>.png`，已有的直接替换；节点上的「定稿后删除候选图」开关（默认关，状态存在 `node.properties.galley_final_cleanup`，不是节点的输入）打开时请求里带 `cleanup: true`，后台存好定稿后用 `_remove_candidates` 删掉同目录下 `<name>_五位编号` 的图和记录，别的文件不碰（`saveFinal` 是导出的，`qc_review.js` 的同名按钮也用它）；「另存选中的图…」按钮调 `/galley/save_as`，后台弹窗选文件夹后用 `copy_asset` 把图和记录复制过去（节点运行时在 `ui.galley_files` 里给出每张图的完整路径）。`qc_review.js`：「质检结果」节点上的面板，把勾选的问题写回「提示词扩写」的 `feedback`。`save_sound.js`：「保存音效」上的「按处理参数重做这条」（选文件夹、定稿、另存由 `save_asset.js` 一起处理，它认 `GalleySaveAsset` 和 `GalleySaveSound` 两种节点） |
+| 编辑器里的脚本 | `src/galley/nodes/web/` | 按领域放在 `image/`、`sound/`、`anim/`，几个领域共用的在 `shared/`（ComfyUI 会递归加载子目录；脚本里引用 ComfyUI 自己的模块要写 `../../../scripts/app.js`）。每个文件服务一个节点，需要后台配合的接口在 `src/galley/nodes/routes.py`。`style_card.js`：把风格卡文件读进编辑框、支持拖入。`reference_images.js`：把拖进来的图片变成「加载图像」节点并连线。`prompt_expand.js`：读描述清单、点 `item` 选一项并填进 `brief`。`save_asset.js`：点 `subfolder` 弹系统的文件夹选择窗口；「保存为定稿」按钮调 `/galley/save_final`，后台不弹窗，用 `finalize_asset` 把图和记录存成 `subfolder` 里的 `<name>.png`，已有的直接替换；节点上的「定稿后删除候选图」开关（默认关，状态存在 `node.properties.galley_final_cleanup`，不是节点的输入）打开时请求里带 `cleanup: true`，后台存好定稿后用 `_remove_candidates` 删掉同目录下 `<name>_五位编号` 的图和记录，别的文件不碰（`saveFinal` 是导出的，`qc_review.js` 的同名按钮也用它）；「另存选中的图…」按钮调 `/galley/save_as`，后台弹窗选文件夹后用 `copy_asset` 把图和记录复制过去（节点运行时在 `ui.galley_files` 里给出每张图的完整路径）。`qc_review.js`：「质检结果」节点上的面板，把勾选的问题写回「提示词扩写」的 `feedback`。`save_sound.js`：「保存音效」上的「按处理参数重做这条」（选文件夹、定稿、另存由 `save_asset.js` 一起处理，它认 `GalleySaveAsset` 和 `GalleySaveSound` 两种节点）。`anim/anim_review.js`：动画「审阅」节点上的面板（接受这段、带意见重拍、只重剪，见下文"动画"） |
 
 **一次 `galley run` 走过的路**（`cli/commands/run.py`）
 
@@ -160,8 +160,15 @@ class GalleyCloudGenerate:
 | `GalleySoundProcess` | `candidates.render`（`dsp.process` + `dsp.measure`）、`dsp.preview`；重做时 `_redo_source` 读 `.src.wav` | `sound/dsp.py`、`sound/candidates.py` |
 | `GalleySaveSound` | `candidates.save_candidate`；定稿走 `save_asset.finalize_asset`（认 `.wav`，调 `candidates.add_credits`） | `sound/candidates.py`；按钮在 `src/galley/nodes/web/shared/save_asset.js`（和保存资产共用）和 `save_sound.js` |
 | `GalleySaveAsset` | 直接写 PNG 和 `.json`；`clean_faint_alpha`；记录里有 `sheet` 时调 `sprite_sheet.process` 写对齐图和动图；定稿和另存是 `finalize_asset`、`copy_asset`，序列图定稿时调 `sprite_sheet.export_final` | 写文件的逻辑在节点里，清理在 `image/`，复制图和记录的 `copy_with_record` 在 `core/records.py`（和 `galley final` 共用） |
+| `GalleyAnimMaster` / `GalleyAnimAction` | `job.create`、`job.for_action`；选 item 时 `load_anim_briefs` | `anim/job.py`、`anim/briefs.py` |
+| `GalleyMotionExpand` | `pipeline.expand`（`motion.expand_motion`） | `prompting/motion.py`，模板在 `templates/anim/` |
+| `GalleyAnimPrepare` / `GalleyVideoGenerate` / `GalleyAnimLoadClip` | `pipeline.prepare`、`pipeline.generate`（`router.video`）、`pipeline.load_clip` | `anim/prepare.py`、`providers/video/unified.py` |
+| `GalleyAnimGates` / `GalleyAnimMatte` / `GalleyAnimRegister` | `pipeline.gates`、`pipeline.matte`、`pipeline.register` | `anim/gates.py`、`anim/clip.py`、`anim/register.py` |
+| `GalleyAnimFinish` / `GalleyAnimCut` | `pipeline.finish`（`finish_clip`）、`pipeline.cut`（`loop.select` / `retime.retime_oneshot`） | `anim/finish/`、`anim/loop.py`、`anim/retime.py` |
+| `GalleyAnimReview` | `pipeline.review`（接触表、预览动图、`qc_anim`）、`review.panel` | 面板在 `src/galley/nodes/web/anim/anim_review.js` |
+| `GalleyAnimExport` / `GalleyAnimProfile` | `pipeline.export`（`export.package`、`verify`、`export_godot`）、`pipeline.cast_check` | `anim/export.py`、`anim/export_godot.py`、`anim/register.py` |
 
-节点之间传七种数据：`STRING`、`IMAGE`、`MASK`、`GALLEY_STYLE`（风格卡对象）、`GALLEY_REFS`（参考图列表，每张保留原始尺寸）、`GALLEY_META`（随图流转的元数据字典），以及音效用的 ComfyUI 自带类型 `AUDIO`（`{"waveform": [B, 声道, 样本数], "sample_rate"}`，和 numpy 的互转是 `nodes/tensors.py` 的 `audio_to_np` / `np_to_audio`，核心库只认单声道、44.1 kHz 的 numpy 数组）。ComfyUI 的 `IMAGE` 不带透明度，所以透明度单独放在 `MASK` 里并排传，约定 `mask = 1 - alpha`；少接一根 `mask` 线，透明背景就丢了。转换代码在 `src/galley/nodes/tensors.py`。
+节点之间传八种数据：`STRING`、`IMAGE`、`MASK`、`GALLEY_STYLE`（风格卡对象）、`GALLEY_REFS`（参考图列表，每张保留原始尺寸）、`GALLEY_META`（随图流转的元数据字典）、`GALLEY_ANIM`（动画的任务句柄，见下文"动画"），以及音效用的 ComfyUI 自带类型 `AUDIO`（`{"waveform": [B, 声道, 样本数], "sample_rate"}`，和 numpy 的互转是 `nodes/tensors.py` 的 `audio_to_np` / `np_to_audio`，核心库只认单声道、44.1 kHz 的 numpy 数组）。ComfyUI 的 `IMAGE` 不带透明度，所以透明度单独放在 `MASK` 里并排传，约定 `mask = 1 - alpha`；少接一根 `mask` 线，透明背景就丢了。转换代码在 `src/galley/nodes/tensors.py`。
 
 **调用云端模型的链路**
 
@@ -230,6 +237,56 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 - **命令行的分工**：`run`、`regen` 把预设交给 ComfyUI；`fix`、`qc`、`final`、`compare` 看到 `.wav` 就直接调 `sound/candidates.py`，不连 ComfyUI。结果在 `--json` 里是 `sounds`（不是 `images`）。
 - **定稿**：`records.finalize` 和编辑器的 `finalize_asset` 都认 `.wav`；`candidates.add_credits` 往定稿的 `.json` 写 `credits`（一行 `| 文件 | 来源 | 授权 |`），编辑器把它复制到剪贴板。`.src.wav` 和 `.preview.png` 不跟着拷；勾了"定稿后删除候选"时一起删。
 
+**动画**（2026-12-12 起，设计和验证记录在 `docs/design/2026-12-12-restructure-and-animation.md`）。定稿图 → 图生视频 → 本机抠图、对位、后期、剪辑 → 动画包。算法改编自 agent-sprite-forge 0.7.0（MIT），来源对照见下文。
+
+- **节点之间传任务句柄，不传图**：`GALLEY_ANIM` 是 `anim/job.py` 的 `AnimJob`（动作目录 + 走到哪一步 + 上一步结果的指纹 `token`）。ComfyUI 的 `IMAGE` 装不下预乘透明度、锚点、缩放，一段视频上百帧放显存也没意义。动作目录是确定的：`<根>/<角色>/<动作 id>/`，原画在旁边的 `<角色>/_master/`；同一个动作总是同一个目录，换了原画（内容不同）时旧的挪进 `_old/<时间>/`。记录在动作目录的 `anim.json`（`AnimRecord`：原画、动作、提示词、每段视频 `takes`、接受的是哪段 `accepted`、每一步的结果 `steps`、累计费用）。
+- **每一步都缓存**：`job.cached(job, 步骤名, 参数)` 把 `token + 步骤名 + 参数` 算成指纹，和 `steps` 里记的一样且输出目录还在就直接用上次的结果；`job.finish` 记下新结果并返回新的 `token`，下游因此跟着失效。效果：视频只生成一次，只改剪辑参数时重跑约 3 秒（实测，ComfyUI 里和命令行里都是）。
+- **步骤顺序**（`anim/pipeline.py`，每步一个子目录）：`prepare`（`prepare.prepare_input`：画布留白、铺底色、拼提示词、写对位用的 `registration_job.json`）→ 生成或载入视频（`takes/`）→ `gates`（`gates.judge_take` 每段打分）→ `matte`（`clip.process`，底色用 prepare 定的）→ `register`（`register.register_frames`，走、跑锁脚底）→ `finish`（`finish.run.finish_clip`，hibit 不做颜色锁定）→ `cut`（循环用 `loop.select`，单次用 `retime.retime_oneshot`；给了 `hit` 时先自动跑一遍拿 `suggestedContact.sourceIndex`，再用 `hit=<帧>@<比例>+<毫秒>` 重跑）→ `review`（接触表、`loop.loop_preview_gif`、可选 `motion.qc_anim`）→ `package`（`export.package` + `export.verify`，可选 `export_godot`）。**后期在剪辑之前**：打包按哈希核对 `selection.json` 里的帧，所以选帧必须在后期之后的帧上做（上游的顺序也是这样）。
+- **算法函数拒绝已存在的输出目录**（先写在旁边、核对通过再发布），所以 pipeline 每步先 `_clear` 删掉旧的再调；`job.fresh_dir` 会建目录，不能用在这些调用之前。
+- **初检的项换算成修正语句**：`judge_take` 的 `failed` 是检查项（如 `edge-key-purity`），`gates` 是按 `gates.CHECK_GATES` 换算后的分类（`edge`、`background`……）。挑修正语句（`motion.clauses_for_gates`，规则在 `templates/anim/fix_clauses.yaml` 的 `gatefix`）一律用 `gates`，用 `failed` 会什么都对不上（2026-12-13 实测时踩过）。
+- **视频接口**：`providers/video/unified.py` 是中转站的统一视频接口（提交 → 轮询 → 下载，首帧尾帧用 data: URL），`registry.get_video_provider` 对声明了 `video_models` 的 `openai_compatible` 厂商返回它，`Router.video` 复用 `_run`（`kind="video"`，账本优先记接口报的 `usage.cost`）。写法照搬音效的 `sound_models`：中转站的模型列表查不到视频模型，声明了就放行，`config check` 照实写"没查"。尾帧：回到原画姿势的动作把输入图同时当尾帧发，倒地、胜利不发；配置 `params.last_frame: false` 表示模型不支持。`generate` 按 `take_key`（提示词、输入图、模型组、时长、分辨率、尾帧）补齐到 n 段，同样的请求不重复花钱。
+- **动作扩写**：`prompting/motion.py` 的 `expand_motion`（模板 `templates/anim/expand_motion.md`，动作类型的约束取自 `actions.ACTIONS[...].motion`），按 `motion_key` 缓存在 `anim.json` 的 `prompt`；加修正语句不用再问模型（拼在动作后面）。看图质检 `qc_anim`（模板 `qc_anim.md`）对着原画看接触表，每条问题带修正语句 id。
+- **审阅面板**（`web/anim/anim_review.js`）：节点返回 `ui.galley_anim`（`nodes/anim/review.py` 的 `panel`），状态存在 `node.properties.galley_anim`。「接受这段」顺着连线找到「视频初检」把 `take` 填成第几段再排队；「带意见重拍」把勾选的修正语句并进「动作扩写」的 `fixes`、意见追加到 `feedback`，把 `take` 清零再排队；「只重剪」直接排队。和「质检结果」一样不走连线。
+- **命令行**（`cli/commands/anim.py`）不经过 ComfyUI，直接调 `anim/runner.py` 的 `run_chain`（批量也用它）。`run` 把选项存进动作目录的 `cli.json`（`RunOptions`），`recut`、`retake`、`accept`、`final` 读它、按同样的顺序再走一遍，靠缓存跳过没变的步骤。不许花钱的命令传 `router=None`，`runner.need` 给一个一调用就报 `anim_would_pay` 的替身，而不是悄悄花钱。算法里的 `ValueError` 由 `runner.step_errors` 转成 `anim_step_failed`（退出码 3）。估价沿用 `common.check_cost`：拼一个只有花钱节点的小工作流交给 `estimate_cost`。
+- **批量**（`batch/anim_graph.py`）：清单写 `kind: anim`，`cli/commands/batch.py` 的 `_batch_graph` 按清单或批次目录里的 `kind` 分派，状态复用出图批量的 `BatchStatus`（候选 = 每段视频，挑选 = 接受第几段）。`process` 一次处理一个动作；初检没过且换算出了新的修正语句、轮数没超 `max_retakes` 时带上再拍一轮，否则 `needs_review`；看图质检的 must 问题只有 `retake_on_qc: true` 时才触发重拍。全部做完后 `sheet` 把各动作的接触表摞成一张，`select` 停下等人，`finalize` 对每个动作 `accept` → 不花钱地再走一遍 → `export`，然后 `cast_check` 和合成一份 Godot 资源。`rerun` 把这个动作的 n 加一轮的段数（同一个提示词多拍几段）。
+- **角色档案**（`pipeline.cast_check`、节点 `GalleyAnimProfile`）：用几个动作的 `registration.json` 写 `register.write_profile`、再 `validate_profile`（缩放、静止时的脚底线），并把各动作后期后的第一帧按原大小、脚底对齐并排成一张；结果在 `<角色>/_cast/`。
+- **ffmpeg**：动画要 VP9（带透明度）和 libx264，`anim/video.py` 的 `encoder_problems()` 给 `config check` 用；配置里的 `ffmpeg` 路径由 `video.set_ffmpeg_path` 带进去（「载入原画」节点和 `run_chain` 都会设）。
+- **验证记录**：
+  - 2026-12-12 第 0 阶段：wan2.7-i2v 5 秒 720p 一段 0.705 美元；上游原版在 Mac 上处理管亥的攻击和走路都成功。
+  - 2026-12-13：`clip_to_anim` 在 ComfyUI 里跑通（93 秒，含 Godot 导出），只改剪辑参数 3 秒；`galley anim run` 真实生成一段（0.846 美元）。第一段初检没过 `edge-key-purity`，看图质检挑出 3 条问题；`retake --fix face-visible --fix visible-motion` 的第二段初检 1.0 分、脸露出来了，但质检指出"劈了两刀、方向反了"，属实。
+  - 看图质检的判断这两段里大多属实，也有一条不对（说刀变细了），所以批量默认不按质检自动重拍。
+- **没做 / 没验证的**：
+  - Godot 的 `.tres` 没在 Godot 编辑器里打开过。
+  - 像素、hibit、pixel looks 后期没有真实项目验收。
+  - 只实测过 wan2.7-i2v。
+  - turn、extra、motion、colour、timing、loop 这几类初检没有数值检查，只能靠看图质检和人。
+  - 算法里的错误文字还是上游的英文，有的提到上游的命令行参数名。
+  - 上游的行内注释是英文，没翻。
+
+**动画：上游来源对照**（agent-sprite-forge 0.7.0，commit `7c9266a`；上游路径省略 `skills/`）
+
+| Galley | 上游 | 改了什么 |
+|---|---|---|
+| `anim/actions.py`、`anim/prepare.py` | `video2dsprite/scripts/prepare_i2v_input.py` | 动作模板单独成文件；去掉命令行 |
+| `anim/clip.py` | `video2dsprite/scripts/video2dsprite.py`（clean、process 等） | 去掉命令行，`process` 一步完成解帧、抠图、抽帧 |
+| `anim/matte.py` | `shared/forge_matte.py` | 只改命名和类型 |
+| `anim/register.py`、`anim/gates.py` | `video2dsprite/scripts/register_clip.py` | qc 子命令拆成 `gates.py`，多给总分和换算后的分类 |
+| `anim/loop.py` | `video2dsprite/scripts/gait_loop.py` | 去掉命令行；阈值不动 |
+| `anim/retime.py` | `video2dsprite/scripts/retime.py` | 去掉命令行，`retime_oneshot` 对应 `--auto-oneshot` |
+| `anim/finish/`（common hd pixel hibit run palette_build lineup） | `video2dsprite/scripts/finish_frames.py` | 按后期模式和子命令拆开 |
+| `anim/finish/pixel_looks.py` | `video2dsprite/scripts/pixel_motion.py` | 子进程调用改成直接调 `prepare`、`export` |
+| `anim/colour_lock.py` | `video2dsprite/scripts/colour_lock.py` | 去掉命令行 |
+| `anim/review.py`、`review_page.html` | `video2dsprite/scripts/animation_review.py` | 去掉命令行 |
+| `anim/export.py`、`anim/validate.py`、`anim/schema.py` | `video2dsprite/scripts/engine_export.py`、`validate_animation.py`、`shared/forge_schema.py` | 去掉命令行，`PackageOptions.create` 收参数 |
+| `anim/export_godot.py` | `generate2dsprite/scripts/export_engine.py` 的 Godot 部分 | 改成读 Galley 自己打的包（animation.json 3.0） |
+| `anim/video.py` | `shared/forge_av.py` | ffmpeg 路径可配置；`encoder_problems` 给 config check |
+| `image/pixel/`（palette grid hibit） | `shared/forge_palette.py`、`forge_pixelgrid.py`、`forge_hibit.py` | 放在 image 下，以后像素原画也用 |
+| `image/raster.py`、`core/files.py` | `shared/forge_core.py` | 按"像素"和"文件"拆两半 |
+| `prompting/templates/anim/` | `video2dsprite/references/motion-prompts.md`、`prompt-rules.md` | 改写成扩写、质检模板和 `fix_clauses.yaml` |
+| `anim/job.py`、`pipeline.py`、`runner.py`、`batch/anim_graph.py` | `video2dsprite/scripts/sprite_set.py`（只参考） | 重写：调度、状态、重拍改由任务目录和 LangGraph 做 |
+
+跟上游同步时：看上游的 CHANGELOG，按这张表找到对应文件挑着改；改算法时跑 `tests/anim/`、`tests/image/pixel/` 里从上游搬来的测试。
+
 页面脚本里的纯函数（如 `buildState`、`selectedLines`、`mergeFeedback`、`menuLabel`）都 `export` 出来了，改动后可以在浏览器里用假的 `app` / `api` 模块加载脚本做验证。
 
 **想改 X，该动哪里**
@@ -246,6 +303,11 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | 调整序列帧的画布、切法、检查的阈值 | `image/sprite_sheet.py` 的 `LAYOUTS`、`SOLID_ALPHA`、`SIZE_JUMP`；拼提示词的固定那段话在 `sheet_brief` |
 | 调整音效的处理默认值、质检判定线 | `sound/dsp.py` 的 `ProcessParams`、`QCLimits`（节点上的默认值在 `sound_process.py` 里，两处一起改） |
 | 调整音效扩写的写法 | `src/galley/prompting/templates/sound/expand_sfx.md` |
+| 调整动作扩写、动画质检的写法 | `src/galley/prompting/templates/anim/expand_motion.md`、`qc_anim.md` |
+| 加修正语句、改初检项对应哪些修正语句 | `src/galley/prompting/templates/anim/fix_clauses.yaml`（`clauses`、`gatefix`）；初检项到分类的换算在 `anim/gates.py` 的 `CHECK_GATES` |
+| 加动作类型、改某类动作的默认时长和画布留白 | `anim/actions.py` 的 `ACTIONS`，清单这边的 `anim/briefs.py` 的 `ACTION_KINDS`、`DEFAULT_SECONDS` |
+| 换图生视频的模型 | 配置：写进那一家的 `video_models`、`profiles.video` 和 `pricing`；各模型的时长、分辨率写在 `params` |
+| 视频接口不是中转站统一接口那种 | 在 `providers/video/` 新写一个，`registry.get_video_provider` 加分支 |
 | 让中转站的另一个音效模型可用 | 配置：加进那一家的 `sound_models`，再写进 `profiles.sound` 和 `pricing` |
 | 换出音效的厂商（接口不是 ElevenLabs 那种） | 新写一个 `SoundProvider`，在 `registry.get_sound_provider` 加分支，类型名加进 `config.SOUND_PROVIDER_TYPES` |
 | 调整质检的标准和问题的写法 | `src/galley/prompting/templates/image/qc.md`（序列帧是 `qc_sheet.md`）；共性问题的归并在 `templates/image/common_issues.md` |
@@ -291,6 +353,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | 序列帧 | `galley run workflows/image/sprite_sheet.json --item hit_arrow`（清单默认是示例那份，换清单加 `--set expand.briefs_path=<清单>`）（单位的动作加 `--set ref.paths=<定稿图>`） |
 | 出一条音效 | `galley run --preset <sfx 预设.json> --item hit_1`（预设由 `workflows/sound/sound_effect.json` 在编辑器里另存） |
 | 音效：本机修 / 重新质检 / 定稿 / 对照图 | `galley fix <候选.wav> --length 0.12 --gain -3`、`galley qc <候选.wav>`、`galley final <候选.wav>`、`galley compare <wav…>`（都不花钱，不连 ComfyUI） |
+| 定稿图做成一个动作 | `galley anim run <动作清单.yaml> --item attack [--clip <视频>] [--dry-run] [--max-cost 1]`；之后 `galley anim recut/retake/accept/final <动作目录>` |
 | 重新切帧 | `galley slice <序列图> [--cols N --rows N --anchor center\|bottom --fps N --loop/--once --bg 颜色]`（本机处理，不花钱；不写的沿用 `.json` 里的） |
 | 只看补丁后的工作流 | `galley run <工作流> --set ... --dry-run`（不联网、不花钱） |
 | 按项目预设出一张 | `galley run --preset <预设.json> --item <id> [--max-cost 美元]` |
@@ -377,7 +440,7 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 - **绝不读取、打印、复述或索要用户的密钥。** 不要查看 `~/.galley/.env`，不要输出相关环境变量，不要把密钥写进命令、日志或回复。缺密钥时只告诉用户自己把它写进 `~/.galley/.env`。
 - 图上需要文字或精确数量的图案时，走模板合成，不要让模型画字。
 - 首次使用或遇到退出码 3、4 时，先跑 `galley config check`。
-- 会花钱的命令（`run`、`fix`、`regen`、`qc`、`batch start`、`batch rerun`）开跑前，说明一次大致规模（张数 × 单价；单张的可先加 `--dry-run` 看估算）。
+- 会花钱的命令（`run`、`fix`、`regen`、`qc`、`anim run`、`anim retake`、`batch start`、`batch rerun`）开跑前，说明一次大致规模（张数 × 单价；单张的可先加 `--dry-run` 看估算）。
 - 提高预算、重跑、覆盖文件这类决定由用户做，不要自作主张。
 
 **需求怎么翻译成命令**
@@ -390,6 +453,11 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 | "做一个 6 帧的命中特效 / 走路动作" | 在描述清单里加一项序列帧（`cols`、`rows`、`anchor`、`loop`、`fps`、`frames`，格式见 `examples/image/briefs/sprite_demo.yaml`），**先给用户确认**，再用 `sprite_sheet` 的预设 `galley run --preset … --item …`；把预览动图路径和帧检查结果告诉用户。烧着的火这类一直晃动的不适合，直接说明 |
 | "出一个箭命中的音效" | 在项目的音效清单里加一项（`id`、`brief`、`duration`，格式见 `examples/sound/briefs.yaml`），**先给用户确认**，再 `galley run --preset <sfx 预设> --item <id> --json`；把波形频谱图（`sounds[].preview`）、质检的 `fails` 和费用告诉用户。好不好听要用户自己听 |
 | "这条音效截短一点 / 小声点" | `galley fix <候选.wav> --length 0.12 --gain -3 --json`（不花钱） |
+| "把管亥做成攻击动画" | 动作清单里有这一项就直接 `galley anim run <清单> --item attack --json`（没有就先加一项，`action` 选动作类型、`brief` 写一句动作描述，**先给用户确认**）；跑之前说一次费用（一段约 0.85 美元，`--dry-run` 看估算）。把接触表、预览动图、每段的得分和问题（带修正语句 id）给用户看，接受、重拍由用户定 |
+| "脸被挡住了 / 别转身，重拍" | `galley anim retake <动作目录> --fix face-visible --fix never-turn --json`（要花钱，先说）；修正语句 id 取 run 输出里问题后面的那个 |
+| "攻击短一点 / 打击点早一点 / 换像素风" | `galley anim recut <动作目录> --seconds 0.5 --hit 0.3 --finish pixel --height 80 --json`（不花钱） |
+| "用第二段 / 就这个，导出给 Godot" | `galley anim accept <动作目录> --take 2 --json`；`galley anim final <动作目录> --godot --json`（不花钱） |
+| "把这个角色的待机、走、攻击、倒地一起做了" | 写一份 `kind: anim` 的批量清单（见 `examples/batch/anim_smoke.yaml`，**一定设 `budget`，先给用户确认**），`galley batch start <清单> --json`；停在等待接受时把总览图和每段的得分给用户，`galley batch select <目录> --item idle=1 …` |
 | "这张序列图换成按脚底对齐 / 帧率改 8" | `galley slice <图> --anchor bottom --fps 8 --json`（不花钱） |
 | "把这张图做成牌面，字写'萬'" | `galley run workflows/image/compose_template.json --set 'art.image=@upload{<路径>}' --set 'compose.vars_json={"name":"萬"}' --json` |
 | "用 tower 预设出 archer_lv1" | `galley run --preset <项目>/art/common/workflows/tower.json --item archer_lv1 --json`，把图和带序号的问题列给用户 |
@@ -433,4 +501,5 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 - **模板合成的文字需要自备字体**：字体文件不随仓库分发。示例版式引用的思源宋体要先按 `examples/image/fonts/README.md` 下载，否则会报"字体文件不存在"。`font: default` 是 Pillow 自带字体，没有中文字形。
 - **序列帧不适合循环晃动的东西**（烧着的火、飘动的旗）：模型画出来的几帧几乎一样。序列图每格只有约 512 像素，细节比单张图少。只支持 2×2、3×2、4×2、2×3 四种排法。预览动图是 GIF，只有 256 色、时间精确到百分之一秒，只用来看动作，不是成品。
 - **音效最短只能向模型要 0.5 秒**，更短的靠本机截；经中转站时不足 1 秒按 1 秒计费。经中转站生成的音效能不能商用没有核实；`galley config check` 查不了音效接口通不通。需要 ffmpeg 解码 mp3（`output_format` 改成 `pcm_44100` 就不用，但要 ElevenLabs 较高档的套餐）。响度是短片段近似值，不能和标准 LUFS 比。"好不好听"程序判断不了。
+- **动画**：只实测过 wan2.7-i2v 一个视频模型（一段 6 秒约 0.85 美元）。看图质检会看错，批量默认不按它自动重拍。Godot 的 SpriteFrames 没在 Godot 编辑器里打开验证过；像素、hibit 后期没有真实项目验收。处理一个动作约一分半钟。需要 ffmpeg 带 VP9 和 libx264。
 - **本机模型只能用于文字类节点。**

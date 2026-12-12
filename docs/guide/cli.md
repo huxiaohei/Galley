@@ -1,6 +1,6 @@
 # 命令行
 
-不开编辑器也能出图。命令在仓库根目录执行，前缀 `uv run`，需要 ComfyUI 开着。
+不开编辑器也能出图、做动画。命令在仓库根目录执行，前缀 `uv run`。出图和出音效的命令要 ComfyUI 开着；动画的命令（`galley anim`）和本机处理的命令（`fit`、`slice`、音效的 `fix`/`qc`/`final`）不用。
 
 | 目的 | 命令 |
 |---|---|
@@ -16,6 +16,7 @@
 | 序列帧 | `galley run workflows/image/sprite_sheet.json --item hit_arrow`（清单默认是示例那份，换清单加 `--set expand.briefs_path=<清单.yaml>`）；单位的动作加 `--set ref.paths=<定稿图>` |
 | 重新切帧、出预览动图 | `galley slice <序列图.png> [--cols 4 --rows 2 --anchor bottom --fps 12 --loop --bg '#6a994e' --durations 40,110,60,50,50,40,40,30 --peak 2]`：本机处理、不花钱 |
 | 按项目预设出一张 | `galley run --preset <预设.json> --item <id>`，修图和定稿见下文 |
+| 定稿图做成一个动作 | `galley anim run <动作清单.yaml> --item attack`，之后的 `recut`、`retake`、`accept`、`final` 见下文 |
 | 给项目生成预设 | `galley comfy export-editor --only <工作流名> --out <项目>/<预设>.json --set <节点>.<参数>=<值>`：把某个工作流改几个输入后转成编辑器格式，直接存进项目 |
 | 只看参数，不出图 | 在 `galley run` 后面加 `--dry-run`（不提交、不花钱；用 `--preset` 时要读 ComfyUI 的节点定义） |
 
@@ -46,6 +47,24 @@ galley final <候选图.png> --name archer_lv1                                  
 
 这几条命令需要 ComfyUI 开着，而且节点是最新的（更新本仓库后重启 ComfyUI）。批量出图、自动挑图、自动定稿不在这里做，每张图都要有人看过。
 
+## 动画
+
+```bash
+galley anim run    examples/anim/briefs.yaml --item attack [--style <风格卡>] [--n 2] [--clip <视频>] [--dry-run] [--max-cost 1]
+galley anim recut  <动作目录> [--seconds 0.6 --hit 0.35 --hold 80 --finish pixel --height 80]   # 不花钱
+galley anim retake <动作目录> --fix face-visible --fix never-turn [--note "…"] [--n 1]           # 要花钱
+galley anim accept <动作目录> --take 2                                                          # 不花钱
+galley anim final  <动作目录> [--formats png,webm] [--godot] [--name 名字]                       # 不花钱
+```
+
+- **run** 做到审阅为止：生成视频（或用 `--clip` 给的现成视频）→ 初检 → 抠图、对位、后期、剪辑 → 接触表和预览动图，看图质检（`--no-qc` 关掉）。输出里有动作目录（默认 `outputs/anim/<角色>/<动作>/`）、每段视频的得分和问题、这次的花费。选项存在动作目录的 `cli.json`，之后几条命令沿用。
+- **recut** 只改剪辑、后期、对位、抠图的参数，没改的步骤直接沿用，几秒就完。
+- **retake** 带修正语句（`--fix`，id 见 run 输出里每条问题后面的"修正语句"）和意见（`--note`）重新扩写、生成新的一段；旧的几段还在，自动用分最高的。
+- **accept** 指定用第几段往下做（从 1 数）。
+- **final** 导出动画包，解码核对一遍；`--godot` 另出 Godot 4 的 SpriteFrames。
+
+用法和每个选项的意思见 [动画指南](animation.md)。
+
 ## 批量
 
 一次出一整套：逐项出候选图 → 自动质检 → 不合格自动重出 → 拼成一张编号总览图 → 等你挑选 → 定稿。适合图标这类数量多、要求相对统一的素材；角色、主视觉这类关键素材建议在编辑器里一张一张做。
@@ -59,5 +78,7 @@ galley batch resume <批次目录> --budget 5            # 中断或超预算后
 ```
 
 清单里可以设 `candidates`（每项出几张候选）、`qc_threshold`（及格线，默认 7）、`budget`（预算上限，美元；超过后暂停）。成品在批次目录的 `final/` 下。
+
+**动画的批量**：清单写 `kind: anim`（见 `examples/batch/anim_smoke.yaml`），一次做完一个角色的几个动作。初检没过时自动带修正语句重拍（最多 `max_retakes` 轮），做完后停下来等你给每个动作接受一段：`galley batch select <批次目录> --item idle=1 --item attack=2`（或按总览图上的编号）。接受后导出每个动作的动画包、核对各动作的大小和脚底线，并合成一份 Godot SpriteFrames（`final/godot/`）。`rerun <动作>` 给这个动作再多拍一段。
 
 [← 回到 README](../../README.md)

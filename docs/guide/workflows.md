@@ -1,9 +1,9 @@
 # 工作流
 
-Galley 自带 8 个工作流。文件在 `workflows/`，装好后出现在 ComfyUI 左侧"工作流"的 `Galley/` 文件夹里。
+Galley 自带 13 个工作流，按领域分在 `workflows/image/`、`workflows/sound/`、`workflows/anim/` 下，装好后出现在 ComfyUI 左侧"工作流"的 `Galley/` 文件夹里。
 
 - **在编辑器里用**：打开后先"另存为"自己的工作流再改。`Galley/` 直接指向本机生成的模板，原地保存会覆盖模板（覆盖了运行 `uv run galley comfy export-editor` 恢复）。
-- **在命令行里用**：`galley run workflows/<名字>.json --set <节点>.<参数>=<值>`。节点名就是下面每个流程图里括号中的词，也是编辑器里节点标题"·"后面的那个词。
+- **在命令行里用**：`galley run workflows/<领域>/<名字>.json --set <节点>.<参数>=<值>`（动画的工作流在命令行里改用 `galley anim`，见下文）。节点名就是下面每个流程图里括号中的词，也是编辑器里节点标题"·"后面的那个词。
 
 | 想做的事 | 用哪个 |
 |---|---|
@@ -13,10 +13,15 @@ Galley 自带 8 个工作流。文件在 `workflows/`，装好后出现在 Comfy
 | 还没定画风，先看几种可能 | [`style_samples`](#style_samples定画风的样张) |
 | 能平铺的地面、墙面贴图 | [`seamless_texture`](#seamless_texture无缝贴图) |
 | 图上要有字或精确的图案 | [`compose_template`](#compose_template模板合成) |
-| 特效、走路这类短动画 | [`sprite_sheet`](#sprite_sheet序列帧) |
+| 命中、炸开这类一闪而过的特效 | [`sprite_sheet`](#sprite_sheet序列帧) |
 | 短音效 | [`sound_effect`](#sound_effect短音效) |
+| 定稿的角色做成待机、走、跑 | [`loop_action`](#动画五个工作流) |
+| 定稿的角色做成攻击、受击、倒地 | [`oneshot_action`](#动画五个工作流) |
+| 手上已有视频，做成动画 | [`clip_to_anim`](#动画五个工作流) |
+| 动画只改剪辑、后期 | [`recut`](#动画五个工作流) |
+| 同一个角色的几个动作放在一起比 | [`cast_check`](#动画五个工作流) |
 
-除了 `compose_template` 和 `sound_effect`，其余工作流默认用示例风格卡 `examples/image/style_cards/sanguo_chibi.yaml`，做自己的项目时换成自己的。
+出图的工作流（除了 `compose_template`）和动画的工作流默认用示例风格卡 `examples/image/style_cards/sanguo_chibi.yaml`，做自己的项目时换成自己的。
 
 ## text_to_asset_qc：带质检的出图（推荐）
 
@@ -128,7 +133,7 @@ galley run workflows/image/compose_template.json --set 'art.image=@upload{<图>}
 参考图(ref) ───┼▶ 提示词扩写(expand) ▶ 云端生图(gen) ▶ 质检结果(qc) ▶ 去背景(bg) ▶ 序列帧(sheet) ▶ 保存资产(save)
 ```
 
-**用来做什么**：命中、炸开这类一闪而过的特效，和走路、死亡这类短动作。模型一次出一张排好几帧的图，费用和出一张图一样；「序列帧」节点在本机切帧、对齐、拼成动图播给你看，并检查有没有少帧、有没有画过格子的边界。
+**用来做什么**：命中、炸开这类一闪而过的特效。走路、死亡这类角色动作也能画，但每帧是模型单独想象的姿势，人物、兵器会每帧略有不同、节奏也不准；角色动作建议用[动画](#动画五个工作流)。模型一次出一张排好几帧的图，费用和出一张图一样；「序列帧」节点在本机切帧、对齐、拼成动图播给你看，并检查有没有少帧、有没有画过格子的边界。
 
 **和普通出图的区别**：
 
@@ -158,5 +163,27 @@ galley run workflows/image/sprite_sheet.json --item hit_arrow
 **默认设置**：清单 `examples/sound/briefs.yaml`，风格卡 `examples/sound/style_card.yaml`，响度 −16，峰值不超过 −1 dB，存到 `galley/sfx/`。
 
 **用之前要准备**：不用另开账号，用出图那家中转站的密钥；配置里要有 `sound_models`、`sound` 模型组和单价，还要装 ffmpeg。经中转站生成的音效商用授权目前没有核实。准备步骤、每个参数、费用和授权见 [音效指南](sound.md)。
+
+## 动画：五个工作流
+
+```
+载入原画(master) ▶ 动作设定(action) ▶ 动作扩写(expand) ▶ 准备视频输入(prepare) ▶ 图生视频(video)
+  ▶ 视频初检(gates) ▶ 抠图(matte) ▶ 对位(register) ▶ 后期(finish) ▶ 剪辑(cut) ▶ 审阅(review) ▶ 导出(export)
+风格卡(style) ──▶ 动作扩写、审阅
+```
+
+**用来做什么**：把定稿的角色图做成游戏动作。图生视频拍一段几秒的视频，本机抠图、对位、剪辑、做后期，导出 PNG 图集、WebM、`animation.json`，需要时再出 Godot 的 SpriteFrames。
+
+| 工作流 | 和上面的链有什么不同 | 花钱吗 |
+|---|---|---|
+| `loop_action` | 整条链，默认选 `walk`；剪辑时挑一段首尾接得上的循环 | 扩写、视频（约 0.85 美元一段）、看图质检 |
+| `oneshot_action` | 整条链，默认选 `attack`；剪辑时按动作快慢压到设定的时长，打击点放在 `hit` 那一成 | 同上 |
+| `clip_to_anim` | 没有扩写和图生视频，换成「载入视频」(clip)，`path` 填视频文件；看图质检默认关 | 不花钱 |
+| `recut` | 没有生成视频的那一段：「载入原画」+「动作设定」找到已有的动作目录，从初检往下重做 | 不花钱 |
+| `cast_check` | 「载入原画」接四个「动作设定」（idle、walk、attack、defeat），都接到「角色档案」(cast) | 不花钱 |
+
+**默认设置**：原画 `examples/anim/masters/hj_boss_guanhai.png`，动作清单 `examples/anim/briefs.yaml`，成品高 256 像素，后期 `hd`，结果存在 ComfyUI 输出目录的 `galley_anim/<角色>/<动作>/`。
+
+**用之前要准备**：配置里要有 `video_models`、`video` 模型组和单价，还要装 ffmpeg。审阅面板上的按钮、每个节点的参数、命令行和批量的用法，见 [动画指南](animation.md)。
 
 [← 回到 README](../../README.md)
