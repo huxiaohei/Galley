@@ -34,7 +34,6 @@ from galley.prompting.briefs import load_briefs
 
 EXPAND, QC, SAVE = "expand", "qc", "save"
 SHEET, GEN, PROC = "sheet", "gen", "proc"
-SHEET_KEYS = ("cols", "rows", "anchor", "fps", "loop")
 FIX_LEVELS = ("high", "medium", "low", "跟随配置")
 FIDELITY_LEVELS = ("high", "low", "跟随配置")
 
@@ -102,14 +101,14 @@ def apply_sheet(wf: dict[str, Any], spec: sprite.SheetSpec) -> None:
         raise InputError("preset_node_missing", (
             "这一项是序列帧，但预设工作流里没有 sheet 节点（序列帧）。序列帧的预设要由 sprite_sheet 生成"),
             {"available": list(wf)})
-    wf[SHEET]["inputs"].update({k: getattr(spec, k) for k in SHEET_KEYS})
+    wf[SHEET]["inputs"].update(sprite.sheet_inputs(spec))
 
 
 def _sheet_from_record(wf: dict[str, Any], record: dict[str, Any]) -> None:
     """修图、补质检时预设里存的切法可能是别的项的：按这张图自己记录里的切法来。"""
     spec = sprite.spec_from_record(record)
     if spec is not None and SHEET in wf:
-        wf[SHEET]["inputs"].update({k: getattr(spec, k) for k in SHEET_KEYS})
+        wf[SHEET]["inputs"].update(sprite.sheet_inputs(spec))
         if GEN in wf and "size" in wf[GEN]["inputs"] and isinstance(record.get("size"), str):
             wf[GEN]["inputs"]["size"] = record["size"]  # 整张重出时画布和原来那张一样
 

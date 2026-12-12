@@ -123,8 +123,11 @@ def test_preview_timing(tmp_path: Path) -> None:
     grow = [(45, 45, 55, 55), (20, 30, 80, 70), (40, 10, 60, 30), (10, 10, 20, 20)]
     frames = sprite.slice_sheet(make_sheet(grow, 2, 2), sprite.make_spec(cols=2, rows=2)).frames
     once, loop = tmp_path / "once.gif", tmp_path / "loop.gif"
-    sprite.save_preview(frames, once, fps=20, loop=False)
-    sprite.save_preview(frames, loop, fps=20, loop=True)
+    step = sprite.frame_durations(sprite.make_spec(cols=2, rows=2, fps=20))
+    sprite.save_preview(frames, once, durations=step, loop=False)
+    sprite.save_preview(frames, loop, durations=step, loop=True)
+    custom = tmp_path / "custom.gif"
+    sprite.save_preview(frames, custom, durations=[40, 113, 60, 30], loop=True)
 
     def durations(path: Path) -> list[int]:
         out: list[int] = []
@@ -136,6 +139,25 @@ def test_preview_timing(tmp_path: Path) -> None:
 
     assert durations(loop) == [50, 50, 50, 50]
     assert durations(once) == [50, 50, 50, 550]  # 不循环：最后一帧多停半秒
+    assert durations(custom) == [40, 110, 60, 30]  # 每帧单独的时长，取到十毫秒
+
+
+def test_durations_and_peak_go_into_the_frame_info(tmp_path: Path) -> None:
+    spec = sprite.make_spec(cols=2, rows=2, durations=sprite.parse_durations("40， 120,60 50"), peak=2)
+    assert spec.durations == [40, 120, 60, 50] and sprite.durations_text(spec) == "40,120,60,50"
+    assert sprite.sheet_inputs(spec)["durations"] == "40,120,60,50"
+    assert sprite.frame_durations(sprite.make_spec(cols=2, rows=2, fps=12)) == [80] * 4
+    for bad in ({"durations": [40, 40]}, {"durations": [5, 40, 40, 40]}, {"peak": 5}):
+        with pytest.raises(InputError):
+            sprite.make_spec(cols=2, rows=2, **bad)
+    with pytest.raises(InputError):
+        sprite.parse_durations("40,快")
+    grow = [(45, 45, 55, 55), (20, 30, 80, 70), (40, 10, 60, 30), (10, 10, 20, 20)]
+    png = tmp_path / "hit.png"
+    make_sheet(grow, 2, 2).save(png)
+    sprite.export_final(png, spec)
+    info = json.loads((tmp_path / "hit.frames.json").read_text(encoding="utf-8"))
+    assert info["durations_ms"] == [40, 120, 60, 50] and info["peak"] == 2
 
 
 def test_export_final(tmp_path: Path) -> None:

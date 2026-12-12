@@ -61,6 +61,8 @@ class BriefItem(BaseModel):
     fps: int = sprite.DEFAULT_FPS
     same_as_ref: bool = False
     frames: list[str] | None = None
+    durations: list[int] | None = None  # 每帧的时长（毫秒），条数等于格数；不写按 fps
+    peak: int | None = None  # 最强的是第几帧（从 1 数）
     # 只有音效的项才写：要多长（秒）
     duration: float | None = None
 
@@ -72,7 +74,8 @@ class BriefItem(BaseModel):
         """这一项是序列帧时，它怎么切、怎么播；不是就返回 None。"""
         if not self.is_sheet:
             return None
-        return sprite.make_spec(cols=self.cols, rows=self.rows, anchor=self.anchor, loop=self.loop, fps=self.fps)
+        return sprite.make_spec(cols=self.cols, rows=self.rows, anchor=self.anchor, loop=self.loop, fps=self.fps,
+                                durations=self.durations or [], peak=self.peak or 0)
 
     def canvas(self) -> str | None:
         """序列帧出图用的画布（宽x高），按排法自动定。"""

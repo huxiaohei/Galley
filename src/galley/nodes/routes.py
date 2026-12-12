@@ -15,6 +15,7 @@ from typing import Any
 from galley.core.errors import GalleyError, InputError
 from galley.core.paths import resolve_repo_path
 from galley.core.records import read_record
+from galley.image import sprite_sheet as sprite
 from galley.nodes.image.save_asset import copy_asset, finalize_asset
 from galley.prompting.briefs import load_briefs, parse_briefs
 from galley.prompting.style import load_style_card
@@ -59,8 +60,7 @@ def briefs_items(path: str = "", text: str = "") -> dict[str, Any]:
         row: dict[str, Any] = {"id": i.id, "brief": briefs.full_brief(i), "asset_type": briefs.asset_type_of(i)}
         spec = i.sheet()
         if spec is not None:  # 序列帧的项：页面脚本据此填「序列帧」节点和出图的画布
-            row["sheet"] = {"cols": spec.cols, "rows": spec.rows, "anchor": spec.anchor, "fps": spec.fps,
-                            "loop": spec.loop, "size": i.canvas()}
+            row["sheet"] = {**sprite.sheet_inputs(spec), "size": i.canvas()}
         if i.duration is not None:  # 音效的项：页面脚本据此填「出音效」节点的时长
             row["duration"] = i.duration
         items.append(row)

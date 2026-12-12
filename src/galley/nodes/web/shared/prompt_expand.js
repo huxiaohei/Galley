@@ -17,7 +17,7 @@ const SOUND_SAVE_CLASS = "GalleySaveSound";
 const SOUND_GEN_CLASS = "GalleySoundGenerate";
 const SHEET_CLASS = "GalleySpriteSheet";
 const GEN_CLASS = "GalleyCloudGenerate";
-const SHEET_KEYS = ["cols", "rows", "anchor", "fps", "loop"];
+const SHEET_KEYS = ["cols", "rows", "anchor", "fps", "loop", "durations", "peak"];
 // 要和 Python 端 prompt_expand.py 的 DROPPED_PREFIX 一致
 const DROPPED_PREFIX = "拖入:";
 

@@ -148,7 +148,9 @@
         "qc",
         2
       ],
-      "background": "#808080"
+      "background": "#808080",
+      "durations": "",
+      "peak": 0
     },
     "_meta": {
       "title": "序列帧"

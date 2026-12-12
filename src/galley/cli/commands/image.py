@@ -198,6 +198,9 @@ def slice_(
     fps: int | None = typer.Option(None, "--fps", help="预览和导出用的帧率"),
     loop: bool | None = typer.Option(None, "--loop/--once", help="是不是循环动作"),
     background: str | None = typer.Option(None, "--bg", help="预览动图的底色，如 #6a994e"),
+    durations: str | None = typer.Option(None, "--durations",
+                                         help="每帧的时长（毫秒），逗号隔开，个数等于格数；写空字符串改回按帧率"),
+    peak: int | None = typer.Option(None, "--peak", help="最强的是第几帧（从 1 数），0 表示不标"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """重新切帧：把一张序列图按格子切开、对齐、检查，在旁边写对齐后的整图和预览动图。本机处理，不调模型、不花钱。"""
@@ -209,7 +212,9 @@ def slice_(
         record = records.read_record(png) if has_record else {}
         kept = record.get("sheet")
         old: dict[str, Any] = kept if isinstance(kept, dict) else {}
-        given = {"cols": cols, "rows": rows, "anchor": anchor, "fps": fps, "loop": loop, "background": background}
+        given: dict[str, Any] = {
+            "cols": cols, "rows": rows, "anchor": anchor, "fps": fps, "loop": loop, "background": background,
+            "durations": None if durations is None else sprite.parse_durations(durations), "peak": peak}
         values = {**{k: old[k] for k in given if k in old}, **{k: v for k, v in given.items() if v is not None}}
         if "cols" not in values or "rows" not in values:
             raise InputError("no_sheet_layout", (

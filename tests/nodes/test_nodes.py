@@ -1160,7 +1160,7 @@ def test_sprite_sheet_node(temp_dir: pathlib.Path) -> None:
     out_image, out_mask, meta, report = res["result"]
     assert out_image is image and out_mask is mask
     assert meta == {"brief": "走路", "sheet": {"cols": 3, "rows": 2, "anchor": "bottom", "loop": True, "fps": 10,
-                                               "background": "#6a994e"}}
+                                               "background": "#6a994e", "durations": [], "peak": 0}}
     assert report.startswith("6 帧，每帧 36×66") and "脚底" in report
     (shown,) = res["ui"]["images"]
     assert shown["type"] == "temp" and (temp_dir / shown["subfolder"] / shown["filename"]).is_file()
@@ -1208,8 +1208,9 @@ def test_qc_review_sheet_standard(monkeypatch: pytest.MonkeyPatch, temp_dir: pat
 def test_briefs_route_reports_sheet() -> None:
     from galley.nodes import routes
     hit, walk = routes.briefs_items(path="@repo/examples/image/briefs/sprite_demo.yaml")["items"]
-    assert hit["asset_type"] == "sprite_sheet" and "共 6 个同样大的格子" in hit["brief"]
-    assert hit["sheet"] == {"cols": 3, "rows": 2, "anchor": "center", "fps": 20, "loop": False, "size": "1536x1024"}
+    assert hit["asset_type"] == "sprite_sheet" and "共 8 个同样大的格子" in hit["brief"]
+    assert hit["sheet"] == {"cols": 4, "rows": 2, "anchor": "center", "fps": 20, "loop": False,
+                            "durations": "40,110,60,50,50,40,40,30", "peak": 2, "size": "1536x1024"}
     assert walk["sheet"]["anchor"] == "bottom" and "参考图里的同一个人物" in walk["brief"]
 
 

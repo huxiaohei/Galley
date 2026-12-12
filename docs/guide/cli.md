@@ -14,7 +14,7 @@
 | 无缝贴图 | `galley run workflows/image/seamless_texture.json --set expand.brief=<描述>` |
 | 模板合成 | `galley run workflows/image/compose_template.json --set 'art.image=@upload{<图>}' --set 'compose.vars_json={"name":"萬"}'` |
 | 序列帧 | `galley run workflows/image/sprite_sheet.json --item hit_arrow`（清单默认是示例那份，换清单加 `--set expand.briefs_path=<清单.yaml>`）；单位的动作加 `--set ref.paths=<定稿图>` |
-| 重新切帧、出预览动图 | `galley slice <序列图.png> [--cols 3 --rows 2 --anchor bottom --fps 12 --loop --bg '#6a994e']`：本机处理、不花钱 |
+| 重新切帧、出预览动图 | `galley slice <序列图.png> [--cols 4 --rows 2 --anchor bottom --fps 12 --loop --bg '#6a994e' --durations 40,110,60,50,50,40,40,30 --peak 2]`：本机处理、不花钱 |
 | 按项目预设出一张 | `galley run --preset <预设.json> --item <id>`，修图和定稿见下文 |
 | 给项目生成预设 | `galley comfy export-editor --only <工作流名> --out <项目>/<预设>.json --set <节点>.<参数>=<值>`：把某个工作流改几个输入后转成编辑器格式，直接存进项目 |
 | 只看参数，不出图 | 在 `galley run` 后面加 `--dry-run`（不提交、不花钱；用 `--preset` 时要读 ComfyUI 的节点定义） |

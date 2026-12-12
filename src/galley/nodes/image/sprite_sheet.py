@@ -68,14 +68,22 @@ class GalleySpriteSheet:
                 "background": ("STRING", {"default": sprite.DEFAULT_BACKGROUND, "tooltip": (
                     "预览动图的底色，写成 #808080 这样的颜色值，默认中性灰。"
                     "换成游戏里实际的底色（比如草地的绿色）更容易看出效果。只影响预览，不影响保存的图。")}),
+                "durations": ("STRING", {"default": "", "tooltip": (
+                    "每帧单独播多久（毫秒），用逗号隔开，个数和格数一样，例如 40,110,60,50,50,40,40,40。"
+                    "空着就是每帧一样长（按 fps）。特效让最亮的那帧停久一点、尾巴快一点，会更有力。"
+                    "从描述清单选了写了 durations 的项时会自动填。")}),
+                "peak": ("INT", {"default": 0, "min": 0, "max": 256, "tooltip": (
+                    "最强的是第几帧（从 1 数），0 表示不标。定稿时写进帧信息，游戏据此对齐命中、震屏的时机。")}),
             },
         }
 
     @galley_errors
     def run(self, image: torch.Tensor, cols: int = 3, rows: int = 2, anchor: str = "center",
             fps: int = sprite.DEFAULT_FPS, loop: bool = False, mask: torch.Tensor | None = None,
-            meta: dict[str, Any] | None = None, background: str = sprite.DEFAULT_BACKGROUND) -> dict[str, Any]:
-        spec = sprite.make_spec(cols=cols, rows=rows, anchor=anchor, fps=fps, loop=loop, background=background)
+            meta: dict[str, Any] | None = None, background: str = sprite.DEFAULT_BACKGROUND,
+            durations: str = "", peak: int = 0) -> dict[str, Any]:
+        spec = sprite.make_spec(cols=cols, rows=rows, anchor=anchor, fps=fps, loop=loop, background=background,
+                                durations=sprite.parse_durations(durations), peak=peak)
         folder = _temp_dir()
         folder.mkdir(parents=True, exist_ok=True)
         shown: list[dict[str, str]] = []
@@ -87,8 +95,8 @@ class GalleySpriteSheet:
             sliced = sprite.slice_sheet(rgba, spec)
             issues = sprite.check_frames(rgba, spec)
             name = f"{uuid.uuid4().hex[:12]}.gif"
-            sprite.save_preview(sliced.frames, folder / name, fps=spec.fps, loop=spec.loop,
-                                background=spec.background)
+            sprite.save_preview(sliced.frames, folder / name, durations=sprite.frame_durations(spec),
+                                loop=spec.loop, background=spec.background)
             shown.append({"filename": name, "subfolder": PREVIEW_SUBFOLDER, "type": "temp"})
             checks.append({"ok": sprite.passed(issues), "frame_size": list(sliced.size), "issues": issues})
             head = f"第 {index} 张：" if len(pils) > 1 else ""

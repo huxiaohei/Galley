@@ -13,12 +13,12 @@ import json
 import statistics
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import numpy as np
 import numpy.typing as npt
 from PIL import Image, ImageColor
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from galley.core.errors import InputError
 
@@ -32,6 +32,7 @@ MIN_TOUCH = 3  # 相邻两格在分界线上连着的像素不少于这么多，
 DEFAULT_FPS = 12
 DEFAULT_BACKGROUND = "#808080"
 HOLD_MS = 500  # 不循环的动作，预览时在最后一帧多停这么久再重放
+MIN_FRAME_MS, MAX_FRAME_MS = 10, 5000
 ALIGNED_SUFFIX = ".aligned.png"  # 候选图旁边：对齐后的整张图
 PREVIEW_SUFFIX = ".preview.gif"  # 候选图旁边：预览动图
 FRAMES_SUFFIX = ".frames.png"  # 定稿旁边：对齐后的整张图
@@ -65,10 +66,53 @@ class SheetSpec(BaseModel):
     loop: bool = False
     fps: int = Field(default=DEFAULT_FPS, ge=1, le=60)
     background: str = DEFAULT_BACKGROUND
+    # 每帧单独的时长（毫秒），条数等于格数；空 = 每帧一样长（按 fps）。特效的最亮那帧停久一点、尾巴快一点更有力
+    durations: list[int] = Field(default_factory=list)
+    # 最强的是第几帧（从 1 数，0 = 不标）。写进定稿的帧信息，游戏据此对齐命中、震屏的时机
+    peak: int = Field(default=0, ge=0)
 
     @property
     def count(self) -> int:
         return self.cols * self.rows
+
+    @model_validator(mode="after")
+    def _check_timing(self) -> Self:
+        if self.durations and len(self.durations) != self.count:
+            raise ValueError(f"durations 写了 {len(self.durations)} 个，应该和格数 {self.count} 一样多")
+        if any(not MIN_FRAME_MS <= d <= MAX_FRAME_MS for d in self.durations):
+            raise ValueError(f"durations 每帧要在 {MIN_FRAME_MS} 到 {MAX_FRAME_MS} 毫秒之间")
+        if self.peak > self.count:
+            raise ValueError(f"peak 是第几帧，不能超过格数 {self.count}")
+        return self
+
+
+def frame_step(fps: int) -> int:
+    """按 fps 每帧多少毫秒（取到十毫秒，GIF 的时间只能精确到百分之一秒）。"""
+    return max(20, round(1000 / fps / 10) * 10)
+
+
+def frame_durations(spec: SheetSpec) -> list[int]:
+    """每帧播多久（毫秒）：写了 durations 就用它，没写按 fps 每帧一样长。"""
+    return list(spec.durations) if spec.durations else [frame_step(spec.fps)] * spec.count
+
+
+def parse_durations(text: str) -> list[int]:
+    """节点和命令行里写的"40,110,60"→ [40, 110, 60]；空白 = 不单独设。"""
+    parts = [p for p in text.replace("，", ",").replace(" ", ",").split(",") if p.strip()]
+    try:
+        return [int(p) for p in parts]
+    except ValueError as e:
+        raise InputError("bad_sheet", f"每帧时长要写成用逗号隔开的毫秒数，例如 40,110,60：{text!r}") from e
+
+
+def durations_text(spec: SheetSpec) -> str:
+    return ",".join(map(str, spec.durations))
+
+
+def sheet_inputs(spec: SheetSpec) -> dict[str, Any]:
+    """「序列帧」节点上对应的控件值（durations 在节点上是一行文字）。"""
+    return {"cols": spec.cols, "rows": spec.rows, "anchor": spec.anchor, "fps": spec.fps, "loop": spec.loop,
+            "durations": durations_text(spec), "peak": spec.peak}
 
 
 def make_spec(**values: Any) -> SheetSpec:
@@ -79,7 +123,8 @@ def make_spec(**values: Any) -> SheetSpec:
         first = e.errors()[0]
         raise InputError("bad_sheet", (
             f"序列帧的参数不对（{'.'.join(str(p) for p in first['loc'])}: {first['msg']}）。"
-            f"cols、rows 是 1 到 16 的整数，anchor 只能是 {' / '.join(ANCHORS)}，fps 是 1 到 60")) from e
+            f"cols、rows 是 1 到 16 的整数，anchor 只能是 {' / '.join(ANCHORS)}，fps 是 1 到 60，"
+            "durations 的条数等于格数，peak 不超过格数")) from e
     parse_color(spec.background)
     return spec
 
@@ -268,21 +313,21 @@ def pack(frames: list[Image.Image], cols: int) -> Image.Image:
     return sheet
 
 
-def save_preview(frames: list[Image.Image], path: Path, *, fps: int, loop: bool,
+def save_preview(frames: list[Image.Image], path: Path, *, durations: list[int], loop: bool,
                  background: str = DEFAULT_BACKGROUND) -> None:
-    """把帧拼成一张动图（GIF），铺在纯色底上按 fps 播；不循环的动作在最后一帧多停半秒再重放。"""
+    """把帧拼成一张动图（GIF），铺在纯色底上按每帧的时长（毫秒）播；不循环的动作在最后一帧多停半秒再重放。"""
     color = parse_color(background)
     flat: list[Image.Image] = []
     for frame in frames:
         base = Image.new("RGBA", frame.size, (*color, 255))
         base.alpha_composite(frame.convert("RGBA"))
         flat.append(base.convert("RGB"))
-    step = max(20, round(1000 / fps / 10) * 10)  # GIF 的时间只能精确到百分之一秒
-    durations = [step] * len(flat)
+    # GIF 的时间只能精确到百分之一秒
+    shown = [max(20, round(d / 10) * 10) for d in durations]
     if not loop:
-        durations[-1] += HOLD_MS
+        shown[-1] += HOLD_MS
     # 相邻两帧一模一样时 Pillow 会把它们合并成一帧，时间加在一起，播出来的效果不变
-    flat[0].save(path, format="GIF", save_all=True, append_images=flat[1:], duration=durations, loop=0,
+    flat[0].save(path, format="GIF", save_all=True, append_images=flat[1:], duration=shown, loop=0,
                  disposal=1, optimize=False)
 
 
@@ -301,7 +346,8 @@ def frame_info(spec: SheetSpec, sliced: Sliced, *, cols: int, image: str) -> dic
     n = len(sliced.frames)
     return {"image": image, "frames": n, "frame_width": sliced.size[0], "frame_height": sliced.size[1],
             "cols": cols, "rows": -(-n // cols), "anchor": spec.anchor,
-            "anchor_point": list(sliced.anchor_point), "fps": spec.fps, "loop": spec.loop}
+            "anchor_point": list(sliced.anchor_point), "fps": spec.fps, "loop": spec.loop,
+            "durations_ms": frame_durations(spec), "peak": spec.peak or None}
 
 
 def process(png: Path, spec: SheetSpec) -> dict[str, Any]:
@@ -316,7 +362,7 @@ def process(png: Path, spec: SheetSpec) -> dict[str, Any]:
     issues = check_frames(img, spec)
     aligned, preview = sidecar(png, ALIGNED_SUFFIX), sidecar(png, PREVIEW_SUFFIX)
     pack(sliced.frames, spec.cols).save(aligned, format="PNG")
-    save_preview(sliced.frames, preview, fps=spec.fps, loop=spec.loop, background=spec.background)
+    save_preview(sliced.frames, preview, durations=frame_durations(spec), loop=spec.loop, background=spec.background)
     return {**spec.model_dump(), "frames": spec.count, "frame_size": list(sliced.size),
             "anchor_point": list(sliced.anchor_point), "ok": passed(issues), "checks": issues,
             "aligned": aligned.name, "preview": preview.name}
