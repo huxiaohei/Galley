@@ -5,11 +5,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from galley import audio as audio_lib  # run() 的参数叫 audio（ComfyUI 按输入名传参），模块换个名字
-from galley import sound
-from galley.audio import ProcessParams, QCLimits
 from galley.core import records
 from galley.core.errors import InputError
+from galley.sound import candidates, dsp
+from galley.sound.dsp import ProcessParams, QCLimits
 
 from ..common import CATEGORY, META_OUT, ga_errors
 from ..tensors import audio_to_np, np_to_audio
@@ -21,16 +20,16 @@ _PER_FILE = ("file", "source", "preview", "saved_at", "credits", "copied_from", 
              "fix", "from")
 
 
-def _redo_source(path: str) -> tuple[audio_lib.Audio, dict[str, Any]]:
+def _redo_source(path: str) -> tuple[dsp.Audio, dict[str, Any]]:
     """「按处理参数重做这条」：从那条候选的原始声音和记录出发。"""
     wav = records.checked_asset(Path(path.strip()), (".wav",))
-    src = sound.source_of(wav)
+    src = candidates.source_of(wav)
     if not src.is_file():
         raise InputError("no_source", f"找不到这条音效的原始声音 {src.name}，没法重做")
     record = records.read_record(wav)
     meta = {k: v for k, v in record.items() if k not in _PER_FILE}
     meta.update({"from": wav.name, "cost": 0.0})  # 重做只在本机算，这一条没有花钱
-    return audio_lib.read_wav(src), meta
+    return dsp.read_wav(src), meta
 
 
 class GASoundProcess:
@@ -102,15 +101,15 @@ class GASoundProcess:
             if audio is None:
                 raise InputError("no_audio", "没有接声音：请把「出音效」的 audio 接到这里")
             raw, sr = audio_to_np(audio)
-            src, base = audio_lib.resample(raw, sr, audio_lib.SR), dict(meta or {})
-        target = sound.target_of(base)
-        y, info, qc = sound.render(src, target, params, limits)
+            src, base = dsp.resample(raw, sr, dsp.SR), dict(meta or {})
+        target = candidates.target_of(base)
+        y, info, qc = candidates.render(src, target, params, limits)
         out = {**base, "process": info, "qc": qc, "qc_limits": limits.model_dump()}
         if base.get("from"):
             out["fix"] = params.model_dump()  # 编辑器里重做的：记下这次用的整组参数
-        return {"ui": {"images": [_show(audio_lib.preview(y, qc, str(base.get("item") or "")))],
+        return {"ui": {"images": [_show(dsp.preview(y, qc, str(base.get("item") or "")))],
                        "ga_sound": [{"ok": qc["ok"], "fails": qc["fails"], "metrics": qc["metrics"]}]},
-                "result": (np_to_audio(y, audio_lib.SR), np_to_audio(src, audio_lib.SR), out)}
+                "result": (np_to_audio(y, dsp.SR), np_to_audio(src, dsp.SR), out)}
 
 
 

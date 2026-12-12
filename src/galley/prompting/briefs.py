@@ -40,8 +40,8 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from galley import sprite
 from galley.core.errors import InputError
+from galley.image import sprite_sheet as sprite
 
 SHEET_ASSET_TYPE = "sprite_sheet"  # 序列帧的项没写 asset_type 时用这个
 SOUND_ASSET_TYPE = "sound_effect"  # 短音效：每项要写 duration（秒）

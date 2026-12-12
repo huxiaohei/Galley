@@ -12,7 +12,7 @@
 | qc        | 质检这张             | qc.fix = {"file": 图的完整路径, "qc": true} |
 
 音效的预设（sound_effect 生成的）节点叫 expand / gen / proc / save：run --item 另外把清单的时长填进 gen.duration；
-regen 同样经由 ComfyUI 重出。音效的 fix / qc / final 不经过 ComfyUI，在本机直接算（见 galley.sound）。
+regen 同样经由 ComfyUI 重出。音效的 fix / qc / final 不经过 ComfyUI，在本机直接算（见 galley.sound.candidates）。
 
 fix / regen 的结果存到候选图所在的文件夹，名字沿用候选图去掉编号的部分，编号由「保存资产」接着往下排。
 """
@@ -23,12 +23,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from galley import sprite
 from galley.comfy.editor import from_editor_graph, is_editor_graph
 from galley.comfy.workflow import load_workflow, resolve_repo_values
 from galley.core import records
 from galley.core.errors import InputError
 from galley.core.paths import resolve_repo_path
+from galley.image import sprite_sheet as sprite
 from galley.prompting._common import feedback_lines
 from galley.prompting.briefs import load_briefs
 

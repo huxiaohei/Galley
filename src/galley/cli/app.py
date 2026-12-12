@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 import typer
 from PIL import Image
 
-from galley import audio, sound, sprite
 from galley.cli import preset
 from galley.comfy.client import ComfyClient
 from galley.comfy.editor import to_editor_graph
@@ -29,8 +28,10 @@ from galley.core.errors import BudgetExceeded, GAError, InputError
 from galley.core.estimate import estimate_cost, unpriced
 from galley.core.ledger import Ledger
 from galley.core.paths import REPO_ROOT
+from galley.image import sprite_sheet as sprite
 from galley.image import subject
 from galley.prompting._common import feedback_lines
+from galley.sound import candidates, dsp
 
 if TYPE_CHECKING:
     from galley.batch.graph import BatchStatus
@@ -171,7 +172,7 @@ def config_check(as_json: bool = typer.Option(False, "--json", help="stdout 输�
                and str(t.params.get("output_format", "mp3")).startswith("mp3")
                for ts in settings.profiles.values() for t in ts):
             try:
-                add("ffmpeg", True, f"找到 {audio.find_ffmpeg(settings.ffmpeg)}（解码 mp3 音效用）")
+                add("ffmpeg", True, f"找到 {dsp.find_ffmpeg(settings.ffmpeg)}（解码 mp3 音效用）")
             except InputError as e:
                 add("ffmpeg", False, e.message, "brew install ffmpeg，或在 config.yaml 里写 ffmpeg: <完整路径>")
         client = ComfyClient(settings.comfy_url, timeout=10)
@@ -408,7 +409,7 @@ def _sound_row(wav: Path) -> dict[str, Any]:
     raw = record.get("qc")
     qc: dict[str, Any] = raw if isinstance(raw, dict) else {}
     return {"kind": "sound", "path": str(wav), "record": str(records.record_path(wav)),
-            "preview": str(sound.preview_of(wav)), "source": str(sound.source_of(wav)), "ok": qc.get("ok"),
+            "preview": str(candidates.preview_of(wav)), "source": str(candidates.source_of(wav)), "ok": qc.get("ok"),
             "fails": qc.get("fails") or [], "metrics": qc.get("metrics") or {}, "prompt": record.get("prompt"),
             "cost": record.get("cost")}
 
@@ -485,7 +486,7 @@ def _print_rows(rows: list[dict[str, Any]], cost: float) -> None:
 def _report_images(prompt_id: str, tag: str, pngs: list[Path], wf: dict[str, Any], as_json: bool,
                    extra: dict[str, Any] | None = None) -> None:
     cost = _spent(tag)
-    if pngs and all(sound.is_sound(p) for p in pngs):
+    if pngs and all(candidates.is_sound(p) for p in pngs):
         _report_sounds([_sound_row(p) for p in pngs], cost, as_json,
                        {"prompt_id": prompt_id, "tag": tag, **(extra or {})})
         return
@@ -647,7 +648,7 @@ def fix(
     def body() -> None:
         ops = {k: v for k, v in (("trim_start_ms", start), ("length", length), ("gain_db", gain), ("pitch", pitch),
                                  ("fade_in_ms", fade_in), ("fade_out_ms", fade_out)) if v is not None}
-        if sound.is_sound(image):
+        if candidates.is_sound(image):
             image_only = [flag for flag, v in (("--issue", issues), ("--note", notes), ("--refs", refs),
                                                 ("--edit-profile", edit_profile), ("--edit-model", edit_model),
                                                 ("--quality", quality), ("--fidelity", fidelity)) if v]
@@ -657,7 +658,7 @@ def fix(
             if dry_run:
                 _err("音效在本机修，不花钱")
                 return
-            new = sound.fix_file(image, ops)
+            new = candidates.fix_file(image, ops)
             _report_sounds([_sound_row(new)], 0.0, as_json, {"from": str(Path(image).expanduser().resolve())})
             return
         if ops:
@@ -708,9 +709,9 @@ def qc(
     """按这张图 .json 里的描述和预设的风格卡重新质检，结果写回 .json 的 qc。不出图、不改图。
     音效（.wav）在本机量指标（时长、开头空当、峰值、削波、响度），重画波形频谱图，不花钱、不用开 ComfyUI。"""
     def body() -> None:
-        if sound.is_sound(image):
+        if candidates.is_sound(image):
             wav = records.checked_asset(image, (".wav",))
-            sound.requalify(wav)
+            candidates.requalify(wav)
             _report_sounds([_sound_row(wav)], 0.0, as_json)
             return
         png, record, preset_path_, client, wf = _load_for(image, preset_path)
@@ -746,11 +747,11 @@ def final(
     音效（.wav）定稿成 <name>.wav / <name>.json，并给出能贴进游戏 audio/CREDITS.md 的一行（也写进 .json 的 credits）。
     序列图另存对齐后的整图 <name>.frames.png 和帧信息 <name>.frames.json（帧数、每帧宽高、对齐点、帧率、是否循环）。"""
     def body() -> None:
-        if sound.is_sound(image):
+        if candidates.is_sound(image):
             if split or layout != "grid":
                 raise InputError("bad_option", "--layout 和 --split 只对序列图有用")
             wav = records.checked_asset(image, (".wav",))
-            dest, backup, credits = sound.finalize(wav, name or records.base_name(wav), force=force)
+            dest, backup, credits = candidates.finalize(wav, name or records.base_name(wav), force=force)
             if as_json:
                 _emit_json({"ok": True, "path": str(dest), "record": str(records.record_path(dest)), "from": str(wav),
                             "backup": str(backup) if backup else None, "cost": 0.0, "credits": credits})
@@ -792,7 +793,7 @@ def compare(
     def body() -> None:
         wavs = [records.checked_asset(f, (".wav",)) for f in files]
         dest = (out or wavs[0].with_name(f"{records.base_name(wavs[0])}_compare.png")).expanduser()
-        sound.compare_image(wavs).save(dest, format="PNG")
+        candidates.compare_image(wavs).save(dest, format="PNG")
         if as_json:
             _emit_json({"ok": True, "path": str(dest), "files": [str(w) for w in wavs], "cost": 0.0})
         else:

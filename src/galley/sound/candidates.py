@@ -18,10 +18,10 @@ from typing import Any
 
 from PIL import Image
 
-from galley import audio
-from galley.audio import Audio, ProcessParams, QCLimits
 from galley.core import records
 from galley.core.errors import InputError
+from galley.sound import dsp
+from galley.sound.dsp import Audio, ProcessParams, QCLimits
 
 SOURCE_SUFFIX = ".src.wav"
 PREVIEW_SUFFIX = ".preview.png"
@@ -75,8 +75,8 @@ def target_of(record: dict[str, Any]) -> float | None:
 def render(src: Audio, target: float | None, params: ProcessParams,
            limits: QCLimits) -> tuple[Audio, dict[str, Any], dict[str, Any]]:
     """原始声音 → （处理后的声音，处理记录，质检结果）。"""
-    y, info = audio.process(src, target, params)
-    return y, info, audio.measure(y, target, params, limits)
+    y, info = dsp.process(src, target, params)
+    return y, info, dsp.measure(y, target, params, limits)
 
 
 def save_candidate(folder: Path, name: str, src: Audio, y: Audio, record: dict[str, Any]) -> Path:
@@ -87,9 +87,9 @@ def save_candidate(folder: Path, name: str, src: Audio, y: Audio, record: dict[s
     except OSError as e:
         raise InputError("bad_subfolder", f"无法使用这个文件夹 {folder}：{e}") from e
     wav = folder / f"{name}_{next_number(folder, name):05d}.wav"
-    audio.write_wav(source_of(wav), src)
-    audio.write_wav(wav, y)
-    audio.preview(y, record.get("qc"), wav.name).save(preview_of(wav), format="PNG")
+    dsp.write_wav(source_of(wav), src)
+    dsp.write_wav(wav, y)
+    dsp.preview(y, record.get("qc"), wav.name).save(preview_of(wav), format="PNG")
     out = {**record, "kind": "sound", "file": wav.name, "source": source_of(wav).name,
            "preview": preview_of(wav).name, "saved_at": datetime.now(UTC).isoformat()}
     records.write_record(wav, out)
@@ -114,7 +114,7 @@ def fix_file(wav: Path, ops: dict[str, float]) -> Path:
     if not src_path.is_file():
         raise InputError("no_source", f"找不到这条音效的原始声音 {src_path.name}，没法重新处理")
     params = params_of(record).model_copy(update=ops)
-    src = audio.read_wav(src_path)
+    src = dsp.read_wav(src_path)
     y, info, qc = render(src, target_of(record), params, limits_of(record))
     new = {k: v for k, v in record.items() if k not in ("file", "source", "preview", "saved_at", "credits",
                                                       "copied_from")}
@@ -126,9 +126,9 @@ def fix_file(wav: Path, ops: dict[str, float]) -> Path:
 def requalify(wav: Path) -> dict[str, Any]:
     """按现在的 wav 重新量指标、重新画预览图，结果写回记录（手动改过 wav 以后用）。返回质检结果。"""
     wav, record = _checked(wav)
-    y = audio.read_wav(wav)
-    qc = audio.measure(y, target_of(record), params_of(record), limits_of(record))
-    audio.preview(y, qc, wav.name).save(preview_of(wav), format="PNG")
+    y = dsp.read_wav(wav)
+    qc = dsp.measure(y, target_of(record), params_of(record), limits_of(record))
+    dsp.preview(y, qc, wav.name).save(preview_of(wav), format="PNG")
     record["qc"] = qc
     records.write_record(wav, record)
     return qc
@@ -169,10 +169,10 @@ def compare_image(wavs: list[Path]) -> Image.Image:
     images, names = [], []
     for given in wavs:
         p, record = _checked(given)
-        y = audio.read_wav(p)
+        y = dsp.read_wav(p)
         qc = record.get("qc") if isinstance(record.get("qc"), dict) else \
-            audio.measure(y, target_of(record), params_of(record), limits_of(record))
-        images.append(audio.preview(y, qc, p.name))
+            dsp.measure(y, target_of(record), params_of(record), limits_of(record))
+        images.append(dsp.preview(y, qc, p.name))
         fails = (qc or {}).get("fails") or []
         names.append(f"{p.name}   {'合格' if not fails else '不合格 ' + str(len(fails)) + ' 项'}")
-    return audio.compare(images, names)
+    return dsp.compare(images, names)

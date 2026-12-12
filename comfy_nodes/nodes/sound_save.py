@@ -6,17 +6,17 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from galley import audio, sound
 from galley.core.errors import InputError
+from galley.sound import candidates, dsp
 
 from ..common import CATEGORY, META_IN, ga_errors
 from ..tensors import audio_to_np
 from .save_asset import PREVIEW_SUBFOLDER, _safe_name, check_location, save_dir
 
 
-def _mono(a: dict[str, Any]) -> audio.Audio:
+def _mono(a: dict[str, Any]) -> dsp.Audio:
     x, sr = audio_to_np(a)
-    return audio.resample(x, sr, audio.SR)
+    return dsp.resample(x, sr, dsp.SR)
 
 
 class GASaveSound:
@@ -63,8 +63,8 @@ class GASaveSound:
         name = _safe_name(name).removesuffix(".wav")
         root = Path(folder_paths.get_output_directory()).resolve()
         target = save_dir(subfolder, root)
-        wav = sound.save_candidate(target, name, _mono(source), _mono(audio), dict(meta or {}))
-        preview = sound.preview_of(wav)
+        wav = candidates.save_candidate(target, name, _mono(source), _mono(audio), dict(meta or {}))
+        preview = candidates.preview_of(wav)
         if target == root or root in target.parents:
             shown = {"filename": preview.name, "subfolder": target.relative_to(root).as_posix(), "type": "output"}
         else:  # 存在输出目录以外：编辑器只能显示它自己目录下的图，复制一份到临时目录

@@ -17,10 +17,11 @@ from typing import Any
 
 import torch
 
-from galley import sound, sprite
 from galley.core.errors import InputError
 from galley.core.records import copy_with_record, read_record
+from galley.image import sprite_sheet as sprite
 from galley.image.alpha import clean_faint_alpha
+from galley.sound import candidates
 
 from ..common import CATEGORY, META_IN, ga_errors
 from ..tensors import tensors_to_pils
@@ -76,7 +77,7 @@ def _checked_source(src: str) -> tuple[Path, Path]:
     """只认「保存资产」「保存音效」存出来的文件：.png 或 .wav，旁边要有同名 .json。返回（文件，记录）。"""
     source = Path(src)
     side = source.with_suffix(".json")
-    if source.suffix.lower() not in (".png", ".wav") or source.name.lower().endswith(sound.SOURCE_SUFFIX) \
+    if source.suffix.lower() not in (".png", ".wav") or source.name.lower().endswith(candidates.SOURCE_SUFFIX) \
             or not source.is_file() or not side.is_file():
         raise InputError("bad_asset", (
             f"找不到要另存的图片或它的记录文件：{source}（图片可能已被移走或删除，请重新运行一次再另存）"))
@@ -129,7 +130,7 @@ def save_dir(subfolder: str, output_dir: str | Path) -> Path:
 def _is_candidate(f: Path) -> bool:
     """是候选本身（图或音效），而不是旁边的附带文件（记录、对齐图、动图、原始声音、波形图）。"""
     low = f.name.lower()
-    if low.endswith((sound.SOURCE_SUFFIX, sound.PREVIEW_SUFFIX)):
+    if low.endswith((candidates.SOURCE_SUFFIX, candidates.PREVIEW_SUFFIX)):
         return False
     return f.suffix.lower() == ".wav" or (f.suffix.lower() == ".png" and not sprite.is_sidecar(f))
 
@@ -172,9 +173,9 @@ def finalize_asset(src: str, subfolder: str, name: str, output_dir: str | Path,
         raise InputError("bad_asset", f"这张图已经是定稿了：{dest}")
     replaced = dest.exists()
     _copy_to(source, side, dest)
-    if sound.is_sound(dest):  # 音效：记录里写上能贴进 CREDITS.md 的那一行
-        sound.add_credits(dest)
-    spec = sprite.spec_from_record(read_record(dest)) if not sound.is_sound(dest) else None
+    if candidates.is_sound(dest):  # 音效：记录里写上能贴进 CREDITS.md 的那一行
+        candidates.add_credits(dest)
+    spec = sprite.spec_from_record(read_record(dest)) if not candidates.is_sound(dest) else None
     if spec is not None:  # 序列图：定稿旁边另存对齐后的整图和帧信息，游戏那边读了就能播
         sprite.export_final(dest, spec)
     removed = _remove_candidates(target_dir, dest.stem) if cleanup else 0

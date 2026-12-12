@@ -10,11 +10,11 @@ import pytest
 from comfy_nodes import common, nodes, routes
 from comfy_nodes.nodes.save_asset import finalize_asset
 from comfy_nodes.tensors import audio_to_np, np_to_audio
-from galley import audio
-from galley.audio import SR
 from galley.core.config import Pricing, ProviderConfig, Settings, Target
 from galley.providers.base import SoundRequest, SoundResult
-from tests.test_audio import hit
+from galley.sound import dsp
+from galley.sound.dsp import SR
+from tests.sound.test_dsp import hit
 
 
 class FakeSoundRouter:
@@ -27,7 +27,7 @@ class FakeSoundRouter:
 
     def sound(self, profile: str, req: SoundRequest, *, tag: str) -> tuple[SoundResult, Target]:
         self.calls.append(req)
-        data = audio.to_wav_bytes(hit(lead_s=0.02, body_s=req.duration))
+        data = dsp.to_wav_bytes(hit(lead_s=0.02, body_s=req.duration))
         return SoundResult(data=data, format="wav_44100", seconds=req.duration), \
             Target(provider="el", model="sfx", params={"prompt_influence": 0.6})
 

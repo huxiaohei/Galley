@@ -5,11 +5,11 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from galley import audio
 from galley.core.config import model_choices
 from galley.prompting.briefs import MAX_DURATION, MIN_DURATION
 from galley.providers.base import SoundRequest
-from galley.sound import requested_seconds
+from galley.sound import dsp
+from galley.sound.candidates import requested_seconds
 
 from .. import common
 from ..common import (
@@ -76,7 +76,7 @@ class GASoundGenerate:
         router = common.get_router()
         seconds = requested_seconds(duration)
         result, target = router.sound(profile, SoundRequest(prompt=prompt, duration=seconds), tag=tag)
-        x = audio.decode(result.data, result.format, ffmpeg=router.settings.ffmpeg)
+        x = dsp.decode(result.data, result.format, ffmpeg=router.settings.ffmpeg)
         pricing = router.settings.pricing.get(f"{target.provider}:{target.model}")
         provider_cfg = router.settings.providers.get(target.provider)
         # via：请求实际发到了哪个域名。经中转站出的和直连出的授权不一样，记录里要分得清
@@ -89,4 +89,4 @@ class GASoundGenerate:
                    generated_at=datetime.now(UTC).isoformat(),
                    license=provider_cfg.license if provider_cfg else None)
         out.pop("negative", None)
-        return (np_to_audio(x, audio.SR), out)
+        return (np_to_audio(x, dsp.SR), out)

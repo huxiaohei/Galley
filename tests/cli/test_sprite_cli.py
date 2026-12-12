@@ -10,11 +10,11 @@ import pytest
 from PIL import Image
 from typer.testing import CliRunner
 
-from galley import sprite
 from galley.cli import app as cli
 from galley.core.paths import REPO_ROOT
+from galley.image import sprite_sheet as sprite
 from tests.conftest import write_cfg
-from tests.test_sprite import WALK, make_sheet
+from tests.image.test_sprite_sheet import WALK, make_sheet
 
 runner = CliRunner()
 BRIEFS = """items:

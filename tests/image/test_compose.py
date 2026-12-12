@@ -4,9 +4,9 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from galley.compose import Layout, compose, load_layout
 from galley.core.errors import InputError
 from galley.core.paths import REPO_ROOT
+from galley.image.compose import Layout, compose, load_layout
 
 ROOT = REPO_ROOT
 # 示例字体不随仓库分发（见 examples/fonts/README.md）；没下载时跳过依赖它的测试

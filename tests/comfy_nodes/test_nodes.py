@@ -1146,7 +1146,7 @@ def test_make_seamless_node_keeps_size_and_gives_tiled_preview() -> None:
 
 # ---------------------------------------------------------------- 序列帧
 def _sheet_tensors() -> tuple[torch.Tensor, torch.Tensor]:
-    from tests.test_sprite import WALK, make_sheet
+    from tests.image.test_sprite_sheet import WALK, make_sheet
     return pil_to_tensors([make_sheet(WALK)])
 
 

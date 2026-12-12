@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from galley import sprite
 from galley.core.errors import InputError
+from galley.image import sprite_sheet as sprite
 
 RED = (200, 30, 30, 255)
 

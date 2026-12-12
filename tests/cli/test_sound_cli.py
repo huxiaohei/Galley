@@ -6,12 +6,12 @@ from typing import Any, ClassVar
 import pytest
 from typer.testing import CliRunner
 
-from galley import audio, sound
-from galley.audio import ProcessParams, QCLimits
 from galley.cli import app as cli
 from galley.core.paths import REPO_ROOT
+from galley.sound import candidates, dsp
+from galley.sound.dsp import ProcessParams, QCLimits
 from tests.conftest import write_cfg
-from tests.test_audio import hit
+from tests.sound.test_dsp import hit
 
 runner = CliRunner()
 BRIEFS = """asset_type: sound_effect
@@ -40,13 +40,13 @@ class FakeComfy:
         wf = self.submitted
         save, gen, expand = wf["save"]["inputs"], wf["gen"]["inputs"], wf["expand"]["inputs"]
         target = float(gen["duration"])
-        src = hit(lead_s=0.02, body_s=sound.requested_seconds(target))
-        y, info, qc = sound.render(src, target, ProcessParams(), QCLimits())
+        src = hit(lead_s=0.02, body_s=candidates.requested_seconds(target))
+        y, info, qc = candidates.render(src, target, ProcessParams(), QCLimits())
         record = {"item": expand["item"], "brief": expand["brief"], "duration": target, "prompt": "p",
                   "feedback": [x for x in expand["feedback"].splitlines() if x], "process": info, "qc": qc,
                   "provider": "el", "model": "sfx", "generated_at": "2026-12-10T00:00:00+00:00",
                   "license": {"name": "Terms", "url": "https://x.test"}, "cost": 0.001}
-        wav = sound.save_candidate(Path(save["subfolder"]), save["name"], src, y, record)
+        wav = candidates.save_candidate(Path(save["subfolder"]), save["name"], src, y, record)
         return {"outputs": {"save": {"images": [], "ga_files": [str(wav)]}}}
 
 
@@ -108,7 +108,7 @@ def test_regen_fix_qc_final_compare(project: Path) -> None:
     assert d["sounds"][0]["path"].endswith("hit_1_00003.wav") and d["cost"] == 0.0
     assert first.read_bytes() == before and len(FakeComfy.instances) == calls  # 不经过 ComfyUI
 
-    audio.write_wav(first, hit(lead_s=0.05, body_s=0.5))
+    dsp.write_wav(first, hit(lead_s=0.05, body_s=0.5))
     d = _run("qc", str(first))
     assert d["sounds"][0]["ok"] is False and any("空当" in f for f in d["sounds"][0]["fails"])
 
