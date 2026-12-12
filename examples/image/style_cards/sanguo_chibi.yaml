@@ -1,6 +1,6 @@
 # 风格卡示例：三国题材塔防游戏《三国守御录》的日系 Q 版画风（实际项目在用的那一份）。
-# 用法：把这个文件拖到「风格卡」节点上，或在节点的 path 里填 @repo/examples/style_cards/sanguo_chibi.yaml。
-# 配套的标准风格图在 examples/refs/，描述清单在 examples/briefs/demo.yaml。
+# 用法：把这个文件拖到「风格卡」节点上，或在节点的 path 里填 @repo/examples/image/style_cards/sanguo_chibi.yaml。
+# 配套的标准风格图在 examples/image/refs/，描述清单在 examples/image/briefs/demo.yaml。
 #
 # 写风格卡的几条经验：
 # - positive 会原样拼到提示词末尾，不会被扩写压缩，每张图都必须遵守的硬性要求写在那里。

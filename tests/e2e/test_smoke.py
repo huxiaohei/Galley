@@ -71,7 +71,7 @@ def ref_image(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def made_asset(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """链路 1：文案 → 透明底资源。后面的合成步骤复用它。"""
     out = tmp_path_factory.mktemp("t2a")
-    res = ga("run", str(REPO / "workflows/text_to_asset.json"), "--set", "expand.brief=一座圆筒形的茅草顶小粮仓",
+    res = ga("run", str(REPO / "workflows/image/text_to_asset.json"), "--set", "expand.brief=一座圆筒形的茅草顶小粮仓",
              "--set", "gen.n=1", "--out", str(out))
     assert res["ok"] and res["files"]
     _assert_asset(res["files"], transparent=True)
@@ -87,14 +87,14 @@ def test_text_to_asset(made_asset: Path) -> None:
 
 
 def test_ref_to_asset(tmp_path: Path, ref_image: Path) -> None:
-    res = ga("run", str(REPO / "workflows/ref_to_asset.json"), "--set", f"ref.paths={ref_image}",
+    res = ga("run", str(REPO / "workflows/image/ref_to_asset.json"), "--set", f"ref.paths={ref_image}",
              "--set", "expand.brief=同风格的灯笼", "--out", str(tmp_path))
     assert res["ok"]
     _assert_asset(res["files"])
 
 
 def test_batch_smoke(tmp_path: Path) -> None:
-    st = ga("batch", "start", str(REPO / "examples/manifests/smoke.yaml"), "--out", str(tmp_path))
+    st = ga("batch", "start", str(REPO / "examples/batch/smoke.yaml"), "--out", str(tmp_path))
     batch_dir = Path(st["batch_dir"])
     assert st["stage"] == "awaiting_selection", st
     assert Path(st["sheet_path"]).is_file()
@@ -122,7 +122,7 @@ def test_batch_smoke(tmp_path: Path) -> None:
 def test_compose_template(tmp_path: Path, made_asset: Path) -> None:
     # vars_json 是字符串输入：--set 按原文传入，直接写 JSON 对象文本即可
     vars_json = json.dumps({"name": "萬"}, ensure_ascii=False)
-    res = ga("run", str(REPO / "workflows/compose_template.json"), "--set", f"art.image=@upload{{{made_asset}}}",
+    res = ga("run", str(REPO / "workflows/image/compose_template.json"), "--set", f"art.image=@upload{{{made_asset}}}",
              "--set", f"compose.vars_json={vars_json}", "--out", str(tmp_path))
     assert res["ok"]
     _assert_asset(res["files"])

@@ -20,7 +20,7 @@ ga comfy export-editor --only sound_effect --out <项目>/sfx.json --set style.p
 
 **在编辑器里**：打开 `sound_effect`，节点依次是 风格卡 → 提示词扩写 → 出音效 → 本机处理 → 保存音效，另接一个「预览音频」可以直接试听。
 
-1. 「提示词扩写」的 `briefs_path` 填清单（格式见 `examples/sfx/briefs.yaml`：每条写 `id`、`brief`、`duration`），点 `item` 选一条，描述和时长都会填好。风格卡写整体的音色要求，见 `examples/sfx/style_card.yaml`。
+1. 「提示词扩写」的 `briefs_path` 填清单（格式见 `examples/sound/briefs.yaml`：每条写 `id`、`brief`、`duration`），点 `item` 选一条，描述和时长都会填好。风格卡写整体的音色要求，见 `examples/sound/style_card.yaml`。
 2. 运行。「本机处理」和「保存音效」上会显示波形加频谱的图：上半是波形（红线是 −1 dB，蓝线是清单写的时长），下半是频谱，底部是时长、开头空当、峰值、响度，不合格的项用红字写出来。
 3. **修**：在「本机处理」上改 `trim_start_ms`（截掉开头多少毫秒）、`length`（截到多少秒）、`gain_db`（音量）、`pitch`（变调），再点「保存音效」上的「按处理参数重做这条」。只在本机重算刚保存的那一条，不重新出音效、不花钱，结果存成下一个编号。
 4. **定稿**：点「保存为定稿」，存成 `<id>.wav` 和 `<id>.json`，并给出一行可以贴进游戏 `audio/CREDITS.md` 的文字（已复制到剪贴板）。

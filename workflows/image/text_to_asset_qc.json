@@ -2,7 +2,7 @@
   "style": {
     "class_type": "GalleyStyleCard",
     "inputs": {
-      "path": "@repo/examples/style_cards/sanguo_chibi.yaml"
+      "path": "@repo/examples/image/style_cards/sanguo_chibi.yaml"
     },
     "_meta": {
       "title": "风格卡"
@@ -27,6 +27,7 @@
         "style",
         0
       ],
+      "feedback": "",
       "tag": ""
     },
     "_meta": {
@@ -45,8 +46,8 @@
         1
       ],
       "size": "1024x1024",
-      "n": 4,
-      "transparent": false,
+      "n": 1,
+      "transparent": true,
       "seed": -1,
       "profile": "image",
       "refs": [
@@ -64,21 +65,76 @@
       "title": "云端生图"
     }
   },
-  "save": {
-    "class_type": "GalleySaveAsset",
+  "qc": {
+    "class_type": "GalleyQCReview",
     "inputs": {
       "image": [
         "gen",
         0
       ],
-      "subfolder": "style_samples",
-      "name": "asset",
+      "threshold": 7.0,
+      "profile": "vision",
       "mask": [
         "gen",
         1
       ],
       "meta": [
         "gen",
+        2
+      ],
+      "style": [
+        "style",
+        0
+      ],
+      "brief": "",
+      "edit_profile": "image_edit",
+      "fix": "",
+      "tag": "",
+      "refs": [
+        "ref",
+        0
+      ],
+      "fix_with_refs": true,
+      "fix_quality": "high",
+      "fix_fidelity": "high",
+      "edit_model": ""
+    },
+    "_meta": {
+      "title": "质检结果"
+    }
+  },
+  "bg": {
+    "class_type": "GalleyRemoveBackground",
+    "inputs": {
+      "image": [
+        "qc",
+        0
+      ],
+      "method": "none",
+      "mask": [
+        "qc",
+        1
+      ]
+    },
+    "_meta": {
+      "title": "去背景"
+    }
+  },
+  "save": {
+    "class_type": "GalleySaveAsset",
+    "inputs": {
+      "image": [
+        "bg",
+        0
+      ],
+      "subfolder": "ga/text_to_asset_qc",
+      "name": "asset",
+      "mask": [
+        "bg",
+        1
+      ],
+      "meta": [
+        "qc",
         2
       ],
       "clean_alpha": 0

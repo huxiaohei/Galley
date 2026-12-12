@@ -1,5 +1,5 @@
 # 音效的风格卡示例：写整体的音色要求，每条音效都按它来。
-# 用法：接到 sound_effect 工作流的「风格卡」节点（path 填 @repo/examples/sfx/style_card.yaml）。
+# 用法：接到 sound_effect 工作流的「风格卡」节点（path 填 @repo/examples/sound/style_card.yaml）。
 # 扩写时这些要求会被改写成英文的声音描述交给音效模型；"不要什么"也会改成正面说法（模型不认反向提示词）。
 name: 三国守御录 · 打击音效
 description: 古代战场的打击声，打击乐和民乐的音色优先，木、竹、皮、铁这些真实材料发出的声音；干脆、短促，起音立刻响，收尾利落。

@@ -17,7 +17,7 @@ from galley.core.paths import REPO_ROOT
 
 
 # ---------------------------------------------------------------- comfy install
-def _link_state(link: Path, target: Path, legacy: Path | None = None) -> str:
+def _link_state(link: Path, target: Path, legacy: tuple[Path, ...] = ()) -> str:
     """missing | ok | legacy（指向本仓库的旧目标，可安全改指）；指向别处或不是链接则抛 InputError。"""
     if not link.is_symlink():
         if link.exists():
@@ -26,7 +26,7 @@ def _link_state(link: Path, target: Path, legacy: Path | None = None) -> str:
         return "missing"
     if link.resolve() == target.resolve():
         return "ok"
-    if legacy is not None and link.resolve() == legacy.resolve():
+    if link.resolve(strict=False) in {p.resolve(strict=False) for p in legacy}:
         return "legacy"
     raise InputError("link_conflict", f"{link} 已是指向 {link.resolve()} 的符号链接，不会覆盖；请手动处理后重试",
                      {"path": str(link), "points_to": str(link.resolve())})
@@ -42,12 +42,14 @@ def comfy_install(
         root = (comfy_root.expanduser() if comfy_root else load_settings().comfy_root)
         if not root.is_dir():
             raise InputError("comfy_root_not_found", f"ComfyUI 根目录不存在：{root}（可用 --comfy-root 指定）")
-        editor_dir = REPO_ROOT / "workflows" / common.EDITOR_DIR
+        editor_dir = common.EDITOR_OUT
         editor_dir.mkdir(parents=True, exist_ok=True)
-        # 编辑器只能打开图格式，所以链接到 workflows/editor/；早期版本链接的是 workflows/（API 格式），自动改指
-        plan: list[tuple[Path, Path, Path | None]] = [
-            (root / "custom_nodes" / common.NODES_LINK, REPO_ROOT / "comfyui", None),
-            (root / "user" / "default" / "workflows" / common.WORKFLOWS_LINK, editor_dir, REPO_ROOT / "workflows"),
+        # 编辑器只能打开图格式，所以链接到 build/editor-workflows/；早期版本链接的是 workflows/（API 格式）
+        # 或 workflows/editor/，自动改指
+        plan: list[tuple[Path, Path, tuple[Path, ...]]] = [
+            (root / "custom_nodes" / common.NODES_LINK, REPO_ROOT / "comfyui", ()),
+            (root / "user" / "default" / "workflows" / common.WORKFLOWS_LINK, editor_dir,
+             (REPO_ROOT / "workflows", REPO_ROOT / "workflows" / common.EDITOR_DIR)),
         ]
         states = [_link_state(link, target, legacy) for link, target, legacy in plan]  # 先全部检查，再动手
         # 改名前的链接（节点包叫 game_art_nodes，侧边栏的文件夹叫 game_art / GameArt）：是指向本仓库的链接时去掉
@@ -92,17 +94,22 @@ def comfy_export_editor(
     only: str | None = typer.Option(None, "--only", help="只转这一个工作流（文件名不带 .json，如 sound_effect）"),
     sets: list[str] = typer.Option([], "--set", help=(
         "转之前先改几个输入：<节点>.<输入>=<值>，可重复。和 --only 一起用，给项目生成自己的预设")),
-    out: Path | None = typer.Option(None, "--out", help="和 --only 一起用：写到这个文件，而不是 <src>/editor/"),
+    out: Path | None = typer.Option(None, "--out", help=(
+        "和 --only 一起用：写到这个文件，而不是 build/editor-workflows/（用 --src 时是 <src>/editor/）")),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
-    """把 API 格式工作流转换成编辑器能打开的图格式，写入 <src>/editor/（需要 ComfyUI 在运行）。
+    """把 API 格式工作流转换成编辑器能打开的图格式（需要 ComfyUI 在运行）。
+
+    默认把仓库 workflows/ 下各领域的工作流写到 build/editor-workflows/ 的同名子目录；
+    用 --src 指定别处时写到 <src>/editor/。
     加 --only、--set、--out 可以直接生成一份项目的预设，例如把风格卡、清单和保存位置换成项目自己的。"""
     if (sets or out is not None) and only is None:
         raise typer.BadParameter("--set 和 --out 要和 --only 一起用：一次只给一个工作流改输入、指定位置")
 
     def body() -> None:
         src_dir = src.expanduser() if src else REPO_ROOT / "workflows"
-        files = sorted(src_dir.glob("*.json"))
+        out_dir = src_dir / common.EDITOR_DIR if src else common.EDITOR_OUT
+        files = sorted(f for f in src_dir.rglob("*.json") if not f.is_relative_to(out_dir))
         if only is not None:
             names = [f.stem for f in files]
             files = [f for f in files if f.stem == only]
@@ -113,14 +120,13 @@ def comfy_export_editor(
         if not files:
             raise InputError("workflow_not_found", f"{src_dir} 下没有 .json 工作流")
         info = common.ComfyClient(load_settings().comfy_url).object_info()
-        out_dir = src_dir / common.EDITOR_DIR
         written: list[str] = []
         for f in files:
             load_workflow(f)  # 校验是 API 格式
             raw: dict[str, Any] = json.loads(f.read_text(encoding="utf-8"))  # 保留 @repo/ 前缀，节点会自行解析
             raw = apply_sets(raw, sets)
             graph = to_editor_graph(raw, info, f.stem)
-            dest = out.expanduser() if out is not None else out_dir / f.name
+            dest = out.expanduser() if out is not None else out_dir / f.relative_to(src_dir)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(json.dumps(graph, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             written.append(str(dest))

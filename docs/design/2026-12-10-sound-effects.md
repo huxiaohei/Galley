@@ -122,7 +122,7 @@ pricing:
 - **编辑器里怎么修**：先改「本机处理」节点上的参数，再点「保存音效」上的「按处理参数重做这条」。页面脚本（`web/save_sound.js`）把最近那条候选的路径写进处理节点的 `source`，排队运行，然后马上清空 `source`。新结果存成下一个编号。整个过程不经过云端。这和「质检结果」节点「修这张」用的是同一套机制。
 - **选 item**：`/game_art/briefs` 返回的每一项多带一个 `duration`。`prompt_expand.js` 选中一项后，除了现有的填 brief、改保存的文件名，还要把时长填进「出音效」节点的 `duration`。命令行的 `preset.apply_item` 做同样的事。
 - **试听**：工作流里默认接一个 ComfyUI 自带的「预览音频」节点，接在处理后的 `audio` 上。命令行跑预设时，`prune_to("save")` 会把它去掉。
-- 新的 API 工作流是 `workflows/sound_effect.json`，节点名是 `style`、`expand`、`gen`、`proc`、`save`、`listen`。项目方在编辑器里打开它，填好清单和风格卡后另存为项目预设，比如 `art/common/workflows/sfx.json`。
+- 新的 API 工作流是 `workflows/sound/sound_effect.json`，节点名是 `style`、`expand`、`gen`、`proc`、`save`、`listen`。项目方在编辑器里打开它，填好清单和风格卡后另存为项目预设，比如 `art/common/workflows/sfx.json`。
 
 ### 清单和风格卡（放在游戏项目里）
 
@@ -161,7 +161,7 @@ pricing:
 
 ### 示例和文档
 
-- `examples/sfx/briefs.yaml`（就是要的那四条）和 `examples/sfx/style_card.yaml`。README 的"示例文件"表里列出来。
+- `examples/sound/briefs.yaml`（就是要的那四条）和 `examples/sound/style_card.yaml`。README 的"示例文件"表里列出来。
 - README 加一节"出音效"：配置、密钥、编辑器里怎么用、命令、费用、授权、响度数字怎么理解、已知限制。
 - CLAUDE.md：在节点对应表里加新节点，补上实现原理，在"想改 X 该动哪里"表里加几行，在命令表里加几条。
 - 改完要重启 ComfyUI，再运行 `ga comfy export-editor`。交付时提醒使用者这两步。

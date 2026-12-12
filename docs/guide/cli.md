@@ -6,14 +6,14 @@
 |---|---|
 | 检查配置和环境 | `ga config check` |
 | 把节点和工作流装进 ComfyUI | `ga comfy install` |
-| 描述 → 资源 | `ga run workflows/text_to_asset.json --set expand.brief=<描述>` |
-| 从描述清单里取一项 | `ga run workflows/text_to_asset.json --set expand.briefs_path=<清单.yaml> --set expand.item=<id>` |
-| 参考图 + 描述 → 资源 | `ga run workflows/ref_to_asset.json --set ref.paths=<图片路径> --set expand.brief=<描述>` |
-| 风格样张 | `ga run workflows/style_samples.json --set expand.brief=<描述>` |
+| 描述 → 资源 | `ga run workflows/image/text_to_asset.json --set expand.brief=<描述>` |
+| 从描述清单里取一项 | `ga run workflows/image/text_to_asset.json --set expand.briefs_path=<清单.yaml> --set expand.item=<id>` |
+| 参考图 + 描述 → 资源 | `ga run workflows/image/ref_to_asset.json --set ref.paths=<图片路径> --set expand.brief=<描述>` |
+| 风格样张 | `ga run workflows/image/style_samples.json --set expand.brief=<描述>` |
 | 统一一批图的主体大小 | `ga fit <文件夹或图片> [--ratio 0.7]`：本机处理、不花钱；先加 `--dry-run` 看会改哪些。改之前原图备份在同目录的 `_fit_backup/` |
-| 无缝贴图 | `ga run workflows/seamless_texture.json --set expand.brief=<描述>` |
-| 模板合成 | `ga run workflows/compose_template.json --set 'art.image=@upload{<图>}' --set 'compose.vars_json={"name":"萬"}'` |
-| 序列帧 | `ga run workflows/sprite_sheet.json --item hit_arrow`（清单默认是示例那份，换清单加 `--set expand.briefs_path=<清单.yaml>`）；单位的动作加 `--set ref.paths=<定稿图>` |
+| 无缝贴图 | `ga run workflows/image/seamless_texture.json --set expand.brief=<描述>` |
+| 模板合成 | `ga run workflows/image/compose_template.json --set 'art.image=@upload{<图>}' --set 'compose.vars_json={"name":"萬"}'` |
+| 序列帧 | `ga run workflows/image/sprite_sheet.json --item hit_arrow`（清单默认是示例那份，换清单加 `--set expand.briefs_path=<清单.yaml>`）；单位的动作加 `--set ref.paths=<定稿图>` |
 | 重新切帧、出预览动图 | `ga slice <序列图.png> [--cols 3 --rows 2 --anchor bottom --fps 12 --loop --bg '#6a994e']`：本机处理、不花钱 |
 | 按项目预设出一张 | `ga run --preset <预设.json> --item <id>`，修图和定稿见下文 |
 | 给项目生成预设 | `ga comfy export-editor --only <工作流名> --out <项目>/<预设>.json --set <节点>.<参数>=<值>`：把某个工作流改几个输入后转成编辑器格式，直接存进项目 |
@@ -51,7 +51,7 @@ ga final <候选图.png> --name archer_lv1                                   # �
 一次出一整套：逐项出候选图 → 自动质检 → 不合格自动重出 → 拼成一张编号总览图 → 等你挑选 → 定稿。适合图标这类数量多、要求相对统一的素材；角色、主视觉这类关键素材建议在编辑器里一张一张做。
 
 ```bash
-ga batch start examples/manifests/smoke.yaml     # 开始，清单格式见这个示例
+ga batch start examples/batch/smoke.yaml     # 开始，清单格式见这个示例
 ga batch status <批次目录>                        # 看进度和候选编号
 ga batch select <批次目录> 1 3 5                  # 按总览图上的编号挑图定稿
 ga batch rerun <批次目录> <项> --brief "新描述"    # 个别项不满意，换描述重出

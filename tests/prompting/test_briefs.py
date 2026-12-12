@@ -10,19 +10,19 @@ ROOT = REPO_ROOT
 
 
 def test_example_briefs_load() -> None:
-    b = load_briefs(ROOT / "examples/briefs/demo.yaml")
+    b = load_briefs(ROOT / "examples/image/briefs/demo.yaml")
     assert [i.id for i in b.items] == ["warrior", "lady", "elder", "soldier", "granary"]
     assert b.asset_type == "character" and b.prefix == ""
     assert b.find("granary").asset_type == "prop" and b.find("warrior").asset_type is None
     assert b.full_brief(b.find("warrior")).startswith("无名的年轻男性武将")
     # 示例是配套的：清单里的每一项都有对应的标准风格图
     for item in b.items:
-        assert (ROOT / "examples/refs" / f"{item.id}.png").is_file()
+        assert (ROOT / "examples/image/refs" / f"{item.id}.png").is_file()
 
 
 def test_batch_manifest_is_also_a_brief_list() -> None:
     """批量清单里也是 items: [{id, brief}]，多出来的字段忽略，可以直接当描述清单用。"""
-    b = load_briefs(ROOT / "examples/manifests/smoke.yaml")
+    b = load_briefs(ROOT / "examples/batch/smoke.yaml")
     assert [i.id for i in b.items] == ["warrior", "lady", "granary"] and b.prefix == ""
     assert b.full_brief(b.items[0]).startswith("无名的年轻男性武将")
 
@@ -93,6 +93,6 @@ def test_sheet_item_errors(text: str, hint: str) -> None:
 
 
 def test_example_sprite_briefs_load() -> None:
-    b = load_briefs(ROOT / "examples/briefs/sprite_demo.yaml")
+    b = load_briefs(ROOT / "examples/image/briefs/sprite_demo.yaml")
     assert [i.id for i in b.items] == ["hit_arrow", "soldier_walk"]
     assert all(i.sheet() is not None for i in b.items) and b.find("soldier_walk").same_as_ref

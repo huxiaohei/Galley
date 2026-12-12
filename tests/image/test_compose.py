@@ -9,9 +9,9 @@ from galley.core.paths import REPO_ROOT
 from galley.image.compose import Layout, compose, load_layout
 
 ROOT = REPO_ROOT
-# 示例字体不随仓库分发（见 examples/fonts/README.md）；没下载时跳过依赖它的测试
+# 示例字体不随仓库分发（见 examples/image/fonts/README.md）；没下载时跳过依赖它的测试
 needs_demo_font = pytest.mark.skipif(
-    not (ROOT / "examples/fonts/SourceHanSerifHK-Bold.otf").is_file(), reason="未下载示例字体")
+    not (ROOT / "examples/image/fonts/SourceHanSerifHK-Bold.otf").is_file(), reason="未下载示例字体")
 
 
 def solid(color: tuple[int, int, int, int], size: tuple[int, int] = (20, 20)) -> Image.Image:
@@ -112,15 +112,15 @@ def test_cover_fills_box(tmp_path: Path) -> None:
 
 @needs_demo_font
 def test_output_is_rgba_with_transparent_outside(tmp_path: Path) -> None:
-    lay = load_layout(ROOT / "examples/layouts/demo_tile.yaml")
-    out = compose(lay, {"art": solid((0, 0, 255, 255))}, {"name": "A"}, ROOT / "examples/layouts")
+    lay = load_layout(ROOT / "examples/image/layouts/demo_tile.yaml")
+    out = compose(lay, {"art": solid((0, 0, 255, 255))}, {"name": "A"}, ROOT / "examples/image/layouts")
     assert out.mode == "RGBA"
     assert _px(out, (0, 0))[3] == 0
 
 
 @needs_demo_font
 def test_demo_layout_loads_and_renders() -> None:
-    base = ROOT / "examples/layouts"
+    base = ROOT / "examples/image/layouts"
     lay = load_layout(base / "demo_tile.yaml")
     assert lay.size == (400, 560)
     out = compose(lay, {"art": solid((200, 0, 0, 255), (50, 80))}, {"name": "一二"}, base)
@@ -133,7 +133,7 @@ def test_demo_layout_renders_cjk_with_bundled_font() -> None:
     # 示例牌面用仓库内的思源宋体（香港字形），"萬"必须真正画出字形，而不是空心方框
     from PIL import ImageFont
 
-    base = ROOT / "examples/layouts"
+    base = ROOT / "examples/image/layouts"
     lay = load_layout(base / "demo_tile.yaml")
     text_layer = next(layer for layer in lay.layers if layer.type == "text")
     font_path = base / text_layer.font
@@ -155,4 +155,4 @@ def test_missing_font_error_points_to_readme(tmp_path: Path) -> None:
               "color": "#000000", "box": [0, 0, 10, 10]}])
     with pytest.raises(InputError) as e:
         compose(lay, {}, {}, tmp_path)
-    assert e.value.code == "font_not_found" and "examples/fonts/README.md" in e.value.message
+    assert e.value.code == "font_not_found" and "examples/image/fonts/README.md" in e.value.message

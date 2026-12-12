@@ -2,7 +2,7 @@
   "style": {
     "class_type": "GalleyStyleCard",
     "inputs": {
-      "path": "@repo/examples/sfx/style_card.yaml"
+      "path": "@repo/examples/sound/style_card.yaml"
     },
     "_meta": {
       "title": "风格卡"
@@ -18,7 +18,7 @@
         "style",
         0
       ],
-      "briefs_path": "@repo/examples/sfx/briefs.yaml",
+      "briefs_path": "@repo/examples/sound/briefs.yaml",
       "item": "",
       "feedback": "",
       "tag": "",

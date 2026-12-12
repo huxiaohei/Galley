@@ -2,7 +2,7 @@
 
 模板合成里的文字用这里的字体绘制。字体文件体积大，**不随仓库分发**，需要自己放进来；本目录除这份说明外都被 git 忽略。
 
-示例版式 `examples/layouts/demo_tile.yaml` 引用的是 `SourceHanSerifHK-Bold.otf`（思源宋体 香港字形 粗体）。没有这个文件时，用示例版式合成会报"字体文件不存在"。
+示例版式 `examples/image/layouts/demo_tile.yaml` 引用的是 `SourceHanSerifHK-Bold.otf`（思源宋体 香港字形 粗体）。没有这个文件时，用示例版式合成会报"字体文件不存在"。
 
 ## 下载示例字体
 
@@ -13,7 +13,7 @@ curl -L -o /tmp/SourceHanSerifHK.zip https://github.com/adobe-fonts/source-han-s
 ```
 
 ```bash
-unzip -j /tmp/SourceHanSerifHK.zip '*SourceHanSerifHK-Bold.otf' '*LICENSE*' -d examples/fonts
+unzip -j /tmp/SourceHanSerifHK.zip '*SourceHanSerifHK-Bold.otf' '*LICENSE*' -d examples/image/fonts
 ```
 
 需要其他字重时从同一个压缩包里取，或换用思源黑体（Source Han Sans）。

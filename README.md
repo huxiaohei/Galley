@@ -11,12 +11,12 @@
 </p>
 
 <p align="center">
-  <img src="examples/refs/warrior.png" width="150" alt="年轻武将">
-  <img src="examples/refs/lady.png" width="150" alt="年轻女子">
-  <img src="examples/refs/elder.png" width="150" alt="年长文官">
-  <img src="examples/refs/soldier.png" width="150" alt="士兵">
-  <img src="examples/refs/granary.png" width="150" alt="粮仓">
-  <br><sub>同一张风格卡出的五张图，文件在 <code>examples/refs/</code>，描述在 <code>examples/briefs/demo.yaml</code></sub>
+  <img src="examples/image/refs/warrior.png" width="150" alt="年轻武将">
+  <img src="examples/image/refs/lady.png" width="150" alt="年轻女子">
+  <img src="examples/image/refs/elder.png" width="150" alt="年长文官">
+  <img src="examples/image/refs/soldier.png" width="150" alt="士兵">
+  <img src="examples/image/refs/granary.png" width="150" alt="粮仓">
+  <br><sub>同一张风格卡出的五张图，文件在 <code>examples/image/refs/</code>，描述在 <code>examples/image/briefs/demo.yaml</code></sub>
 </p>
 
 ## 为什么做 Galley
@@ -90,7 +90,7 @@ Galley 把这件事做成一条固定的流程：**风格卡**规定画风，**�
 8. 出第一张图（会调用云端模型，按示例配置约 0.04 美元）：
 
    ```bash
-   uv run ga run workflows/text_to_asset.json --set expand.brief=一座圆筒形的茅草顶小粮仓 --set gen.n=1
+   uv run ga run workflows/image/text_to_asset.json --set expand.brief=一座圆筒形的茅草顶小粮仓 --set gen.n=1
    ```
 
    命令结束时会打印图片保存的位置。也可以在 ComfyUI 编辑器左侧"工作流"里打开 `Galley/text_to_asset`，填好"提示词扩写 · expand"节点的 `brief` 后点运行。
@@ -106,7 +106,7 @@ Galley 把这件事做成一条固定的流程：**风格卡**规定画风，**�
 **在命令行里**：不开编辑器的窗口也能做同样的事（ComfyUI 要在后台开着）。命令在仓库根目录执行，前缀 `uv run`。
 
 ```bash
-ga run workflows/text_to_asset.json --set expand.brief=<描述>      # 出一张
+ga run workflows/image/text_to_asset.json --set expand.brief=<描述>      # 出一张
 ga run --preset <预设.json> --item <id>                            # 按项目预设出清单里的一项
 ga fix   <候选图.png> --issue 2 --note "旗子改成草黄色"             # 在原图上修
 ga regen <候选图.png> --issue 1                                    # 带着意见整张重出
@@ -135,14 +135,14 @@ ga batch start <清单.yaml>                                         # 批量出
 | 文件 | 是什么 | 用在哪 |
 |---|---|---|
 | `config/config.example.yaml` | 配置示例，每项有注释 | 复制成 `~/.game_art/config.yaml` |
-| `examples/style_cards/sanguo_chibi.yaml` | 风格卡 | 「风格卡」节点 |
-| `examples/briefs/demo.yaml` | 描述清单 | 「提示词扩写」节点的 `briefs_path` |
-| `examples/briefs/sprite_demo.yaml` | 序列帧的描述清单（一个特效、一个单位的走路） | `sprite_sheet` 工作流里「提示词扩写」节点的 `briefs_path` |
-| `examples/refs/*.png` | 五张标准风格图 | 「参考图」节点 |
-| `examples/sfx/briefs.yaml` | 音效的描述清单（弓出手、弓命中、法命中、阵命中） | `sound_effect` 工作流里「提示词扩写」节点的 `briefs_path` |
-| `examples/sfx/style_card.yaml` | 音效的风格卡（整体音色要求） | `sound_effect` 工作流的「风格卡」节点 |
-| `examples/layouts/demo_tile.yaml` | 合成版式 | 「模板合成」节点 |
-| `examples/manifests/smoke.yaml` | 批量清单 | `ga batch start` |
+| `examples/image/style_cards/sanguo_chibi.yaml` | 风格卡 | 「风格卡」节点 |
+| `examples/image/briefs/demo.yaml` | 描述清单 | 「提示词扩写」节点的 `briefs_path` |
+| `examples/image/briefs/sprite_demo.yaml` | 序列帧的描述清单（一个特效、一个单位的走路） | `sprite_sheet` 工作流里「提示词扩写」节点的 `briefs_path` |
+| `examples/image/refs/*.png` | 五张标准风格图 | 「参考图」节点 |
+| `examples/sound/briefs.yaml` | 音效的描述清单（弓出手、弓命中、法命中、阵命中） | `sound_effect` 工作流里「提示词扩写」节点的 `briefs_path` |
+| `examples/sound/style_card.yaml` | 音效的风格卡（整体音色要求） | `sound_effect` 工作流的「风格卡」节点 |
+| `examples/image/layouts/demo_tile.yaml` | 合成版式 | 「模板合成」节点 |
+| `examples/batch/smoke.yaml` | 批量清单 | `ga batch start` |
 
 ## 开发
 

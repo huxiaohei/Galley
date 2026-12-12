@@ -21,8 +21,8 @@ from galley.prompting.style import StyleCard
 JSON = dict[str, Any]
 
 runner = CliRunner()
-WF = REPO_ROOT / "workflows" / "text_to_asset.json"
-CARD = REPO_ROOT / "examples" / "style_cards" / "sanguo_chibi.yaml"
+WF = REPO_ROOT / "workflows" / "image" / "text_to_asset.json"
+CARD = REPO_ROOT / "examples" / "image" / "style_cards" / "sanguo_chibi.yaml"
 
 
 class FakeClient:
@@ -567,7 +567,7 @@ def test_start_without_expand_ok_when_items_set_prompt(fake_env: Env) -> None:
 
 def test_candidates_applied_to_edit_node(tmp_path: Path) -> None:
     from galley.batch.manifest import Item, Manifest
-    m = Manifest(batch_id="b", workflow=REPO_ROOT / "workflows" / "ref_to_asset.json", candidates=3,
+    m = Manifest(batch_id="b", workflow=REPO_ROOT / "workflows" / "image" / "ref_to_asset.json", candidates=3,
                  items=[Item(id="x", brief="灯笼")], max_retries=None, budget=None)
     wf = G.build_workflow(m, "x", "灯笼", 1)
     assert wf["edit"]["inputs"]["n"] == 3 and wf["expand"]["inputs"]["brief"] == "灯笼"

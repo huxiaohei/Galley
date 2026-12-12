@@ -188,7 +188,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 - **修图、重出时的切法**：预设里存的切法可能是上次选的另一项的，`preset._sheet_from_record` 按这张图自己 `.json` 里的 `sheet` 填（`regen` 时连画布一起）；记录里有 `item` 时 `apply_item` 再按清单覆盖一次。
 - **模型表现**（需求方实测 6 张）：4、6、8 帧都能一次画对格子数，同一张图里各帧的人物和画风一致；炸开、走路、死亡画得出变化；**烧着的火这类循环晃动的东西画不好**，6 帧几乎一样。
 
-**短音效**（2026-12 应《三国守御录》的需求加的，需求原文见那个项目给的"音效生成流水线"；设计在 `docs/superpowers/specs/2026-12-10-sound-effects-design.md`）。走法和出图一样：清单选一条 → 扩写 → 出音效 → 本机处理 → 保存 → 修 / 定稿。
+**短音效**（2026-12 应《三国守御录》的需求加的，需求原文见那个项目给的"音效生成流水线"；设计在 `docs/design/2026-12-10-sound-effects.md`）。走法和出图一样：清单选一条 → 扩写 → 出音效 → 本机处理 → 保存 → 修 / 定稿。
 
 - **出音效走中转站，整个项目只配一家**（2026-12-10 按《三国守御录》的问题报告改的）。最初做成 ElevenLabs 直连，设计文档里还写了"和仓库主人确认过"，其实仓库主人没有 ElevenLabs 的账号，也不打算开，结果流水线做完了却出不了音效。教训：**没有问过的事不要写成"确认过"**；要求使用者多开一个账号、多配一把密钥之前先问。现在默认是中转站（aihubmix）用同一个地址、同一把密钥转发 Eleven SFX v3，走 ElevenLabs 的原生接口 `POST <base_url>/sound-generation`。直连仍可配置（`type: elevenlabs_sfx`）。调研时还比较过 Stability 接口（每条 0.08 美元、最短 1 秒）和本机开源模型（这台 Mac 跑不跑得动没验证）。
 - **音效模型怎么归到中转站那一家**：`ProviderConfig.sound_models`（通配符，写法照 `gemini_image_models`），而不是另配一个 `elevenlabs_sfx` 类型的 provider 再把地址指过去。理由：配置里真的只有一家，地址和密钥变量只写一遍；账本、记录、CREDITS 里的厂商名就是实际收钱的那家（`aihubmix:eleven_text_to_sound_v3`），不会让人以为是直连的。`config.is_sound_model(settings, provider, model)` 判断一个模型是不是出音效的（纯音效厂商的全部模型，或 `sound_models` 里声明的），模型下拉、`config check`、`Router.sound` 都用它；`is_sound_provider` 只剩"这一家要不要去探 `/models`"一个用处。`registry.get_sound_provider` 对声明了 `sound_models` 的 `openai_compatible` 厂商也返回 `ElevenLabsSFXProvider`，并让它多带一个 `Authorization: Bearer` 头（中转站的音效接口认 `xi-api-key` 还是 Bearer 没有文档，两个都带）。`Router.sound` 挡住把同一家的非音效模型发到音效接口（`not_sound_model`）。
@@ -225,7 +225,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | 让中转站的另一个音效模型可用 | 配置：加进那一家的 `sound_models`，再写进 `profiles.sound` 和 `pricing` |
 | 换出音效的厂商（接口不是 ElevenLabs 那种） | 新写一个 `SoundProvider`，在 `registry.get_sound_provider` 加分支，类型名加进 `config.SOUND_PROVIDER_TYPES` |
 | 调整质检的标准和问题的写法 | `src/game_art/prompts/qc.md`（序列帧是 `qc_sheet.md`）；共性问题的归并在 `prompts/common_issues.md` |
-| 改合成版式 | `examples/layouts/` 下的 YAML，不用改代码 |
+| 改合成版式 | `examples/image/layouts/` 下的 YAML，不用改代码 |
 
 改了 `comfy_nodes/` 或核心库的 Python 代码后要重启 ComfyUI；只改配置时刷新页面即可。
 
@@ -259,13 +259,13 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | 重新生成编辑器格式工作流 | `ga comfy export-editor` |
 | 给项目生成一份预设 | `ga comfy export-editor --only sound_effect --out <项目>/sfx.json --set style.path=… --set expand.briefs_path=… --set save.subfolder=…`（`--set`、`--out` 只能和 `--only` 一起用） |
 | 续等已提交的任务 | `ga comfy wait <prompt_id> [--timeout S] [--out D]` |
-| 文案 → 资源 | `ga run workflows/text_to_asset.json --set expand.brief=<描述> --set gen.n=1` |
-| 参考图 + 文案 → 资源 | `ga run workflows/ref_to_asset.json --set ref.paths=<图片路径> --set expand.brief=<描述>`（多张用分号隔开） |
-| 风格样张 | `ga run workflows/style_samples.json --set expand.brief=<描述>` |
-| 无缝贴图 | `ga run workflows/seamless_texture.json --set expand.brief=<描述>`（出图时 `transparent=false`，再过 `GAMakeSeamless`） |
-| 模板合成 | `ga run workflows/compose_template.json --set 'art.image=@upload{<图>}' --set 'compose.vars_json={"name":"萬"}'`（先按 `examples/fonts/README.md` 下载示例字体） |
-| 序列帧 | `ga run workflows/sprite_sheet.json --item hit_arrow`（清单默认是示例那份，换清单加 `--set expand.briefs_path=<清单>`）（单位的动作加 `--set ref.paths=<定稿图>`） |
-| 出一条音效 | `ga run --preset <sfx 预设.json> --item hit_1`（预设由 `workflows/sound_effect.json` 在编辑器里另存） |
+| 文案 → 资源 | `ga run workflows/image/text_to_asset.json --set expand.brief=<描述> --set gen.n=1` |
+| 参考图 + 文案 → 资源 | `ga run workflows/image/ref_to_asset.json --set ref.paths=<图片路径> --set expand.brief=<描述>`（多张用分号隔开） |
+| 风格样张 | `ga run workflows/image/style_samples.json --set expand.brief=<描述>` |
+| 无缝贴图 | `ga run workflows/image/seamless_texture.json --set expand.brief=<描述>`（出图时 `transparent=false`，再过 `GAMakeSeamless`） |
+| 模板合成 | `ga run workflows/image/compose_template.json --set 'art.image=@upload{<图>}' --set 'compose.vars_json={"name":"萬"}'`（先按 `examples/image/fonts/README.md` 下载示例字体） |
+| 序列帧 | `ga run workflows/image/sprite_sheet.json --item hit_arrow`（清单默认是示例那份，换清单加 `--set expand.briefs_path=<清单>`）（单位的动作加 `--set ref.paths=<定稿图>`） |
+| 出一条音效 | `ga run --preset <sfx 预设.json> --item hit_1`（预设由 `workflows/sound/sound_effect.json` 在编辑器里另存） |
 | 音效：本机修 / 重新质检 / 定稿 / 对照图 | `ga fix <候选.wav> --length 0.12 --gain -3`、`ga qc <候选.wav>`、`ga final <候选.wav>`、`ga compare <wav…>`（都不花钱，不连 ComfyUI） |
 | 重新切帧 | `ga slice <序列图> [--cols N --rows N --anchor center\|bottom --fps N --loop/--once --bg 颜色]`（本机处理，不花钱；不写的沿用 `.json` 里的） |
 | 只看补丁后的工作流 | `ga run <工作流> --set ... --dry-run`（不联网、不花钱） |
@@ -323,7 +323,7 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
                    sheet ──▶ select（停下来等你挑） ──▶ finalize
 ```
 
-清单格式见 `examples/manifests/smoke.yaml`：`batch_id`、`workflow`、`style_card`、`candidates`（每项候选数）、`qc_threshold`（及格线，默认 7）、`max_retries`、`budget`（美元）、`defaults`、`items[].{id, brief, sets}`。项 `id` 只能含字母、数字、汉字和 `_ - .`，不能以 `_<数字>` 结尾，不能重复。
+清单格式见 `examples/batch/smoke.yaml`：`batch_id`、`workflow`、`style_card`、`candidates`（每项候选数）、`qc_threshold`（及格线，默认 7）、`max_retries`、`budget`（美元）、`defaults`、`items[].{id, brief, sets}`。项 `id` 只能含字母、数字、汉字和 `_ - .`，不能以 `_<数字>` 结尾，不能重复。
 
 批次目录：
 
@@ -360,14 +360,14 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 
 | 用户说 | 做法 |
 |---|---|
-| "给我一座粮仓" | `ga run workflows/text_to_asset.json --set expand.brief=<描述> --set gen.n=1 --json` |
-| 给了一张图，"做同风格的灯笼" | `ga run workflows/ref_to_asset.json --set ref.paths=<绝对路径> --set expand.brief=<描述> --json` |
-| "先看看风格" | `ga run workflows/style_samples.json --set expand.brief=<描述> --json` |
-| "做一个 6 帧的命中特效 / 走路动作" | 在描述清单里加一项序列帧（`cols`、`rows`、`anchor`、`loop`、`fps`、`frames`，格式见 `examples/briefs/sprite_demo.yaml`），**先给用户确认**，再用 `sprite_sheet` 的预设 `ga run --preset … --item …`；把预览动图路径和帧检查结果告诉用户。烧着的火这类一直晃动的不适合，直接说明 |
-| "出一个箭命中的音效" | 在项目的音效清单里加一项（`id`、`brief`、`duration`，格式见 `examples/sfx/briefs.yaml`），**先给用户确认**，再 `ga run --preset <sfx 预设> --item <id> --json`；把波形频谱图（`sounds[].preview`）、质检的 `fails` 和费用告诉用户。好不好听要用户自己听 |
+| "给我一座粮仓" | `ga run workflows/image/text_to_asset.json --set expand.brief=<描述> --set gen.n=1 --json` |
+| 给了一张图，"做同风格的灯笼" | `ga run workflows/image/ref_to_asset.json --set ref.paths=<绝对路径> --set expand.brief=<描述> --json` |
+| "先看看风格" | `ga run workflows/image/style_samples.json --set expand.brief=<描述> --json` |
+| "做一个 6 帧的命中特效 / 走路动作" | 在描述清单里加一项序列帧（`cols`、`rows`、`anchor`、`loop`、`fps`、`frames`，格式见 `examples/image/briefs/sprite_demo.yaml`），**先给用户确认**，再用 `sprite_sheet` 的预设 `ga run --preset … --item …`；把预览动图路径和帧检查结果告诉用户。烧着的火这类一直晃动的不适合，直接说明 |
+| "出一个箭命中的音效" | 在项目的音效清单里加一项（`id`、`brief`、`duration`，格式见 `examples/sound/briefs.yaml`），**先给用户确认**，再 `ga run --preset <sfx 预设> --item <id> --json`；把波形频谱图（`sounds[].preview`）、质检的 `fails` 和费用告诉用户。好不好听要用户自己听 |
 | "这条音效截短一点 / 小声点" | `ga fix <候选.wav> --length 0.12 --gain -3 --json`（不花钱） |
 | "这张序列图换成按脚底对齐 / 帧率改 8" | `ga slice <图> --anchor bottom --fps 8 --json`（不花钱） |
-| "把这张图做成牌面，字写'萬'" | `ga run workflows/compose_template.json --set 'art.image=@upload{<路径>}' --set 'compose.vars_json={"name":"萬"}' --json` |
+| "把这张图做成牌面，字写'萬'" | `ga run workflows/image/compose_template.json --set 'art.image=@upload{<路径>}' --set 'compose.vars_json={"name":"萬"}' --json` |
 | "用 tower 预设出 archer_lv1" | `ga run --preset <项目>/art/common/workflows/tower.json --item archer_lv1 --json`，把图和带序号的问题列给用户 |
 | "修第 2、4 条，旗子改草黄" | `ga fix <候选图> --issue 2 --issue 4 --note "旗子改成草黄色" --json`；构图类问题改用 `ga regen` |
 | "这张定稿" | `ga final <候选图> --json`；已有定稿时问用户要不要 `--force` |
@@ -406,7 +406,7 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 - **预算是"超过后暂停"**，不是硬上限，最多会超出约"一项出图加质检"的费用。
 - **费用是估算**：按配置里的单价计算，没写单价的模型记为 0。以服务商账单为准。
 - **预算核算要求 ComfyUI 和命令行共用同一份配置**（同一个 `data_dir`），否则账本会分叉。
-- **模板合成的文字需要自备字体**：字体文件不随仓库分发。示例版式引用的思源宋体要先按 `examples/fonts/README.md` 下载，否则会报"字体文件不存在"。`font: default` 是 Pillow 自带字体，没有中文字形。
+- **模板合成的文字需要自备字体**：字体文件不随仓库分发。示例版式引用的思源宋体要先按 `examples/image/fonts/README.md` 下载，否则会报"字体文件不存在"。`font: default` 是 Pillow 自带字体，没有中文字形。
 - **序列帧不适合循环晃动的东西**（烧着的火、飘动的旗）：模型画出来的几帧几乎一样。序列图每格只有约 512 像素，细节比单张图少。只支持 2×2、3×2、4×2、2×3 四种排法。预览动图是 GIF，只有 256 色、时间精确到百分之一秒，只用来看动作，不是成品。
 - **音效最短只能向模型要 0.5 秒**，更短的靠本机截；经中转站时不足 1 秒按 1 秒计费。经中转站生成的音效能不能商用没有核实；`ga config check` 查不了音效接口通不通。需要 ffmpeg 解码 mp3（`output_format` 改成 `pcm_44100` 就不用，但要 ElevenLabs 较高档的套餐）。响度是短片段近似值，不能和标准 LUFS 比。"好不好听"程序判断不了。
 - **本机模型只能用于文字类节点。**

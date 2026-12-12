@@ -71,7 +71,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                     pricing={"p:img": {"per_image": 0.04}, "p:edit": {"per_image": 0.05}})
     monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
     (tmp_path / "briefs.yaml").write_text(BRIEFS % ", 六", encoding="utf-8")
-    wf = json.loads((REPO_ROOT / "workflows" / "sprite_sheet.json").read_text(encoding="utf-8"))
+    wf = json.loads((REPO_ROOT / "workflows" / "image" / "sprite_sheet.json").read_text(encoding="utf-8"))
     wf["expand"]["inputs"]["briefs_path"] = str(tmp_path / "briefs.yaml")
     wf["sheet"]["inputs"]["background"] = "#6a994e"
     wf["save"]["inputs"].update(subfolder=str(tmp_path / "imgs"), name="anim")
@@ -120,7 +120,7 @@ def test_short_frames_is_refused_before_submit(project: Path) -> None:
 
 
 def test_sheet_item_needs_sheet_node(project: Path) -> None:
-    wf = json.loads((REPO_ROOT / "workflows" / "text_to_asset_qc.json").read_text(encoding="utf-8"))
+    wf = json.loads((REPO_ROOT / "workflows" / "image" / "text_to_asset_qc.json").read_text(encoding="utf-8"))
     wf["expand"]["inputs"]["briefs_path"] = str(project / "briefs.yaml")
     (project / "tower.json").write_text(json.dumps(wf), encoding="utf-8")
     r = runner.invoke(cli.app, ["run", "--preset", str(project / "tower.json"), "--item", "walk", "--json"])

@@ -13,7 +13,7 @@ from galley.nodes import registry as nodes
 WF_DIR = REPO_ROOT / "workflows"
 NAMES = ["text_to_asset", "text_to_asset_qc", "ref_to_asset", "style_samples", "compose_template",
          "seamless_texture", "sprite_sheet", "sound_effect"]
-WORKFLOW_FILES = [WF_DIR / f"{n}.json" for n in NAMES]
+WORKFLOW_FILES = sorted(WF_DIR.rglob("*.json"))
 BUILTINS: dict[str, Any] = {
     "LoadImage": {"required": {"image": ("STRING",)}, "returns": ("IMAGE", "MASK")},
     "PreviewAny": {"required": {"source": ("*",)}, "returns": ("STRING",)},  # ComfyUI 自带：把任意值显示成文字
@@ -77,7 +77,7 @@ def test_ids_are_readable_and_tags_empty(wf: Path) -> None:
 
 
 def test_expected_structure() -> None:
-    t = load_workflow(WF_DIR / "text_to_asset.json")
+    t = load_workflow(WF_DIR / "image" / "text_to_asset.json")
     assert [t[k]["class_type"] for k in ("style", "expand", "gen", "bg", "save")] == [
         "GalleyStyleCard", "GalleyPromptExpand", "GalleyCloudGenerate", "GalleyRemoveBackground", "GalleySaveAsset"]
     assert t["gen"]["inputs"]["transparent"] is True and t["bg"]["inputs"]["method"] == "none"
@@ -92,31 +92,31 @@ def test_expected_structure() -> None:
     assert t["show_prompt"]["inputs"]["source"] == ["expand", 0]
     assert t["show_negative"]["inputs"]["source"] == ["expand", 1]
     # 带质检的版本：质检结果放在生成和去背景之间，图片、蒙版、记录都经过它
-    q = load_workflow(WF_DIR / "text_to_asset_qc.json")
+    q = load_workflow(WF_DIR / "image" / "text_to_asset_qc.json")
     assert q["qc"]["class_type"] == "GalleyQCReview" and q["qc"]["inputs"]["image"] == ["gen", 0]
     assert q["qc"]["inputs"]["mask"] == ["gen", 1] and q["qc"]["inputs"]["meta"] == ["gen", 2]
     assert q["qc"]["inputs"]["style"] == ["style", 0] and q["qc"]["inputs"]["brief"] == ""
     assert q["bg"]["inputs"]["image"] == ["qc", 0] and q["bg"]["inputs"]["mask"] == ["qc", 1]
     assert q["save"]["inputs"]["meta"] == ["qc", 2] and q["expand"]["inputs"]["feedback"] == ""
     assert list(q).index("gen") < list(q).index("qc") < list(q).index("bg")
-    r = load_workflow(WF_DIR / "ref_to_asset.json")
+    r = load_workflow(WF_DIR / "image" / "ref_to_asset.json")
     assert r["ref"]["class_type"] == "GalleyReferenceImages" and r["ref"]["inputs"]["paths"] == ""
     assert r["expand"]["inputs"]["ref_description"] == ["analyze", 0]
     assert r["analyze"]["inputs"]["refs"] == ["ref", 0] and r["edit"]["inputs"]["refs"] == ["ref", 0]
     assert "images" not in r["edit"]["inputs"] and "images" not in r["analyze"]["inputs"]
     assert r["bg"]["inputs"]["image"] == ["edit", 0] and r["bg"]["inputs"]["mask"] == ["edit", 1]
     assert r["save"]["inputs"]["mask"] == ["bg", 1]
-    s = load_workflow(WF_DIR / "style_samples.json")
+    s = load_workflow(WF_DIR / "image" / "style_samples.json")
     assert s["gen"]["inputs"]["n"] == 4 and s["save"]["inputs"]["subfolder"] == "style_samples"
     assert s["gen"]["inputs"]["refs"] == ["ref", 0] and "style" not in s["gen"]["inputs"]
     assert s["save"]["inputs"]["image"] == ["gen", 0] and s["save"]["inputs"]["mask"] == ["gen", 1]
-    c = load_workflow(WF_DIR / "compose_template.json")
+    c = load_workflow(WF_DIR / "image" / "compose_template.json")
     assert c["compose"]["inputs"]["vars_json"] == '{"name": "萬"}'
     assert c["compose"]["inputs"]["art"] == ["art", 0]
 
 
 def test_sound_effect_structure() -> None:
-    t = load_workflow(WF_DIR / "sound_effect.json")
+    t = load_workflow(WF_DIR / "sound" / "sound_effect.json")
     assert [t[k]["class_type"] for k in ("style", "expand", "gen", "proc", "save", "listen")] == [
         "GalleyStyleCard", "GalleyPromptExpand", "GalleySoundGenerate", "GalleySoundProcess", "GalleySaveSound",
         "PreviewAudio"]
@@ -126,7 +126,7 @@ def test_sound_effect_structure() -> None:
 
 def test_sprite_sheet_structure() -> None:
     """序列帧：在带质检的流程上，保存之前多一个「序列帧」节点；参考图不缩小，质检换标准，不查主体大小。"""
-    s = load_workflow(WF_DIR / "sprite_sheet.json")
+    s = load_workflow(WF_DIR / "image" / "sprite_sheet.json")
     assert s["sheet"]["class_type"] == "GalleySpriteSheet" and s["sheet"]["inputs"]["image"] == ["bg", 0]
     assert s["sheet"]["inputs"]["mask"] == ["bg", 1] and s["sheet"]["inputs"]["meta"] == ["qc", 2]
     assert [s["save"]["inputs"][k] for k in ("image", "mask", "meta")] == [["sheet", 0], ["sheet", 1], ["sheet", 2]]
@@ -143,9 +143,9 @@ def test_workflows_accept_sets(wf: Path) -> None:
 
 
 def test_repo_prefix_resolved_by_load_workflow() -> None:
-    c = load_workflow(WF_DIR / "compose_template.json")
+    c = load_workflow(WF_DIR / "image" / "compose_template.json")
     p = Path(c["compose"]["inputs"]["layout_path"])
-    assert p == REPO_ROOT / "examples/layouts/demo_tile.yaml" and p.is_file()
+    assert p == REPO_ROOT / "examples/image/layouts/demo_tile.yaml" and p.is_file()
     for wf in WORKFLOW_FILES:
         for node in load_workflow(wf).values():
             for v in node["inputs"].values():
@@ -165,13 +165,13 @@ def test_load_workflow_resolves_nested_strings(tmp_path: Path) -> None:
 
 
 def test_nodes_resolve_repo_prefix() -> None:
-    card = nodes.GalleyStyleCard().run("@repo/examples/style_cards/sanguo_chibi.yaml")[0]
+    card = nodes.GalleyStyleCard().run("@repo/examples/image/style_cards/sanguo_chibi.yaml")[0]
     assert card.name == "三国守御录 · 日系Q版"
 
 
-@pytest.mark.skipif(not (REPO_ROOT / "examples/fonts/SourceHanSerifHK-Bold.otf").is_file(),
+@pytest.mark.skipif(not (REPO_ROOT / "examples/image/fonts/SourceHanSerifHK-Bold.otf").is_file(),
                     reason="未下载示例字体")
 def test_compose_node_resolves_repo_prefix() -> None:
     img, _ = nodes.GalleyComposeTemplate().run(
-        "@repo/examples/layouts/demo_tile.yaml", '{"name": "萬"}', art=torch.ones((1, 16, 16, 3)))
+        "@repo/examples/image/layouts/demo_tile.yaml", '{"name": "萬"}', art=torch.ones((1, 16, 16, 3)))
     assert img.shape[1:3] == (560, 400)

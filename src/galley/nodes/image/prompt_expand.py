@@ -102,7 +102,7 @@ class GalleyPromptExpand:
                     "填好后点下面的 item 选一项，它的描述会自动填进 brief。\n"
                     "可以写完整路径或 @repo/...，也可以把 .yaml 文件直接拖到本节点上；"
                     "拿不到文件完整路径时这里显示「拖入:文件名」，之后文件有改动需要重新拖一次。\n"
-                    "格式见 examples/briefs/demo.yaml。")}),
+                    "格式见 examples/image/briefs/demo.yaml。")}),
                 "item": ("STRING", {"default": "", "tooltip": (
                     "从描述清单里选哪一项。在编辑器里点一下这一栏会列出清单里的所有项；选中后，"
                     "这一项的描述填进 brief、素材种类填进 asset_type，「保存资产」的文件名改成这一项的 id，"

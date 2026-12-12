@@ -144,7 +144,7 @@ def _font(layer: TextLayer, base_dir: Path) -> ImageFont.FreeTypeFont | ImageFon
         p = Path(base_dir) / p
     if not p.is_file():
         raise InputError("font_not_found",
-                         f"字体文件不存在：{p}（字体不随仓库分发，获取方法见 examples/fonts/README.md）")
+                         f"字体文件不存在：{p}（字体不随仓库分发，获取方法见 examples/image/fonts/README.md）")
     try:
         return ImageFont.truetype(str(p), layer.size)
     except OSError as e:

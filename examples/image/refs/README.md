@@ -12,5 +12,5 @@
 
 - 它们由 `../briefs/demo.yaml` 里的五条描述加 `../style_cards/sanguo_chibi.yaml` 出图得到，这里放的是缩到 512 像素的版本。
 - 人物都不拿兵器：参考图里最显眼的东西容易被照搬到新图上，所以标准图只示范画风，不带特定道具。
-- 用法：在「参考图」节点的 `paths` 里一行写一个，例如 `@repo/examples/refs/warrior.png`；或者把图片直接拖到节点上。
+- 用法：在「参考图」节点的 `paths` 里一行写一个，例如 `@repo/examples/image/refs/warrior.png`；或者把图片直接拖到节点上。
 - 这些图是《三国守御录》项目的美术素材，随仓库提供只作示例和测试用。

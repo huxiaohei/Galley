@@ -1,6 +1,6 @@
 # 描述清单示例：《三国守御录》的五张标准风格图（四个人物加一座建筑）。
 # 用法：在 ComfyUI 里把这个文件拖到「提示词扩写」节点上（或把路径填进 briefs_path），
-# 然后点 item 选一项，它的描述会填进 brief。照这些描述出的图就是 examples/refs/ 里的那五张。
+# 然后点 item 选一项，它的描述会填进 brief。照这些描述出的图就是 examples/image/refs/ 里的那五张。
 #
 # 字段：
 #   asset_type  可选，整份清单默认的素材种类（icon / prop / character / ui_element / background / illustration）

@@ -1,5 +1,5 @@
-# 序列帧的描述清单示例：一张图里排好几帧，切开逐帧播。配合 workflows/sprite_sheet.json 使用：
-#   galley run workflows/sprite_sheet.json --item hit_arrow
+# 序列帧的描述清单示例：一张图里排好几帧，切开逐帧播。配合 workflows/image/sprite_sheet.json 使用：
+#   galley run workflows/image/sprite_sheet.json --item hit_arrow
 #
 # 序列帧的项比普通的项多这几个字段：
 #   cols、rows   排几列几行。支持 2×2、3×2、4×2、2×3（列×行），画布会按排法自动选
@@ -26,7 +26,7 @@ items:
       - 星形消失，只剩一圈向外散开的短线
       - 短线更短、离中心更远
       - 只剩两三个小点
-  # 单位的动作要带这个单位的定稿图作参考（--set ref.paths=<定稿图>），例如 examples/refs/soldier.png
+  # 单位的动作要带这个单位的定稿图作参考（--set ref.paths=<定稿图>），例如 examples/image/refs/soldier.png
   - id: soldier_walk
     cols: 3
     rows: 2

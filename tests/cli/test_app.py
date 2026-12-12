@@ -185,7 +185,7 @@ def test_comfy_install_creates_symlinks(tmp_path: Path) -> None:
     nodes = root / "custom_nodes" / "galley_nodes"
     wfs = root / "user" / "default" / "workflows" / "Galley"
     assert nodes.is_symlink() and nodes.resolve() == (REPO_ROOT / "comfyui").resolve()
-    assert wfs.is_symlink() and wfs.resolve() == (REPO_ROOT / "workflows" / "editor").resolve()
+    assert wfs.is_symlink() and wfs.resolve() == (REPO_ROOT / "build" / "editor-workflows").resolve()
     assert not (root / "custom_nodes" / "galley").exists()
     assert "重启" in r.stderr
     # 幂等
@@ -195,7 +195,8 @@ def test_comfy_install_creates_symlinks(tmp_path: Path) -> None:
 
 
 def test_comfy_install_repoints_legacy_workflow_link(tmp_path: Path) -> None:
-    # 早期版本把编辑器目录链到 workflows/（API 格式，编辑器打不开）；重装时自动改指 workflows/editor/
+    # 早期版本把编辑器目录链到 workflows/（API 格式，编辑器打不开）或 workflows/editor/；
+    # 重装时自动改指 build/editor-workflows/
     root = tmp_path / "ComfyUI"
     wfs = root / "user" / "default" / "workflows" / "Galley"
     wfs.parent.mkdir(parents=True)
@@ -203,7 +204,11 @@ def test_comfy_install_repoints_legacy_workflow_link(tmp_path: Path) -> None:
     r = runner.invoke(cli.app, ["comfy", "install", "--comfy-root", str(root), "--json"])
     assert r.exit_code == 0, r.output
     assert [x["status"] for x in json.loads(r.stdout)["links"]] == ["created", "updated"]
-    assert wfs.resolve() == (REPO_ROOT / "workflows" / "editor").resolve()
+    assert wfs.resolve() == (REPO_ROOT / "build" / "editor-workflows").resolve()
+    wfs.unlink()
+    wfs.symlink_to(REPO_ROOT / "workflows" / "editor", target_is_directory=True)  # 已经不存在的旧目录
+    r = runner.invoke(cli.app, ["comfy", "install", "--comfy-root", str(root), "--json"])
+    assert [x["status"] for x in json.loads(r.stdout)["links"]] == ["exists", "updated"]
 
 
 def test_comfy_install_replaces_folder_named_before_rename(tmp_path: Path) -> None:

@@ -57,9 +57,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                     pricing={"el:sfx": {"per_second": 0.002}})
     monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
     (tmp_path / "briefs.yaml").write_text(BRIEFS, encoding="utf-8")
-    wf = json.loads((REPO_ROOT / "workflows" / "sound_effect.json").read_text(encoding="utf-8"))
+    wf = json.loads((REPO_ROOT / "workflows" / "sound" / "sound_effect.json").read_text(encoding="utf-8"))
     wf["expand"]["inputs"]["briefs_path"] = str(tmp_path / "briefs.yaml")
-    wf["style"]["inputs"]["path"] = str(REPO_ROOT / "examples" / "sfx" / "style_card.yaml")
+    wf["style"]["inputs"]["path"] = str(REPO_ROOT / "examples" / "sound" / "style_card.yaml")
     wf["save"]["inputs"].update(subfolder=str(tmp_path / "sfx"), name="sfx")
     (tmp_path / "sfx.json").write_text(json.dumps(wf, ensure_ascii=False), encoding="utf-8")
     FakeComfy.instances = []

@@ -21,6 +21,7 @@ from galley.core.config import load_settings
 from galley.core.errors import BudgetExceeded, GalleyError, InputError
 from galley.core.estimate import estimate_cost, unpriced
 from galley.core.ledger import Ledger
+from galley.core.paths import REPO_ROOT
 from galley.image import sprite_sheet as sprite
 from galley.sound import candidates
 
@@ -30,7 +31,9 @@ if TYPE_CHECKING:
 
 ComfyClient = comfy_client.ComfyClient  # 命令里写 common.ComfyClient，测试替换这个属性
 
-EDITOR_DIR = "editor"  # workflows/editor/：由 API 格式生成的编辑器（图）格式，供 ComfyUI 侧边栏打开
+# 由 API 格式生成的编辑器（图）格式，ComfyUI 侧边栏的 Galley/ 链到这里
+EDITOR_OUT = REPO_ROOT / "build" / "editor-workflows"
+EDITOR_DIR = "editor"  # 用 --src 指定别处的工作流时，编辑器格式写到 <src>/editor/
 NODES_LINK = "galley_nodes"  # 不能叫 galley：ComfyUI 按目录名导入，会遮蔽核心包
 WORKFLOWS_LINK = "Galley"  # 编辑器侧边栏"工作流"里看到的文件夹名
 # 改名前的链接名：指向本仓库时安装命令会把它们去掉（节点包、侧边栏的工作流文件夹）

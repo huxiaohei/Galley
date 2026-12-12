@@ -16,7 +16,7 @@ Galley 自带 8 个工作流。文件在 `workflows/`，装好后出现在 Comfy
 | 特效、走路这类短动画 | [`sprite_sheet`](#sprite_sheet序列帧) |
 | 短音效 | [`sound_effect`](#sound_effect短音效) |
 
-除了 `compose_template` 和 `sound_effect`，其余工作流默认用示例风格卡 `examples/style_cards/sanguo_chibi.yaml`，做自己的项目时换成自己的。
+除了 `compose_template` 和 `sound_effect`，其余工作流默认用示例风格卡 `examples/image/style_cards/sanguo_chibi.yaml`，做自己的项目时换成自己的。
 
 ## text_to_asset_qc：带质检的出图（推荐）
 
@@ -45,7 +45,7 @@ Galley 自带 8 个工作流。文件在 `workflows/`，装好后出现在 Comfy
 **默认设置**：1024×1024，一次 1 张，透明底，存到 `ga/text_to_asset/`。
 
 ```bash
-ga run workflows/text_to_asset.json --set expand.brief=一座圆筒形的茅草顶小粮仓 --set gen.n=1
+ga run workflows/image/text_to_asset.json --set expand.brief=一座圆筒形的茅草顶小粮仓 --set gen.n=1
 ```
 
 没有质检节点，所以不能「修这张」；出得不满意只能改描述重出。
@@ -65,7 +65,7 @@ ga run workflows/text_to_asset.json --set expand.brief=一座圆筒形的茅草�
 **默认设置**：1024×1024，一次 1 张，透明底，存到 `ga/ref_to_asset/`。「参考图分析」的 `focus` 默认是"风格"。
 
 ```bash
-ga run workflows/ref_to_asset.json --set ref.paths=<图片路径> --set expand.brief=<描述>
+ga run workflows/image/ref_to_asset.json --set ref.paths=<图片路径> --set expand.brief=<描述>
 ```
 
 多张参考图用分号隔开。
@@ -82,7 +82,7 @@ ga run workflows/ref_to_asset.json --set ref.paths=<图片路径> --set expand.b
 **默认设置**：1024×1024，一次 **4 张**（按张计费），**不透明底**，不去背景，存到 `style_samples/`。
 
 ```bash
-ga run workflows/style_samples.json --set expand.brief=<描述>
+ga run workflows/image/style_samples.json --set expand.brief=<描述>
 ```
 
 挑出最满意的一张后，可以拿它当参考图去出其余几张，凑成一组标准风格图，做法见 [编辑器指南的"参考图"一节](editor.md#2-参考图统一画风可选)。
@@ -100,7 +100,7 @@ ga run workflows/style_samples.json --set expand.brief=<描述>
 **默认设置**：1024×1024，不透明底，素材种类 `texture`，过渡带宽度 `blend` 0.25（边长的四分之一），存到 `ga/seamless_texture/`，文件名前缀 `texture`。
 
 ```bash
-ga run workflows/seamless_texture.json --set expand.brief=<描述>
+ga run workflows/image/seamless_texture.json --set expand.brief=<描述>
 ```
 
 **只适合没有主体的材质**。图上有单独的物体，或纹理有明显方向（斜向木纹、带透视的砖墙）时，过渡带里会出现重影，这要换描述重出，调 `blend` 解决不了。
@@ -113,13 +113,13 @@ ga run workflows/seamless_texture.json --set expand.brief=<描述>
 
 **用来做什么**：牌面、徽章、按钮这类图上有字或精确图案的成品。模型画不准字，所以分两步：先用别的工作流出不带字的素材图，再用这个工作流按版式文件把底框、素材图、文字拼起来。**不调用任何模型，不花钱。**
 
-**默认设置**：版式 `examples/layouts/demo_tile.yaml`，文字变量 `{"name": "萬"}`，存到 `ga/compose_template/`。
+**默认设置**：版式 `examples/image/layouts/demo_tile.yaml`，文字变量 `{"name": "萬"}`，存到 `ga/compose_template/`。
 
 ```bash
-ga run workflows/compose_template.json --set 'art.image=@upload{<图>}' --set 'compose.vars_json={"name":"萬"}'
+ga run workflows/image/compose_template.json --set 'art.image=@upload{<图>}' --set 'compose.vars_json={"name":"萬"}'
 ```
 
-示例版式用的思源宋体不随仓库分发，先按 `examples/fonts/README.md` 下载，否则会报"字体文件不存在"。换版式只改 YAML，不用改代码。
+示例版式用的思源宋体不随仓库分发，先按 `examples/image/fonts/README.md` 下载，否则会报"字体文件不存在"。换版式只改 YAML，不用改代码。
 
 ## sprite_sheet：序列帧
 
@@ -136,10 +136,10 @@ ga run workflows/compose_template.json --set 'art.image=@upload{<图>}' --set 'c
 - 质检换了一套标准，只看"每格一帧、是不是同一个东西、相邻帧有没有变化"，不查单帧细节，也不查主体大小。
 - 参考图不缩小，免得人物细节丢掉。
 
-**默认设置**：清单 `examples/briefs/sprite_demo.yaml`，3×2 共 6 帧，画布 1536×1024，透明底，12 帧/秒，存到 `ga/sprite_sheet/`。支持 2×2、3×2、4×2、2×3 四种排法。
+**默认设置**：清单 `examples/image/briefs/sprite_demo.yaml`，3×2 共 6 帧，画布 1536×1024，透明底，12 帧/秒，存到 `ga/sprite_sheet/`。支持 2×2、3×2、4×2、2×3 四种排法。
 
 ```bash
-ga run workflows/sprite_sheet.json --item hit_arrow
+ga run workflows/image/sprite_sheet.json --item hit_arrow
 ```
 
 单位的动作加 `--set ref.paths=<定稿图>`，画出来的就是同一个人。清单怎么写、保存后多出哪些文件，见 [编辑器指南的"序列帧"一节](editor.md#序列帧一张图里排好几帧)。
@@ -155,7 +155,7 @@ ga run workflows/sprite_sheet.json --item hit_arrow
 
 **用来做什么**：出手、命中这类 0.1–4 秒的短音效。不做音乐、人声和能无缝循环的长段。出完后本机自动去静音、截到指定时长、调响度，并画出波形频谱图、量指标；想再截短或调音量，改「本机处理」的参数重做，不花钱。
 
-**默认设置**：清单 `examples/sfx/briefs.yaml`，风格卡 `examples/sfx/style_card.yaml`，响度 −16，峰值不超过 −1 dB，存到 `game_art/sfx/`。
+**默认设置**：清单 `examples/sound/briefs.yaml`，风格卡 `examples/sound/style_card.yaml`，响度 −16，峰值不超过 −1 dB，存到 `game_art/sfx/`。
 
 **用之前要准备**：不用另开账号，用出图那家中转站的密钥；配置里要有 `sound_models`、`sound` 模型组和单价，还要装 ffmpeg。经中转站生成的音效商用授权目前没有核实。准备步骤、每个参数、费用和授权见 [音效指南](sound.md)。
 

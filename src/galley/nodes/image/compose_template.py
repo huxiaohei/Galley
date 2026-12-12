@@ -30,7 +30,7 @@ class GalleyComposeTemplate:
             "required": {
                 "layout_path": ("STRING", {"default": "", "tooltip": (
                     "版式文件（.yaml）的路径，规定成品多大、每一层（底框、图案、文字）放在哪。"
-                    "以 @repo/ 开头表示本项目目录下的文件，例如 @repo/examples/layouts/demo_tile.yaml。")}),
+                    "以 @repo/ 开头表示本项目目录下的文件，例如 @repo/examples/image/layouts/demo_tile.yaml。")}),
                 "vars_json": ("STRING", {"default": "{}", "multiline": True, "tooltip": (
                     "填进版式里的文字，写成 {\"变量名\": \"内容\"}。例如版式里的文字层写的是 {name}，"
                     "这里写 {\"name\": \"萬\"}，成品上就印「萬」。没有变量时保持 {}。")}),

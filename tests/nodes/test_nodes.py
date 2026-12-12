@@ -339,7 +339,7 @@ def test_briefs_route_helper(tmp_path: pathlib.Path) -> None:
     f = tmp_path / "l.yaml"
     f.write_text(text, encoding="utf-8")
     assert routes.briefs_items(path=f" {f} ") == want
-    assert [i["id"] for i in routes.briefs_items(path="@repo/examples/briefs/demo.yaml")["items"]] == [
+    assert [i["id"] for i in routes.briefs_items(path="@repo/examples/image/briefs/demo.yaml")["items"]] == [
         "warrior", "lady", "elder", "soldier", "granary"]
     with pytest.raises(InputError, match="没有填写"):
         routes.briefs_items()
@@ -1095,7 +1095,7 @@ def test_style_card_node_dropped_file_marker(tmp_path: Path) -> None:
 def test_style_card_text_route_helper(tmp_path: pathlib.Path) -> None:
     from galley.nodes import WEB_DIRECTORY, routes
 
-    text = routes.style_card_text("@repo/examples/style_cards/sanguo_chibi.yaml")
+    text = routes.style_card_text("@repo/examples/image/style_cards/sanguo_chibi.yaml")
     assert "三国守御录" in text and "palette" in text
     # 不是通用读文件口：只读合法的 .yaml 风格卡
     secret = tmp_path / "secret.txt"
@@ -1207,7 +1207,7 @@ def test_qc_review_sheet_standard(monkeypatch: pytest.MonkeyPatch, temp_dir: pat
 
 def test_briefs_route_reports_sheet() -> None:
     from galley.nodes import routes
-    hit, walk = routes.briefs_items(path="@repo/examples/briefs/sprite_demo.yaml")["items"]
+    hit, walk = routes.briefs_items(path="@repo/examples/image/briefs/sprite_demo.yaml")["items"]
     assert hit["asset_type"] == "sprite_sheet" and "共 6 个同样大的格子" in hit["brief"]
     assert hit["sheet"] == {"cols": 3, "rows": 2, "anchor": "center", "fps": 20, "loop": False, "size": "1536x1024"}
     assert walk["sheet"]["anchor"] == "bottom" and "参考图里的同一个人物" in walk["brief"]

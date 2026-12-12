@@ -82,7 +82,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "briefs.yaml").write_text(
         "asset_type: prop\nprefix: '俯视。'\nitems:\n  - id: archer_lv1\n    brief: 木箭楼\n  - id: sword\n"
         "    brief: 一把剑\n    asset_type: icon\n", encoding="utf-8")
-    wf = json.loads((REPO_ROOT / "workflows" / "text_to_asset_qc.json").read_text(encoding="utf-8"))
+    wf = json.loads((REPO_ROOT / "workflows" / "image" / "text_to_asset_qc.json").read_text(encoding="utf-8"))
     wf["expand"]["inputs"]["briefs_path"] = str(tmp_path / "briefs.yaml")
     wf["expand"]["inputs"]["feedback"] = "上一项留下的意见"
     wf["save"]["inputs"].update(subfolder=str(tmp_path / "imgs"), name="tower")

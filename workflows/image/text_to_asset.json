@@ -1,36 +1,20 @@
 {
-  "ref": {
-    "class_type": "GalleyReferenceImages",
-    "inputs": {
-      "paths": "",
-      "shrink": false
-    },
-    "_meta": {
-      "title": "参考图"
-    }
-  },
-  "analyze": {
-    "class_type": "GalleyReferenceAnalyze",
-    "inputs": {
-      "refs": [
-        "ref",
-        0
-      ],
-      "focus": "风格",
-      "profile": "vision",
-      "tag": ""
-    },
-    "_meta": {
-      "title": "参考图分析"
-    }
-  },
   "style": {
     "class_type": "GalleyStyleCard",
     "inputs": {
-      "path": "@repo/examples/style_cards/sanguo_chibi.yaml"
+      "path": "@repo/examples/image/style_cards/sanguo_chibi.yaml"
     },
     "_meta": {
       "title": "风格卡"
+    }
+  },
+  "ref": {
+    "class_type": "GalleyReferenceImages",
+    "inputs": {
+      "paths": ""
+    },
+    "_meta": {
+      "title": "参考图"
     }
   },
   "expand": {
@@ -43,23 +27,15 @@
         "style",
         0
       ],
-      "tag": "",
-      "ref_description": [
-        "analyze",
-        0
-      ]
+      "tag": ""
     },
     "_meta": {
       "title": "提示词扩写"
     }
   },
-  "edit": {
-    "class_type": "GalleyCloudEdit",
+  "gen": {
+    "class_type": "GalleyCloudGenerate",
     "inputs": {
-      "refs": [
-        "ref",
-        0
-      ],
       "prompt": [
         "expand",
         0
@@ -71,27 +47,33 @@
       "size": "1024x1024",
       "n": 1,
       "transparent": true,
-      "profile": "image_edit",
+      "seed": -1,
+      "profile": "image",
+      "refs": [
+        "ref",
+        0
+      ],
       "meta": [
         "expand",
         2
       ],
-      "tag": ""
+      "tag": "",
+      "edit_profile": "image_edit"
     },
     "_meta": {
-      "title": "云端改图"
+      "title": "云端生图"
     }
   },
   "bg": {
     "class_type": "GalleyRemoveBackground",
     "inputs": {
       "image": [
-        "edit",
+        "gen",
         0
       ],
       "method": "none",
       "mask": [
-        "edit",
+        "gen",
         1
       ]
     },
@@ -106,14 +88,14 @@
         "bg",
         0
       ],
-      "subfolder": "ga/ref_to_asset",
+      "subfolder": "ga/text_to_asset",
       "name": "asset",
       "mask": [
         "bg",
         1
       ],
       "meta": [
-        "edit",
+        "gen",
         2
       ],
       "clean_alpha": 0

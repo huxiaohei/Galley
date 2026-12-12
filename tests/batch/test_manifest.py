@@ -35,9 +35,9 @@ def test_manifest_relative_paths_resolved(tmp_path: Path) -> None:
 
 
 def test_manifest_repo_prefix_and_absolute(tmp_path: Path) -> None:
-    p = _write(tmp_path, workflow="@repo/workflows/text_to_asset.json", style_card=str(tmp_path / "abs.yaml"))
+    p = _write(tmp_path, workflow="@repo/workflows/image/text_to_asset.json", style_card=str(tmp_path / "abs.yaml"))
     m = load_manifest(p)
-    assert m.workflow == REPO_ROOT / "workflows" / "text_to_asset.json"
+    assert m.workflow == REPO_ROOT / "workflows" / "image" / "text_to_asset.json"
     assert m.style_card == tmp_path / "abs.yaml"
 
 
@@ -64,10 +64,11 @@ def test_manifest_missing_or_bad_yaml(tmp_path: Path) -> None:
 
 
 def test_smoke_manifest_loads() -> None:
-    m = load_manifest(REPO_ROOT / "examples" / "manifests" / "smoke.yaml")
+    m = load_manifest(REPO_ROOT / "examples" / "batch" / "smoke.yaml")
     assert len(m.items) == 3 and m.candidates == 2 and m.budget == 2.0
-    assert m.workflow == REPO_ROOT / "workflows" / "text_to_asset.json" and m.workflow.is_file()
-    assert m.style_card == REPO_ROOT / "examples" / "style_cards" / "sanguo_chibi.yaml" and m.style_card.is_file()
+    assert m.workflow == REPO_ROOT / "workflows" / "image" / "text_to_asset.json" and m.workflow.is_file()
+    card = REPO_ROOT / "examples" / "image" / "style_cards" / "sanguo_chibi.yaml"
+    assert m.style_card == card and m.style_card.is_file()
 
 
 def test_manifest_id_with_numeric_suffix_explained(tmp_path: Path) -> None:

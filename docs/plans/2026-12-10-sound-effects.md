@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12、numpy、Pillow、requests、标准库 `wave`/`subprocess`；ffmpeg（解码 mp3）；ComfyUI 的 AUDIO 类型（torch）；页面脚本 ES 模块。
 
-**Spec:** `docs/superpowers/specs/2026-12-10-sound-effects-design.md`
+**Spec:** `docs/design/2026-12-10-sound-effects.md`
 
 ## Global Constraints
 
@@ -71,7 +71,7 @@
 
 ### Task 4: 节点、页面脚本、工作流
 
-**Files:** Create `comfy_nodes/nodes/sound_generate.py`、`sound_process.py`、`sound_save.py`、`comfy_nodes/web/save_sound.js`、`workflows/sound_effect.json`；Modify `comfy_nodes/tensors.py`（`audio_to_np`、`np_to_audio`）、`nodes/__init__.py`、`web/prompt_expand.js`（选中带 `duration` 的项时填 `GASoundGenerate.duration`）、`tests/comfy_nodes/test_nodes.py`、`tests/test_workflows.py`。
+**Files:** Create `comfy_nodes/nodes/sound_generate.py`、`sound_process.py`、`sound_save.py`、`comfy_nodes/web/save_sound.js`、`workflows/sound/sound_effect.json`；Modify `comfy_nodes/tensors.py`（`audio_to_np`、`np_to_audio`）、`nodes/__init__.py`、`web/prompt_expand.js`（选中带 `duration` 的项时填 `GASoundGenerate.duration`）、`tests/comfy_nodes/test_nodes.py`、`tests/test_workflows.py`。
 
 - [ ] 测试：生成节点用假 router 输出 AUDIO 和 meta（cost=0.5×0.002、license）；处理节点 `check_lazy_status` 在 `source` 非空时 `[]`、从 src 读；保存节点写文件、`ui.ga_files`；工作流可加载并通过 `--dry-run`。
 - [ ] 实现，提交 `feat(comfy): 音效节点和 sound_effect 工作流`。
@@ -85,4 +85,4 @@
 
 ### Task 6: 示例和文档
 
-- [ ] `examples/sfx/briefs.yaml`（四条）、`examples/sfx/style_card.yaml`；README "出音效"一节和示例表；CLAUDE.md 节点表、原理、改哪里、命令表。三项检查，提交 `docs: 出音效的用法和实现说明`。
+- [ ] `examples/sound/briefs.yaml`（四条）、`examples/sound/style_card.yaml`；README "出音效"一节和示例表；CLAUDE.md 节点表、原理、改哪里、命令表。三项检查，提交 `docs: 出音效的用法和实现说明`。
