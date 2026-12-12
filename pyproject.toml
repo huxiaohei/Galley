@@ -5,7 +5,7 @@ description = "Galley：把一句描述变成能入库的游戏美术资源和�
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "requests",
     "pydantic>=2",
