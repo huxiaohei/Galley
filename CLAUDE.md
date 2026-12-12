@@ -102,7 +102,7 @@ tests/                           和 src/galley 一一对应
 | 入口 | 位置 | 说明 |
 |---|---|---|
 | 命令行 | `src/galley/cli/__init__.py` 的 `main` | 每组子命令一个文件（`cli/commands/`），每个子命令是一个函数，真正的逻辑在其内部的 `body()` 里，外层 `common.guarded()` 把错误统一转成中文提示和退出码 |
-| ComfyUI 加载节点 | `comfyui/__init__.py` | `galley comfy install` 在 `custom_nodes/` 下建符号链接 `galley_nodes` 指向 `comfyui/`；这个文件把 `src/` 加进搜索路径，从 `galley.nodes` 取 `NODE_CLASS_MAPPINGS`，`WEB_DIRECTORY` 写成到 `src/galley/nodes/web` 的相对路径 |
+| ComfyUI 加载节点 | `comfyui/__init__.py` | `galley comfy install` 在 `custom_nodes/` 下建符号链接 `galley_nodes` 指向 `comfyui/`；这个文件把 `src/` 加进搜索路径，从 `galley.nodes` 取 `NODE_CLASS_MAPPINGS`，`WEB_DIRECTORY` 写成 `src/galley/nodes/web` 的绝对路径（ComfyUI 按链接本身的路径拼接，相对路径里的 `..` 会退到 `custom_nodes/`） |
 | 编辑器里的脚本 | `src/galley/nodes/web/` | 按领域放在 `image/`、`sound/`、`anim/`，几个领域共用的在 `shared/`（ComfyUI 会递归加载子目录；脚本里引用 ComfyUI 自己的模块要写 `../../../scripts/app.js`）。每个文件服务一个节点，需要后台配合的接口在 `src/galley/nodes/routes.py`。`style_card.js`：把风格卡文件读进编辑框、支持拖入。`reference_images.js`：把拖进来的图片变成「加载图像」节点并连线。`prompt_expand.js`：读描述清单、点 `item` 选一项并填进 `brief`。`save_asset.js`：点 `subfolder` 弹系统的文件夹选择窗口；「保存为定稿」按钮调 `/galley/save_final`，后台不弹窗，用 `finalize_asset` 把图和记录存成 `subfolder` 里的 `<name>.png`，已有的直接替换；节点上的「定稿后删除候选图」开关（默认关，状态存在 `node.properties.galley_final_cleanup`，不是节点的输入）打开时请求里带 `cleanup: true`，后台存好定稿后用 `_remove_candidates` 删掉同目录下 `<name>_五位编号` 的图和记录，别的文件不碰（`saveFinal` 是导出的，`qc_review.js` 的同名按钮也用它）；「另存选中的图…」按钮调 `/galley/save_as`，后台弹窗选文件夹后用 `copy_asset` 把图和记录复制过去（节点运行时在 `ui.galley_files` 里给出每张图的完整路径）。`qc_review.js`：「质检结果」节点上的面板，把勾选的问题写回「提示词扩写」的 `feedback`。`save_sound.js`：「保存音效」上的「按处理参数重做这条」（选文件夹、定稿、另存由 `save_asset.js` 一起处理，它认 `GalleySaveAsset` 和 `GalleySaveSound` 两种节点） |
 
 **一次 `galley run` 走过的路**（`cli/commands/run.py`）

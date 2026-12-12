@@ -5,7 +5,6 @@
 """
 import importlib
 import importlib.util
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,8 +18,9 @@ if importlib.util.find_spec("galley") is None and str(_SRC) not in sys.path:
 _nodes: Any = importlib.import_module("galley.nodes")
 NODE_CLASS_MAPPINGS: dict[str, type] = _nodes.NODE_CLASS_MAPPINGS
 NODE_DISPLAY_NAME_MAPPINGS: dict[str, str] = _nodes.NODE_DISPLAY_NAME_MAPPINGS
-# ComfyUI 按入口目录解析 WEB_DIRECTORY，所以写成从这里到 src/galley/nodes/web 的相对路径
-WEB_DIRECTORY = os.path.relpath(Path(_nodes.__file__).resolve().parent / _nodes.WEB_DIRECTORY, _HERE)
+# 写绝对路径：ComfyUI 用 os.path.join(入口目录, WEB_DIRECTORY) 再 abspath，入口目录是 custom_nodes 下那条链接本身，
+# 相对路径里的 .. 会按字面退到 custom_nodes/，而不是顺着链接退回仓库
+WEB_DIRECTORY = str(Path(_nodes.__file__).resolve().parent / _nodes.WEB_DIRECTORY)
 importlib.import_module("galley.nodes.routes").register()
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
