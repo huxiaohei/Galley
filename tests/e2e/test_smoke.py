@@ -32,7 +32,7 @@ REAL_HOME = os.path.expanduser("~")  # 模块导入时取值，早于 conftest �
 def ga(*args: str, ok: tuple[int, ...] = (0,), timeout: float = 1800) -> dict[str, Any]:
     """运行 `ga <args> --json`，断言退出码，返回 stdout 里的单个 JSON 对象。"""
     env = {**os.environ, "HOME": REAL_HOME}  # GALLEY_CONFIG 若已设置则沿用
-    cp = subprocess.run([sys.executable, "-m", "galley.cli.app", *args, "--json"], check=False, cwd=REPO, env=env,
+    cp = subprocess.run([sys.executable, "-m", "galley.cli", *args, "--json"], check=False, cwd=REPO, env=env,
                         capture_output=True, text=True, timeout=timeout)
     assert cp.returncode in ok, (
         f"ga {' '.join(args)} 退出码 {cp.returncode}\nstdout:\n{cp.stdout}\nstderr:\n{cp.stderr}")

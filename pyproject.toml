@@ -19,7 +19,7 @@ cli = ["typer", "langgraph", "langgraph-checkpoint-sqlite"]
 rembg = ["rembg"]
 
 [project.scripts]
-galley = "galley.cli.app:main"
+galley = "galley.cli:main"
 
 [dependency-groups]
 dev = ["pytest", "responses", "torch", "typer", "langgraph", "langgraph-checkpoint-sqlite", "mypy", "ruff", "types-requests", "types-PyYAML"]
@@ -72,4 +72,4 @@ ignore = ["RUF001", "RUF002", "RUF003", "PLR0913", "PLR0917", "PLR2004", "PLR091
 
 [tool.ruff.lint.per-file-ignores]
 # typer 的惯用写法就是在参数默认值里调用 typer.Option/Argument
-"src/galley/cli/app.py" = ["B008"]
+"src/galley/cli/**/*.py" = ["B008"]

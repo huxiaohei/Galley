@@ -7,7 +7,7 @@ import requests
 import responses
 from typer.testing import CliRunner
 
-from galley.cli import app as cli
+from galley import cli
 from galley.core.errors import ExecutionError, TimeoutError_
 from galley.core.paths import REPO_ROOT
 from tests.conftest import write_cfg
@@ -77,7 +77,7 @@ class StubComfy:
 @pytest.fixture
 def stub_comfy(cfg: Path, monkeypatch: pytest.MonkeyPatch) -> type[StubComfy]:
     StubComfy.instances, StubComfy.wait_exc = [], None
-    monkeypatch.setattr(cli, "ComfyClient", StubComfy)
+    monkeypatch.setattr(cli.common, "ComfyClient", StubComfy)
     return StubComfy
 
 

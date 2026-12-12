@@ -8,9 +8,9 @@ import yaml
 from PIL import Image
 from typer.testing import CliRunner
 
+from galley import cli
 from galley.batch import graph as G
 from galley.batch.store import BatchStore
-from galley.cli import app as cli
 from galley.core.config import Pricing, Settings
 from galley.core.errors import ExecutionError, GalleyError, InputError, TimeoutError_, UpstreamError
 from galley.core.ledger import Ledger

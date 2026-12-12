@@ -6,7 +6,7 @@ from typing import Any, ClassVar
 import pytest
 from typer.testing import CliRunner
 
-from galley.cli import app as cli
+from galley import cli
 from galley.core.paths import REPO_ROOT
 from tests.conftest import write_cfg
 
@@ -88,7 +88,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     wf["save"]["inputs"].update(subfolder=str(tmp_path / "imgs"), name="tower")
     (tmp_path / "tower.json").write_text(json.dumps(wf, ensure_ascii=False), encoding="utf-8")
     FakeComfy.instances = []
-    monkeypatch.setattr(cli, "ComfyClient", FakeComfy)
+    monkeypatch.setattr(cli.common, "ComfyClient", FakeComfy)
     return tmp_path
 
 
