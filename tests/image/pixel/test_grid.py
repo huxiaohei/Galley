@@ -1,21 +1,36 @@
-"""shared/forge_pixelgrid.py: a generated "pixel art" picture -> a 1x sprite, video frames -> the sprite's grid.
+"""``galley.image.pixel.grid``：模型画的"像素画"图变成 1 倍精灵，视频帧读回精灵的格子。
+
+上游：tests/test_pixelgrid.py（agent-sprite-forge 0.7.0）。
 
 Synthetic pictures only (forge_pixel_fixtures): squares that are not all the same size with soft edges on a key
 colour, as an image model paints them, and whole-cell poses on a known lattice, as a clip gives them.
 """
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
-from tests.forge_pixel_fixtures import (COLOURS, HEAD_ROWS, KEY, LINE, fake_picture, lattice_picture, on_canvas, toy_sprite, video_frame,
-                                  with_arm, with_blade)
-from tests.forge_testutils import load_shared
+from galley.image.pixel import grid as pg
+from tests.forge_pixel_fixtures import (
+    COLOURS,
+    HEAD_ROWS,
+    KEY,
+    LINE,
+    RGBA,
+    fake_picture,
+    lattice_picture,
+    on_canvas,
+    toy_sprite,
+    video_frame,
+    with_arm,
+    with_blade,
+)
 
-pg = load_shared("forge_pixelgrid")
 
-
-def same(a: np.ndarray, b: np.ndarray) -> bool:
+def same(a: NDArray[Any], b: NDArray[Any]) -> bool:
     return a.shape == b.shape and bool((a == b).all())
 
 
@@ -24,7 +39,7 @@ def same(a: np.ndarray, b: np.ndarray) -> bool:
 @pytest.mark.parametrize("size,base,spread,method", [((16, 24), 22, 2, "walk"), ((16, 24), 12, 1, "walk"),
                                                       ((16, 24), 9, 1, "walk"), ((40, 60), 6, 0, "lattice"),
                                                       ((48, 72), 5, 0, "lattice")])
-def test_snap_picture_gives_the_sprite_back(size, base, spread, method):
+def test_snap_picture_gives_the_sprite_back(size: tuple[int, int], base: int, spread: int, method: str) -> None:
     sprite = toy_sprite(*size)
     snap = pg.snap_picture(fake_picture(sprite, base, spread), colors=16)
     assert snap["method"] == method
@@ -34,16 +49,17 @@ def test_snap_picture_gives_the_sprite_back(size, base, spread, method):
 
 
 @pytest.mark.parametrize("base,tall,spread", [(20, 24, 2), (24, 20, 2), (22, 22, 2), (9, 11, 1)])
-def test_snap_picture_measures_blocks_that_are_not_square(base, tall, spread):
+def test_snap_picture_measures_blocks_that_are_not_square(base: int, tall: int, spread: int) -> None:
     sprite = toy_sprite()
     snap = pg.snap_picture(fake_picture(sprite, base, spread, tall=tall), colors=16)
-    assert same(snap["sprite"], sprite)                                             # one cell a block, whatever its shape
+    # one cell a block, whatever its shape
+    assert same(snap["sprite"], sprite)
     assert abs(snap["cell"][0] - base) < 0.3 and abs(snap["cell"][1] - tall) < 0.3   # ... and the blocks as they are
     lattice = pg.snap_picture(fake_picture(toy_sprite(40, 60), 6, 0), colors=16)
     assert lattice["method"] == "lattice" and lattice["cell"] == lattice["period"]
 
 
-def fractional_picture(sprite: np.ndarray, cell: float, margin: int = 40) -> np.ndarray:
+def fractional_picture(sprite: RGBA, cell: float, margin: int = 40) -> RGBA:
     """``sprite`` painted on a lattice of ``cell`` px (5.7: blocks of 5 and 6 px), soft cell edges, on the key."""
     xs = np.round(margin + np.arange(sprite.shape[1] + 1) * cell).astype(int)
     ys = np.round(margin + np.arange(sprite.shape[0] + 1) * cell).astype(int)
@@ -54,19 +70,20 @@ def fractional_picture(sprite: np.ndarray, cell: float, margin: int = 40) -> np.
             if sprite[row, col, 3]:
                 picture[ys[row]:ys[row + 1], xs[col]:xs[col + 1]] = sprite[row, col, :3]
     padded = np.pad(picture, ((1, 1), (1, 1), (0, 0)), mode="edge")
-    picture = sum(padded[dy:dy + picture.shape[0], dx:dx + picture.shape[1]] for dy in range(3) for dx in range(3)) / 9.0
+    total = sum(padded[dy:dy + picture.shape[0], dx:dx + picture.shape[1]] for dy in range(3) for dx in range(3))
+    picture = np.asarray(total, np.float64) / 9.0
     return np.clip(picture + 0.5, 0, 255).astype(np.uint8)
 
 
 @pytest.mark.parametrize("cell", [5.7, 7.0, 8.0])
-def test_snap_picture_finds_a_fractional_cell_with_the_fft_and_the_comb(cell):
+def test_snap_picture_finds_a_fractional_cell_with_the_fft_and_the_comb(cell: float) -> None:
     sprite = toy_sprite(40, 60)
     snap = pg.snap_picture(fractional_picture(sprite, cell), colors=16)
     assert snap["finder"] == "fft" and all(abs(v - cell) < 0.03 for v in snap["fft"]["cell"])
     assert same(snap["sprite"], sprite)
 
 
-def test_find_cells_keeps_the_cell_where_every_second_edge_is_stronger():
+def test_find_cells_keeps_the_cell_where_every_second_edge_is_stronger() -> None:
     profile = np.zeros(800)
     profile[8::16], profile[16::16] = 100.0, 20.0             # features two cells wide: every second edge is weak
     assert pg.find_period(pg._smooth(profile))[0] == 16.0      # the autocorrelation took twice the cell (half size)
@@ -74,7 +91,8 @@ def test_find_cells_keeps_the_cell_where_every_second_edge_is_stronger():
     assert all(abs(v - 8.0) < 0.05 for v in found["cell"]) and min(found["strength"]) >= pg.FFT_SURE
 
 
-def test_snap_picture_falls_back_to_the_autocorrelation_and_takes_a_given_period(monkeypatch):
+def test_snap_picture_falls_back_to_the_autocorrelation_and_takes_a_given_period(
+        monkeypatch: pytest.MonkeyPatch) -> None:
     sprite = toy_sprite()
     picture = fake_picture(sprite, 12, 1)
     assert pg.snap_picture(picture, colors=16, period=12)["finder"] == "given"
@@ -83,14 +101,14 @@ def test_snap_picture_falls_back_to_the_autocorrelation_and_takes_a_given_period
     assert snap["finder"] == "autocorrelation" and same(snap["sprite"], sprite)
 
 
-def test_snap_picture_merges_down_to_the_asked_colours():
+def test_snap_picture_merges_down_to_the_asked_colours() -> None:
     sprite = toy_sprite()
     snap = pg.snap_picture(fake_picture(sprite), colors=4)
     assert snap["sprite"].shape == sprite.shape and len(snap["palette"]) == 4
     assert ((snap["sprite"][..., 3] > 0) == (sprite[..., 3] > 0)).all()
 
 
-def test_snap_picture_refuses_a_flat_picture_and_a_bad_method():
+def test_snap_picture_refuses_a_flat_picture_and_a_bad_method() -> None:
     flat = np.empty((200, 200, 3), dtype=np.uint8)
     flat[...] = KEY
     with pytest.raises(ValueError, match="no figure"):
@@ -101,8 +119,9 @@ def test_snap_picture_refuses_a_flat_picture_and_a_bad_method():
 
 # --------------------------------------------------------------------------- colours
 
-def test_merge_palette_merges_the_closest_pair_first_and_keeps_a_rare_colour():
-    colours = np.array([[200, 40, 40]] * 50 + [[202, 42, 41]] * 30 + [[20, 20, 20]] * 40 + [[250, 250, 250]] * 1, dtype=np.uint8)
+def test_merge_palette_merges_the_closest_pair_first_and_keeps_a_rare_colour() -> None:
+    colours = np.array([[200, 40, 40]] * 50 + [[202, 42, 41]] * 30 + [[20, 20, 20]] * 40 + [[250, 250, 250]] * 1,
+                       dtype=np.uint8)
     palette, index = pg.merge_palette(colours, 3)
     assert len(palette) == 3 and len(index) == len(colours)
     assert index[0] == index[50] and len({int(index[0]), int(index[80]), int(index[120])}) == 3
@@ -110,7 +129,7 @@ def test_merge_palette_merges_the_closest_pair_first_and_keeps_a_rare_colour():
     assert pg.to_oklab(palette)[:, 0].tolist() == sorted(pg.to_oklab(palette)[:, 0].tolist())  # dark to light
 
 
-def test_oklab_round_trip_and_lock_palette():
+def test_oklab_round_trip_and_lock_palette() -> None:
     colours = np.array([LINE, *COLOURS], dtype=np.float64)
     assert np.abs(pg.from_oklab(pg.to_oklab(colours)) - colours).max() < 1e-3
     sprite = toy_sprite()
@@ -124,7 +143,7 @@ def test_oklab_round_trip_and_lock_palette():
 
 # --------------------------------------------------------------------------- small fixes
 
-def test_outline_colour_and_close_outline():
+def test_outline_colour_and_close_outline() -> None:
     sprite = toy_sprite()
     assert pg.outline_colour(sprite) == LINE
     open_edge = sprite.copy()
@@ -134,12 +153,13 @@ def test_outline_colour_and_close_outline():
     assert pg.close_outline(open_edge, LINE) == 0
 
 
-def test_drop_key_mixed_takes_blended_cells_off_the_edge():
+def test_drop_key_mixed_takes_blended_cells_off_the_edge() -> None:
     sprite = toy_sprite()
     dirty = np.pad(sprite, ((0, 0), (1, 1), (0, 0)))
-    blend = (*[(a + b) // 2 for a, b in zip(LINE, KEY)], 255)        # half line colour, half key
+    blend = (*[(a + b) // 2 for a, b in zip(LINE, KEY, strict=True)], 255)        # half line colour, half key
     dirty[3, 0] = blend       # beside a line cell that is itself on the edge: the blend goes
-    dirty[14, 2] = blend      # beside a line cell with colour all around it: it takes the line colour, the outline stays whole
+    # beside a line cell with colour all around it: it takes the line colour, the outline stays whole
+    dirty[14, 2] = blend
     assert pg.drop_key_mixed(dirty, KEY) == {"removed": 1, "darkened": 1}
     assert not dirty[3, 0, 3] and tuple(dirty[14, 2]) == (*LINE, 255)
     grown = sprite.copy()
@@ -147,10 +167,11 @@ def test_drop_key_mixed_takes_blended_cells_off_the_edge():
     assert same(dirty[:, 1:-1], grown)
 
 
-def test_drop_key_tinted_takes_a_rare_tinted_edge_colour_out_of_the_sprite():
+def test_drop_key_tinted_takes_a_rare_tinted_edge_colour_out_of_the_sprite() -> None:
     sprite = toy_sprite()
     tinted = sprite.copy()
-    stain = tuple(round(0.75 * a + 0.25 * b) for a, b in zip(LINE, KEY))     # the outline's colour with a quarter of key
+    # the outline's colour with a quarter of key
+    stain = tuple(round(0.75 * a + 0.25 * b) for a, b in zip(LINE, KEY, strict=True))
     tinted[12, 2, :3] = stain
     tinted[20, 13, :3] = stain
     assert pg.drop_key_tinted(tinted, KEY) == 2 and same(tinted, sprite)
@@ -166,7 +187,7 @@ def test_drop_key_tinted_takes_a_rare_tinted_edge_colour_out_of_the_sprite():
     assert pg.drop_key_tinted(inside, KEY) == 0 and same(inside, kept)
 
 
-def test_islands_and_single_holes():
+def test_islands_and_single_holes() -> None:
     sprite = toy_sprite()
     canvas = on_canvas(sprite, (26, 28), (5, 2))
     noisy = canvas.copy()
@@ -178,7 +199,7 @@ def test_islands_and_single_holes():
     assert tuple(holed[12, 12, :3]) in {tuple(canvas[y, x, :3]) for y, x in ((11, 12), (13, 12), (12, 11), (12, 13))}
 
 
-def test_enlarge_crop_and_feet_point():
+def test_enlarge_crop_and_feet_point() -> None:
     sprite = toy_sprite()
     picture = pg.enlarge(sprite, 4, (90, 90, 102), margin=2)
     assert picture.shape == ((24 + 4) * 4, (16 + 4) * 4, 3)
@@ -198,14 +219,14 @@ def test_enlarge_crop_and_feet_point():
 SCALE, CORNER, SIZE, ROOM = 8, (203, 47), (640, 360), (6, 4)      # the room's corner on the frame; cells of room
 
 
-def poses() -> list[np.ndarray]:
+def poses() -> list[RGBA]:
     sprite = toy_sprite()
     canvas = (16 + 2 * ROOM[0], 24 + 2 * ROOM[1])
     rest, up = on_canvas(sprite, canvas, ROOM), on_canvas(sprite, canvas, (ROOM[0], ROOM[1] - 1))
     return [rest, up, with_arm(rest, (ROOM[0] + 12, ROOM[1] + 11)), with_arm(up, (ROOM[0] + 12, ROOM[1] + 10))]
 
 
-def test_snap_frame_reads_a_frame_on_the_lattice_and_locks_its_colours():
+def test_snap_frame_reads_a_frame_on_the_lattice_and_locks_its_colours() -> None:
     sprite = toy_sprite()
     palette = pg.palette_of(sprite)
     for pose in poses():
@@ -216,19 +237,20 @@ def test_snap_frame_reads_a_frame_on_the_lattice_and_locks_its_colours():
         assert same(got, pose) and report == {"cells": int((pose[..., 3] > 0).sum()), "notFlat": 0, "keyMixed": 0}
 
 
-def test_snap_frame_unmixes_the_key_from_the_edge_cells():
+def test_snap_frame_unmixes_the_key_from_the_edge_cells() -> None:
     sprite = toy_sprite()
     palette = pg.palette_of(sprite)
     pose = poses()[0]
     cols, rows = pose.shape[1], pose.shape[0]
 
-    def with_cell(row, col, colour):
+    def with_cell(row: int, col: int, colour: Any) -> RGBA:
         frame = video_frame(pose, SCALE, CORNER, SIZE)[..., :3].copy()
-        frame[CORNER[1] + row * SCALE:CORNER[1] + (row + 1) * SCALE, CORNER[0] + col * SCALE:CORNER[0] + (col + 1) * SCALE] = colour
+        y0, x0 = CORNER[1] + row * SCALE, CORNER[0] + col * SCALE
+        frame[y0:y0 + SCALE, x0:x0 + SCALE] = colour
         return frame
 
-    def blend(colour, share):
-        return [round((1 - share) * a + share * b) for a, b in zip(colour, KEY)]
+    def blend(colour: tuple[int, int, int], share: float) -> list[int]:
+        return [round((1 - share) * a + share * b) for a, b in zip(colour, KEY, strict=True)]
 
     row, col = ROOM[1] + 14, ROOM[0] + 2                          # a cell of the body's outline
     assert tuple(pose[row, col]) == (*LINE, 255)
@@ -238,34 +260,40 @@ def test_snap_frame_unmixes_the_key_from_the_edge_cells():
     got, report = pg.snap_frame(covered, CORNER[0], CORNER[1], cols, rows, SCALE, KEY, palette)
     assert same(got, pose) and report["keyMixed"] == 1            # unmixed: the outline's colour again
     beside = with_cell(row, col - 1, blend(LINE, 0.55))           # a cell outside the outline, more key than figure:
-    assert (np.abs(np.asarray(blend(LINE, 0.55)) - np.asarray(KEY)) ** 2).sum() ** 0.5 > pg.VIDEO_KEY_DISTANCE  # it counts as figure
+    # it counts as figure
+    assert (np.abs(np.asarray(blend(LINE, 0.55)) - np.asarray(KEY)) ** 2).sum() ** 0.5 > pg.VIDEO_KEY_DISTANCE
     got, report = pg.snap_frame(beside, CORNER[0], CORNER[1], cols, rows, SCALE, KEY, palette)
     assert same(got, pose) and report["keyMixed"] == 1            # it goes
     best, share = pg.unmix_edge([COLOURS[3], blend(COLOURS[4], 0.3)], KEY, palette)
-    assert [tuple(palette[i]) for i in best] == [COLOURS[3], COLOURS[4]] and share[0] == 0 and abs(share[1] - 0.3) < 0.02
+    assert [tuple(palette[i]) for i in best] == [COLOURS[3], COLOURS[4]]
+    assert share[0] == 0 and abs(share[1] - 0.3) < 0.02
 
 
-def test_lattice_shift_finds_a_moved_lattice_and_prefers_the_jobs_own():
+def test_lattice_shift_finds_a_moved_lattice_and_prefers_the_jobs_own() -> None:
     pose = poses()[0]
     cols, rows = pose.shape[1], pose.shape[0]
     palette = pg.palette_of(toy_sprite())
     frame = video_frame(pose, SCALE, CORNER, SIZE)[..., :3]
     assert pg.lattice_shift(frame, CORNER[0], CORNER[1], cols, rows, SCALE, KEY) == (0, 0)
-    nudged = video_frame(pose, SCALE, (CORNER[0] + 1, CORNER[1] - 1), SIZE)[..., :3]     # the cells' inner parts stay flat
+    # the cells' inner parts stay flat
+    nudged = video_frame(pose, SCALE, (CORNER[0] + 1, CORNER[1] - 1), SIZE)[..., :3]
     assert pg.lattice_shift(nudged, CORNER[0], CORNER[1], cols, rows, SCALE, KEY) == (0, 0)
     moved = video_frame(pose, SCALE, (CORNER[0] + 4, CORNER[1] + 4), SIZE)[..., :3]      # half a cell off
     shift = pg.lattice_shift(moved, CORNER[0], CORNER[1], cols, rows, SCALE, KEY)
     at_job = pg.snap_frame(moved, CORNER[0], CORNER[1], cols, rows, SCALE, KEY, palette)[1]
     at_shift = pg.snap_frame(moved, CORNER[0] + shift[0], CORNER[1] + shift[1], cols, rows, SCALE, KEY, palette)[1]
     assert shift != (0, 0) and at_shift["notFlat"] == 0 < at_job["notFlat"]
-    before = video_frame(pose, SCALE, (CORNER[0] - 3, CORNER[1] - 3), SIZE)[..., :3]     # the lattice lies before the job's
+    # the lattice lies before the job's
+    before = video_frame(pose, SCALE, (CORNER[0] - 3, CORNER[1] - 3), SIZE)[..., :3]
     back = pg.lattice_shift(before, CORNER[0], CORNER[1], cols, rows, SCALE, KEY)
-    assert -SCALE // 2 < back[0] < 0 and -SCALE // 2 < back[1] < 0                       # a shift backwards, not 5 px forward
+    # a shift backwards, not 5 px forward
+    assert -SCALE // 2 < back[0] < 0 and -SCALE // 2 < back[1] < 0
     read = pg.snap_frame(before, CORNER[0] + back[0], CORNER[1] + back[1], cols, rows, SCALE, KEY, palette)[0]
-    assert same(read, pose)                                                              # every cell where the pose has it
+    # every cell where the pose has it
+    assert same(read, pose)
 
 
-def test_find_cycle_and_the_picks():
+def test_find_cycle_and_the_picks() -> None:
     four = poses()
     clip = [four[0]] * 6 + [four[(i // 3) % 4] for i in range(60)] + [four[0]] * 6
     cycle = pg.find_cycle(clip)
@@ -282,7 +310,7 @@ def test_find_cycle_and_the_picks():
     assert pg.pick_motion(action, 3, first=5, last=10) == sorted(pg.pick_motion(action, 3, first=5, last=10))
 
 
-def test_head_lock_puts_the_sprites_head_back_and_leaves_another_head_alone():
+def test_head_lock_puts_the_sprites_head_back_and_leaves_another_head_alone() -> None:
     sprite = toy_sprite()
     head = np.zeros(sprite.shape[:2], dtype=bool)
     head[:HEAD_ROWS] = sprite[:HEAD_ROWS, :, 3] > 0
@@ -294,7 +322,8 @@ def test_head_lock_puts_the_sprites_head_back_and_leaves_another_head_alone():
     report = pg.head_lock(boiled, sprite, head, ROOM, line=LINE)
     assert report["locked"] and report["offset"] == [0, -1] and same(boiled, up)
     other = up.copy()
-    other[ROOM[1] - 1:ROOM[1] - 1 + HEAD_ROWS][other[ROOM[1] - 1:ROOM[1] - 1 + HEAD_ROWS, :, 3] > 0] = (*COLOURS[4], 255)
+    band = other[ROOM[1] - 1:ROOM[1] - 1 + HEAD_ROWS]
+    band[band[..., 3] > 0] = (*COLOURS[4], 255)
     before = other.copy()
     report = pg.head_lock(other, sprite, head, ROOM, line=LINE)
     assert not report["locked"] and report["share"] < pg.LOCK_SHARE and same(other, before)
@@ -302,10 +331,11 @@ def test_head_lock_puts_the_sprites_head_back_and_leaves_another_head_alone():
 
 # --------------------------------------------------------------------------- a master and what is made from it
 
-def test_fewer_colours_keeps_every_hue_and_is_the_same_on_every_run():
+def test_fewer_colours_keeps_every_hue_and_is_the_same_on_every_run() -> None:
     rng = np.random.default_rng(7)
     ramps = [np.clip(np.asarray(base) + rng.integers(-6, 7, size=(40, 3)), 0, 255) for base in
-             ((20, 24, 60), (60, 34, 20), (8, 8, 10), (230, 200, 170), (200, 30, 40))]       # navy, brown, black, skin, red
+             # navy, brown, black, skin, red
+             ((20, 24, 60), (60, 34, 20), (8, 8, 10), (230, 200, 170), (200, 30, 40))]
     colours = np.concatenate(ramps).astype(np.uint8)
     out = pg.fewer_colours(colours, 5)
     assert out.shape == colours.shape and len(np.unique(out, axis=0)) == 5
@@ -327,7 +357,7 @@ def test_fewer_colours_keeps_every_hue_and_is_the_same_on_every_run():
     assert pg.fewer_colours(few, 4, common=True)[-1].tolist() in few.tolist()
 
 
-def boxed(width: int = 10, height: int = 12) -> np.ndarray:
+def boxed(width: int = 10, height: int = 12) -> RGBA:
     """A box of one flat colour with a closed outline, two eyes of one cell each (row 3) and a belt of one row (7)."""
     sprite = np.zeros((height, width, 4), dtype=np.uint8)
     sprite[...] = (*COLOURS[0], 255)
@@ -337,7 +367,7 @@ def boxed(width: int = 10, height: int = 12) -> np.ndarray:
     return sprite
 
 
-def outline_faults(sprite: np.ndarray) -> tuple[int, int]:
+def outline_faults(sprite: RGBA) -> tuple[int, int]:
     """Cells of the line colour that do not touch the outside, and cells on the edge that are not the line colour."""
     opaque = sprite[..., 3] > 0
     inked = opaque & (sprite[..., :3] == np.asarray(LINE, np.uint8)).all(axis=2)
@@ -345,20 +375,24 @@ def outline_faults(sprite: np.ndarray) -> tuple[int, int]:
     return int((inked & ~edge).sum()), int((edge & ~inked).sum())
 
 
-def test_doubling_cost_is_dear_across_an_eye_or_a_belt_and_cheap_across_flat_colour():
+def test_doubling_cost_is_dear_across_an_eye_or_a_belt_and_cheap_across_flat_colour() -> None:
     sprite = boxed()
     cost = pg.doubling_cost(sprite, LINE)
-    assert int(cost.argmax()) == 7 and cost[7] > 8.0                                 # the belt: eight cells of a one-row line
-    assert cost[3] > cost[4] + 1.0 and cost[4] == cost[5] == cost[6] == cost.min()   # the eyes; flat colour between them and the belt
-    assert cost[0] < 3.0 and cost[11] < 3.0                  # the outline's own rows: the inside grows there, not the line
+    # the belt: eight cells of a one-row line
+    assert int(cost.argmax()) == 7 and cost[7] > 8.0
+    # the eyes; flat colour between them and the belt
+    assert cost[3] > cost[4] + 1.0 and cost[4] == cost[5] == cost[6] == cost.min()
+    # the outline's own rows: the inside grows there, not the line
+    assert cost[0] < 3.0 and cost[11] < 3.0
     plain = pg.doubling_cost(sprite)                         # no outline colour known: the line would be doubled
     assert plain[0] > 8.0 and plain[11] > 8.0 and (plain[1:11] == cost[1:11]).all()
 
 
-def test_add_rows_doubles_the_rows_that_show_least_evenly_and_redraws_nothing():
+def test_add_rows_doubles_the_rows_that_show_least_evenly_and_redraws_nothing() -> None:
     sprite = boxed()
     taller, rows = pg.add_rows(sprite, 2, LINE)
-    assert taller.shape == (14, 10, 4) and rows == [5, 6]                              # one row in each half, neither the eyes nor the belt
+    # one row in each half, neither the eyes nor the belt
+    assert taller.shape == (14, 10, 4) and rows == [5, 6]
     assert same(np.delete(taller, [row + 1 + k for k, row in enumerate(rows)], axis=0), sprite)
     assert int((taller[..., :3] == COLOURS[3]).all(axis=2).sum()) == 2                # the eyes are one cell each
     assert int((taller[..., :3] == COLOURS[2]).all(axis=2).any(axis=1).sum()) == 1    # the belt is one row
@@ -368,12 +402,14 @@ def test_add_rows_doubles_the_rows_that_show_least_evenly_and_redraws_nothing():
     assert pg.add_rows(sprite, 99, LINE)[0].shape[0] == 24                             # at most every row once
 
 
-def test_add_rows_and_add_columns_keep_the_outline_one_cell_thick():
+def test_add_rows_and_add_columns_keep_the_outline_one_cell_thick() -> None:
     sprite = boxed()
-    every, rows = pg.add_rows(sprite, 12, LINE)                                        # every row doubled, the outline's too
+    every, rows = pg.add_rows(sprite, 12, LINE)                    # every row doubled, the outline's too
     assert every.shape == (24, 10, 4) and rows == list(range(12)) and outline_faults(every) == (0, 0)
-    assert tuple(every[1, 4]) == (*COLOURS[0], 255) and tuple(every[1, 0]) == (*LINE, 255)     # under the top line: the inside
-    assert outline_faults(pg.add_rows(sprite, 12)[0]) == (16, 0)                       # without the colour: a line two cells thick
+    # under the top line: the inside
+    assert tuple(every[1, 4]) == (*COLOURS[0], 255) and tuple(every[1, 0]) == (*LINE, 255)
+    # without the colour: a line two cells thick
+    assert outline_faults(pg.add_rows(sprite, 12)[0]) == (16, 0)
     toy = toy_sprite()
     wider, columns = pg.add_columns(toy, 3, LINE)
     assert wider.shape == (24, 19, 4) and len(columns) == 3 and outline_faults(wider) == (0, 0)
@@ -381,7 +417,7 @@ def test_add_rows_and_add_columns_keep_the_outline_one_cell_thick():
     assert set(map(tuple, pg.palette_of(wider).tolist())) == set(map(tuple, pg.palette_of(toy).tolist()))
 
 
-def test_boots_are_the_feet_and_a_blade_on_the_ground_does_not_move_them():
+def test_boots_are_the_feet_and_a_blade_on_the_ground_does_not_move_them() -> None:
     sprite = toy_sprite()
     assert pg.boots(sprite) == (7.5, 23) and pg.feet_runs(sprite) == ([(2, 5), (10, 13)], 23)
     assert pg.boots(toy_sprite(12, 24)) == (5.5, 23)           # legs three cells wide are feet too
@@ -392,7 +428,7 @@ def test_boots_are_the_feet_and_a_blade_on_the_ground_does_not_move_them():
     assert pg.boots(staff) == (3 + 7.5, 23)
 
 
-def test_drop_key_near_takes_what_is_still_nearly_key_off_the_edge():
+def test_drop_key_near_takes_what_is_still_nearly_key_off_the_edge() -> None:
     sprite = toy_sprite()
     spoiled = np.pad(sprite, ((0, 0), (0, 2), (0, 0)))
     spoiled[10:14, 16] = (230, 40, 220, 255)                   # nearly magenta, on the edge
@@ -401,23 +437,26 @@ def test_drop_key_near_takes_what_is_still_nearly_key_off_the_edge():
     assert pg.drop_key_near(sprite.copy(), KEY) == 0
 
 
-def test_drop_key_mixed_makes_a_half_covered_outline_cell_an_outline_cell_again():
+def test_drop_key_mixed_makes_a_half_covered_outline_cell_an_outline_cell_again() -> None:
     sprite = toy_sprite()
     half = sprite.copy()
     half[12, 2, :3] = (np.asarray(LINE) + np.asarray(KEY)) // 2            # the outline's colour, half key
     kept = half.copy()
     assert pg.drop_key_mixed(kept, KEY, line=LINE) == {"removed": 0, "darkened": 1} and same(kept, sprite)
     alone = half.copy()                                        # without the line colour the cell is judged by its inner
-    assert pg.drop_key_mixed(alone, KEY) == {"removed": 0, "darkened": 0} and same(alone, half)     # neighbours: no blend of those
+    # neighbours: no blend of those
+    assert pg.drop_key_mixed(alone, KEY) == {"removed": 0, "darkened": 0} and same(alone, half)
     assert pg.drop_key_mixed(sprite.copy(), KEY, line=LINE) == {"removed": 0, "darkened": 0}
 
 
-def test_drop_key_spill_unmixes_edge_cells_that_carry_key_by_the_gates_measure():
+def test_drop_key_spill_unmixes_edge_cells_that_carry_key_by_the_gates_measure() -> None:
     green = (0, 255, 0)
     sprite = toy_sprite()
     assert pg.drop_key_spill(sprite.copy(), green) == {"removed": 0, "recoloured": 0}
-    assert pg.key_lead(np.asarray([(40, 90, 40), (200, 44, 52), (120, 120, 120)]), green).tolist() == [50.0, -156.0, 0.0]
-    assert pg.key_lead(np.asarray([(186, 12, 33), (200, 60, 190)]), KEY).tolist() == [0.0, 130.0]      # a crimson is no magenta
+    leads = pg.key_lead(np.asarray([(40, 90, 40), (200, 44, 52), (120, 120, 120)]), green)
+    assert leads.tolist() == [50.0, -156.0, 0.0]
+    # a crimson is no magenta
+    assert pg.key_lead(np.asarray([(186, 12, 33), (200, 60, 190)]), KEY).tolist() == [0.0, 130.0]
     tinted = sprite.copy()
     skin = np.asarray(COLOURS[0], np.float32)
     tinted[0, 7, :3] = np.round(0.75 * skin + 0.25 * np.asarray(green))       # a lit edge cell, a quarter key
@@ -428,7 +467,7 @@ def test_drop_key_spill_unmixes_edge_cells_that_carry_key_by_the_gates_measure()
     assert float(pg.key_lead(tinted, green)[(tinted[..., 3] > 0) & pg.edge_mask(tinted[..., 3] > 0)].max()) <= pg.SPILL
 
 
-def test_drop_key_holes_opens_a_small_gap_inside_the_figure_and_leaves_a_patch_of_its_own_colour():
+def test_drop_key_holes_opens_a_small_gap_inside_the_figure_and_leaves_a_patch_of_its_own_colour() -> None:
     sprite = toy_sprite()
     gap = sprite.copy()
     gap[12, 7] = (184, 2, 182, 255)                            # one cell inside the body: key mixed with its neighbours
@@ -441,7 +480,7 @@ def test_drop_key_holes_opens_a_small_gap_inside_the_figure_and_leaves_a_patch_o
     assert pg.drop_key_holes(sprite.copy(), KEY) == 0
 
 
-def test_ink_key_mixed_inks_a_small_blend_of_line_and_key_and_leaves_a_patch():
+def test_ink_key_mixed_inks_a_small_blend_of_line_and_key_and_leaves_a_patch() -> None:
     sprite = toy_sprite()
     blend = tuple(int(v) for v in (np.asarray(LINE) + np.asarray(KEY)) // 2)
     gap = sprite.copy()
@@ -453,7 +492,7 @@ def test_ink_key_mixed_inks_a_small_blend_of_line_and_key_and_leaves_a_patch():
     assert pg.ink_key_mixed(sprite.copy(), KEY, LINE) == 0
 
 
-def test_rule_outline_takes_specks_off_and_draws_the_line_outside_a_bare_cell():
+def test_rule_outline_takes_specks_off_and_draws_the_line_outside_a_bare_cell() -> None:
     sprite = toy_sprite()
     again, report = pg.rule_outline(sprite)
     assert same(again, sprite) and report["closed"] and report["lineCellsAdded"] == 0 and report["offset"] == [0, 0]
@@ -461,8 +500,10 @@ def test_rule_outline_takes_specks_off_and_draws_the_line_outside_a_bare_cell():
     bare = sprite.copy()
     bare[12, 2, :3] = COLOURS[3]                               # a lit cell on the silhouette's edge
     closed, report = pg.rule_outline(bare)
-    assert report == {"line": list(LINE), "specks": 0, "bareCells": 1, "lineCellsAdded": 1, "closed": True, "offset": [0, 0]}
-    assert tuple(closed[12, 1]) == (*LINE, 255) and tuple(closed[12, 2, :3]) == COLOURS[3]      # outside it: nothing is lost
+    assert report == {"line": list(LINE), "specks": 0, "bareCells": 1, "lineCellsAdded": 1, "closed": True,
+                      "offset": [0, 0]}
+    # outside it: nothing is lost
+    assert tuple(closed[12, 1]) == (*LINE, 255) and tuple(closed[12, 2, :3]) == COLOURS[3]
     speck = np.pad(sprite, ((0, 0), (0, 3), (0, 0)))
     speck[12, 16] = (*LINE, 255)                               # hangs on the figure by one side
     cleaned, report = pg.rule_outline(speck)
@@ -481,7 +522,7 @@ def test_rule_outline_takes_specks_off_and_draws_the_line_outside_a_bare_cell():
         pg.rule_outline(np.zeros((4, 4, 4), dtype=np.uint8))
 
 
-def test_fit_lattice_finds_a_sprite_in_a_moved_picture_and_read_lattice_reads_it():
+def test_fit_lattice_finds_a_sprite_in_a_moved_picture_and_read_lattice_reads_it() -> None:
     sprite = toy_sprite()
     cells = on_canvas(sprite, (40, 40), (9, 6))
     picture = lattice_picture(cells, 16, (640, 640), shift=(5, -3))
@@ -498,7 +539,7 @@ def test_fit_lattice_finds_a_sprite_in_a_moved_picture_and_read_lattice_reads_it
     assert pg.fit_lattice(picture, other, 16, (9, 6))["share"] < 0.2            # another figure is not found there
 
 
-def test_to_palette_takes_near_colours_to_the_palette_and_keeps_a_few_new_ones():
+def test_to_palette_takes_near_colours_to_the_palette_and_keeps_a_few_new_ones() -> None:
     palette = np.asarray([LINE, *COLOURS], np.uint8)
     colours = np.asarray([(26, 17, 13), COLOURS[2], (10, 200, 200), (12, 204, 198), (250, 250, 250)], np.uint8)
     out, new = pg.to_palette(colours, palette, extra=2)
@@ -508,7 +549,7 @@ def test_to_palette_takes_near_colours_to_the_palette_and_keeps_a_few_new_ones()
     assert len(empty) == 0 and new == 0
 
 
-def test_to_palette_with_no_new_colours_takes_every_colour_to_the_palette():
+def test_to_palette_with_no_new_colours_takes_every_colour_to_the_palette() -> None:
     palette = np.asarray([LINE, *COLOURS], np.uint8)
     colours = np.asarray([(10, 200, 200), (250, 250, 250), COLOURS[1]], np.uint8)
     out, new = pg.to_palette(colours, palette, extra=0)

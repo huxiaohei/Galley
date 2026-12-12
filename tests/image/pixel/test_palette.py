@@ -1,7 +1,6 @@
-"""Tests for shared/forge_palette.py (module B04-palette-pixel, tasks B04-T1 and B04-T2).
+"""``galley.image.pixel.palette`` 的测试（上游模块 B04-palette-pixel，任务 B04-T1 和 B04-T2）。
 
-Every image here is synthetic and seeded. The canonical module is tested; the
-vendored copy in generate2dsprite is kept identical by tests/test_vendored_sync.py.
+上游：tests/test_forge_palette.py（agent-sprite-forge 0.7.0）。这里的图全是合成的、固定种子的。
 """
 from __future__ import annotations
 
@@ -10,21 +9,28 @@ import os
 import struct
 import subprocess
 import sys
+import types
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 from PIL import Image
 
-from tests.forge_testutils import REPO_ROOT, assert_valid_contract, load_script, load_shared
+from galley.anim import matte
 from galley.core import files
+from galley.image import raster as fc
+from galley.image.pixel import palette as fp
+from tests.forge_testutils import assert_valid_contract
 
-fp = load_shared("forge_palette")
-fc = load_shared("forge_core")
+type RGBA = NDArray[np.uint8]
 
 
 # --------------------------------------------------------------------------- synthetic art
 
-def shaded_sprite(seed: int = 0, size: int = 40, *, noise: float = 0.0, flip_hue: bool = False) -> np.ndarray:
+def shaded_sprite(seed: int = 0, size: int = 40, *, noise: float = 0.0, flip_hue: bool = False) -> RGBA:
     """A round, outlined, shaded body with a soft-free binary alpha edge."""
     rng = np.random.default_rng(seed)
     y, x = np.mgrid[0:size, 0:size].astype(np.float64)
@@ -43,7 +49,7 @@ def shaded_sprite(seed: int = 0, size: int = 40, *, noise: float = 0.0, flip_hue
     return pixels
 
 
-def soft_sprite(size: int = 48) -> np.ndarray:
+def soft_sprite(size: int = 48) -> NDArray[np.float64]:
     """Float RGBA (0..255) with smooth colour ramps and a soft alpha edge band (for clips)."""
     y, x = np.mgrid[0:size, 0:size].astype(np.float64)
     centre = (size - 1) / 2
@@ -57,7 +63,7 @@ def soft_sprite(size: int = 48) -> np.ndarray:
     return out
 
 
-def noisy_clip(seed: int, frames: int = 12, sigma: float = 3.0) -> list[np.ndarray]:
+def noisy_clip(seed: int, frames: int = 12, sigma: float = 3.0) -> list[RGBA]:
     """A static sprite under per-frame noise (decoded-video-like), RGB sigma ``sigma`` and alpha sigma 10."""
     base = soft_sprite()
     rng = np.random.default_rng(seed)
@@ -70,7 +76,7 @@ def noisy_clip(seed: int, frames: int = 12, sigma: float = 3.0) -> list[np.ndarr
     return clip
 
 
-def png_bytes(rgba: np.ndarray, folder) -> bytes:
+def png_bytes(rgba: RGBA, folder: Path) -> bytes:
     """The bytes forge_core.save_png writes for ``rgba`` (what a CLI would publish)."""
     target = folder / "encoded.png"
     fc.save_png(rgba, target)
@@ -80,7 +86,8 @@ def png_bytes(rgba: np.ndarray, folder) -> bytes:
 
 
 def png_chunks(data: bytes) -> dict[str, bytes]:
-    chunks, offset = {}, 8
+    chunks: dict[str, bytes] = {}
+    offset = 8
     while offset < len(data):
         length = struct.unpack(">I", data[offset:offset + 4])[0]
         kind = data[offset + 4:offset + 8].decode("ascii")
@@ -92,16 +99,15 @@ def png_chunks(data: bytes) -> dict[str, bytes]:
 # --------------------------------------------------------------------------- OKLab
 
 @pytest.mark.parametrize("shape", [(1, 3), (2, 3), (7, 3), (4096, 3), (24, 17, 3), (5, 1, 3)])
-def test_to_oklab_matches_forge_matte_bit_for_bit(shape):
+def test_to_oklab_matches_forge_matte_bit_for_bit(shape: tuple[int, ...]) -> None:
     """forge_matte keeps a private _to_oklab; the two must be interchangeable at integration."""
-    forge_matte = load_shared("forge_matte")
     colours = np.random.default_rng(len(shape) * 1000 + shape[0]).integers(0, 256, shape).astype(np.uint8)
     ours = fp.to_oklab(colours)
     assert ours.dtype == np.float32
-    assert np.array_equal(ours, forge_matte._to_oklab(colours))
+    assert np.array_equal(ours, matte._to_oklab(colours))
 
 
-def test_from_oklab_round_trips_8bit_colours():
+def test_from_oklab_round_trips_8bit_colours() -> None:
     levels = np.arange(0, 256, 3, dtype=np.uint8)
     grid = np.stack(np.meshgrid(levels, levels, levels, indexing="ij"), axis=-1).reshape(-1, 3)
     extremes = np.array([[0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 0], [0, 0, 255], [1, 0, 0]], np.uint8)
@@ -113,7 +119,7 @@ def test_from_oklab_round_trips_8bit_colours():
     assert abs(float(white[0]) - 1.0) < 1e-4 and abs(float(white[1])) < 1e-4 and abs(float(white[2])) < 1e-4
 
 
-def test_from_oklab_clips_out_of_gamut():
+def test_from_oklab_clips_out_of_gamut() -> None:
     assert fp.from_oklab([[1.4, 0.0, 0.0]]).tolist() == [[255, 255, 255]]
     assert fp.from_oklab([[-0.2, 0.0, 0.0]]).tolist() == [[0, 0, 0]]
     vivid = fp.from_oklab([[0.6, 0.4, 0.0]])  # far outside sRGB
@@ -122,7 +128,7 @@ def test_from_oklab_clips_out_of_gamut():
 
 # --------------------------------------------------------------------------- build_palette
 
-def test_kmeans_deterministic(tmp_path):
+def test_kmeans_deterministic(tmp_path: Path) -> None:
     """B04-T1: same samples and seed -> the same palette, whatever the sample order or process."""
     frames = [shaded_sprite(seed, noise=4.0) for seed in range(3)]
     first = fp.build_palette(frames, 12, seed=3)
@@ -134,12 +140,12 @@ def test_kmeans_deterministic(tmp_path):
     lightness = fp.to_oklab(first.rgb)[:, 0]
     assert np.all(np.diff(lightness) >= 0), "learned colours are ordered darkest first"
     script = ("import sys, json, numpy as np; from galley.image.pixel import palette as fp; "
-              "pixels = np.load(sys.argv[2]); print(json.dumps(fp.build_palette(pixels, 12, seed=3).hex_colors))")
+              "pixels = np.load(sys.argv[1]); print(json.dumps(fp.build_palette(pixels, 12, seed=3).hex_colors))")
     samples = tmp_path / "samples.npy"
     np.save(samples, shuffled)
     outputs = set()
     for hash_seed in ("1", "2"):
-        result = subprocess.run([sys.executable, "-c", script, str(REPO_ROOT / "shared"), str(samples)],
+        result = subprocess.run([sys.executable, "-c", script, str(samples)], check=False,
                                 capture_output=True, text=True, timeout=120,
                                 env={**os.environ, "PYTHONHASHSEED": hash_seed, "PYTHONDONTWRITEBYTECODE": "1"})
         assert result.returncode == 0, result.stderr
@@ -147,7 +153,7 @@ def test_kmeans_deterministic(tmp_path):
     assert outputs == {json.dumps(first.hex_colors)}, "a fresh process gives the same palette"
 
 
-def test_build_palette_is_exact_for_art_with_few_colours():
+def test_build_palette_is_exact_for_art_with_few_colours() -> None:
     art = np.zeros((8, 8, 4), np.uint8)
     colours = [(10, 20, 30), (200, 40, 40), (40, 200, 40), (250, 250, 240), (90, 90, 160)]
     for row, colour in enumerate(colours):
@@ -161,7 +167,7 @@ def test_build_palette_is_exact_for_art_with_few_colours():
     assert palette.reserved == (False,) * 5
 
 
-def test_build_palette_reserved_colours_and_coverage_skipping():
+def test_build_palette_reserved_colours_and_coverage_skipping() -> None:
     art = shaded_sprite(1, noise=2.0)
     reserved = [(24, 20, 36), (255, 255, 255)]
     palette = fp.build_palette(art, 8, reserved=["#181424", "#ffffff"])
@@ -179,10 +185,10 @@ def test_build_palette_reserved_colours_and_coverage_skipping():
         fp.build_palette(art, 1, reserved=reserved)
 
 
-def test_build_palette_weights_steer_the_colours():
+def test_build_palette_weights_steer_the_colours() -> None:
     warm, cool = shaded_sprite(2, noise=3.0), shaded_sprite(3, noise=3.0, flip_hue=True)
 
-    def warm_share(palette):
+    def warm_share(palette: fp.Palette) -> int:
         lab = fp.to_oklab(palette.rgb).astype(np.float64)
         return int((lab[:, 2] > 0.02).sum())  # yellowish/orange colours
 
@@ -195,7 +201,7 @@ def test_build_palette_weights_steer_the_colours():
         fp.build_palette([warm, cool], 10, weights=[1.0])
 
 
-def test_build_palette_extends_a_locked_base_without_moving_it():
+def test_build_palette_extends_a_locked_base_without_moving_it() -> None:
     base = fp.build_palette(shaded_sprite(4), 6).replace(locked=True, name="hero")
     grown = fp.build_palette(shaded_sprite(5, flip_hue=True), 10, reserved=base)
     assert grown.colors[:len(base)] == base.colors
@@ -208,16 +214,17 @@ def test_build_palette_extends_a_locked_base_without_moving_it():
         fp.build_palette(shaded_sprite(5, flip_hue=True), 10, reserved=compact)
 
 
-def test_build_palette_refuses_empty_samples_and_bad_k():
+def test_build_palette_refuses_empty_samples_and_bad_k() -> None:
     empty = np.zeros((4, 4, 4), np.uint8)
     with pytest.raises(fp.PaletteError, match="no samples"):
         fp.build_palette(empty, 4)
-    for k in (0, 257, 2.5, True):
+    bad_k: list[Any] = [0, 257, 2.5, True]
+    for k in bad_k:
         with pytest.raises(fp.PaletteError):
             fp.build_palette(shaded_sprite(), k)
 
 
-def test_build_palette_bins_many_colours_quickly():
+def test_build_palette_bins_many_colours_quickly() -> None:
     rng = np.random.default_rng(11)
     photo = rng.integers(0, 256, (256, 256, 3)).astype(np.uint8)  # ~65k unique colours: binned path
     palette = fp.build_palette(photo, 32, max_samples=4096)
@@ -227,7 +234,7 @@ def test_build_palette_bins_many_colours_quickly():
 
 # --------------------------------------------------------------------------- lookup and index maps
 
-def test_nearest_index_exact_colours_ties_and_transparent_slot():
+def test_nearest_index_exact_colours_ties_and_transparent_slot() -> None:
     palette = fp.Palette(((0, 0, 0), (255, 255, 255), (255, 255, 255), (200, 0, 0)), transparent_index=3)
     colours = np.array([[0, 0, 0], [255, 255, 255], [250, 250, 250], [210, 0, 0]], np.uint8)
     index = fp.nearest_index(colours, palette)
@@ -238,7 +245,7 @@ def test_nearest_index_exact_colours_ties_and_transparent_slot():
     assert fp.nearest_index(image, palette).shape == image.shape[:2]
 
 
-def test_quantize_image_alpha_threshold_and_render_round_trip():
+def test_quantize_image_alpha_threshold_and_render_round_trip() -> None:
     palette = fp.Palette(((20, 20, 20), (220, 60, 60)))
     image = np.zeros((4, 4, 4), np.uint8)
     image[..., :3] = (210, 70, 60)
@@ -254,7 +261,7 @@ def test_quantize_image_alpha_threshold_and_render_round_trip():
         fp.render_indices(np.array([[7]]), palette)
 
 
-def test_cleanup_orphans_and_cleanup_alpha():
+def test_cleanup_orphans_and_cleanup_alpha() -> None:
     index = np.full((5, 5), 1, np.uint8)
     index[2, 2] = 2  # an orphan inside colour 1
     cleaned = fp.cleanup_orphans(index)
@@ -274,7 +281,7 @@ def test_cleanup_orphans_and_cleanup_alpha():
 
 # --------------------------------------------------------------------------- indexed PNG
 
-def test_indexed_roundtrip_exact(tmp_path):
+def test_indexed_roundtrip_exact(tmp_path: Path) -> None:
     """B04-T1: indices, palette and transparency survive an indexed PNG byte for byte."""
     frames = [shaded_sprite(seed, noise=3.0) for seed in range(4)]
     sheet = np.concatenate(frames, axis=1)
@@ -311,7 +318,7 @@ def test_indexed_roundtrip_exact(tmp_path):
     assert first.read_bytes() == target.read_bytes(), "byte-deterministic"
 
 
-def test_save_indexed_png_refuses_ambiguous_slots(tmp_path):
+def test_save_indexed_png_refuses_ambiguous_slots(tmp_path: Path) -> None:
     palette = fp.Palette(((0, 0, 0), (255, 255, 255)), transparent_index=0)
     index = np.array([[0, 1]], np.uint8)
     with pytest.raises(fp.PaletteError, match="transparent_index=0"):
@@ -330,7 +337,7 @@ def test_save_indexed_png_refuses_ambiguous_slots(tmp_path):
 
 
 
-def test_read_palette_accepts_common_shapes_and_refuses_others(tmp_path):
+def test_read_palette_accepts_common_shapes_and_refuses_others(tmp_path: Path) -> None:
     (tmp_path / "codeart.json").write_text(json.dumps({"colors": {"k": "#1a1c2c", "g": "#38b764"}}), "utf-8")
     assert fp.read_palette(tmp_path / "codeart.json").names == ("k", "g")
     (tmp_path / "list.json").write_text(json.dumps(["#000", "#ffffff"]), "utf-8")
@@ -354,7 +361,7 @@ def test_read_palette_accepts_common_shapes_and_refuses_others(tmp_path):
 
 # --------------------------------------------------------------------------- fit, lock
 
-def test_fit_report_measures_delta_e_and_off_palette_pixels():
+def test_fit_report_measures_delta_e_and_off_palette_pixels() -> None:
     palette = fp.Palette(((0, 0, 0), (255, 255, 255)))
     image = np.zeros((2, 2, 4), np.uint8)
     image[..., 3] = 255
@@ -372,7 +379,8 @@ def test_fit_report_measures_delta_e_and_off_palette_pixels():
     assert fp.fit_report(np.zeros((2, 2, 4), np.uint8), palette)["max_delta_e"] == 0.0
 
 
-def _gradient_art(start, stop, width=48, height=6):
+def _gradient_art(start: tuple[int, int, int], stop: tuple[int, int, int], width: int = 48,
+                  height: int = 6) -> RGBA:
     ramp = np.linspace(0.0, 1.0, width)[None, :, None]
     rgb = np.array(start, np.float64) + (np.array(stop, np.float64) - np.array(start, np.float64)) * ramp
     image = np.zeros((height, width, 4), np.uint8)
@@ -381,7 +389,7 @@ def _gradient_art(start, stop, width=48, height=6):
     return image
 
 
-def test_lock_keeps_prior_outputs_byte_identical(tmp_path):
+def test_lock_keeps_prior_outputs_byte_identical(tmp_path: Path) -> None:
     """B04-T1: sources recorded in a lock re-quantize to the same bytes after the palette grows."""
     hero = _gradient_art((40, 30, 90), (230, 200, 120))
     hero_path = tmp_path / "hero.png"
@@ -408,7 +416,7 @@ def test_lock_keeps_prior_outputs_byte_identical(tmp_path):
     assert fp.quantize_image(hero, view).max() < len(palette), "locked sources use only the locked indices"
 
 
-def test_lock_view_refuses_a_palette_that_moved(tmp_path):
+def test_lock_view_refuses_a_palette_that_moved(tmp_path: Path) -> None:
     palette = fp.Palette(((10, 10, 10), (200, 200, 200)))
     palette_path = tmp_path / "palette.json"
     fp.write_palette(palette, palette_path)
@@ -422,19 +430,20 @@ def test_lock_view_refuses_a_palette_that_moved(tmp_path):
     with pytest.raises(fp.PaletteError):
         fp.lock_view(fp.Palette(((10, 10, 10),)), lock)
     with pytest.raises(fp.PaletteError):
-        fp.lock_palette(palette, [image_path])  # needs the file to bind its sha256
+        not_a_path: Any = palette
+        fp.lock_palette(not_a_path, [image_path])  # needs the file to bind its sha256
     with pytest.raises(fp.PaletteError):
         fp.lock_palette(palette_path, [])
 
 
-def test_file_ref_on_another_drive_records_the_file_name(tmp_path, monkeypatch):
+def test_file_ref_on_another_drive_records_the_file_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "x.png"
     target.write_bytes(b"abc")
     monkeypatch.setattr(files, "portable_path", lambda path, base: "Z:/elsewhere/x.png")
     assert fp.file_ref(target, tmp_path)["path"] == "x.png"
 
 
-def test_manifest_path_and_file_ref_are_the_forge_core_promotions(tmp_path):
+def test_manifest_path_and_file_ref_are_the_forge_core_promotions(tmp_path: Path) -> None:
     """B04 request 1 (D30): the helpers moved to forge_core 1.1; the public forge_palette names stay as aliases."""
     assert fp.manifest_path is files.manifest_path and fp.file_ref is files.file_ref
     (tmp_path / "sub").mkdir()
@@ -446,13 +455,13 @@ def test_manifest_path_and_file_ref_are_the_forge_core_promotions(tmp_path):
 
 # --------------------------------------------------------------------------- sequences (B04-T2)
 
-def _plain(frames, palette):
+def _plain(frames: Sequence[RGBA], palette: fp.Palette) -> list[NDArray[Any]]:
     """Per-frame nearest quantizing with the same cleanup the sequence quantizer uses."""
     return [fp.cleanup_alpha(fp.cleanup_orphans(fp.quantize_image(frame, palette), 1)) for frame in frames]
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
-def test_hysteresis_cuts_noise_flips(seed):
+def test_hysteresis_cuts_noise_flips(seed: int) -> None:
     """B04-T2 (game-opus55 exp_hysteresis: -45%): noise flips fall by at least 40% at decoded-video noise."""
     clip = noisy_clip(seed)
     palette = fp.build_palette(clip, 16)
@@ -468,10 +477,9 @@ def test_hysteresis_cuts_noise_flips(seed):
 OPUS55_CLIP, OPUS55_SEGMENT_FRAMES = "a_homura_idle", 24  # the study's clip and its frame cap (segment 44:92:2)
 
 
-def _opus55_root():
-    """The game-opus55 checkout named by FORGE_BENCH_OPUS55; None when unset or when its pixelate tool or palette is missing."""
-    from pathlib import Path
-
+def _opus55_root() -> Path | None:
+    """The game-opus55 checkout named by FORGE_BENCH_OPUS55; None when unset or when its pixelate tool or palette
+    is missing."""
     if not os.environ.get("FORGE_BENCH_OPUS55"):
         return None
     root = Path(os.environ["FORGE_BENCH_OPUS55"])
@@ -479,14 +487,12 @@ def _opus55_root():
     return root if all(path.is_file() for path in needed) else None
 
 
-def _opus55_study_frames(root):
+def _opus55_study_frames(root: Path) -> tuple[Any, list[Any], list[Any]]:
     """The study's frames, prepared by the game's own pixelate.prep_vframes, read only.
 
     Like exp_hysteresis.py, the tool's source is executed from text (never imported from its folder, so no
     bytecode cache is written there) with its one directory creation removed; prep_vframes only reads the
     raw video frames. Returns the game module, the (rgb float 0..255, alpha 0..1) frames and its palette."""
-    import types
-
     source = (root / "tools" / "pixelate.py").read_text(encoding="utf-8")
     assert source.count("os.makedirs(PROC, exist_ok=True)") == 1, "pixelate.py changed: review the bench first"
     game = types.ModuleType("forge_bench_pixelate_ro")
@@ -503,7 +509,7 @@ def _opus55_study_frames(root):
 
 
 @pytest.mark.bench
-def test_bench_hysteresis_on_the_game_opus55_clip():
+def test_bench_hysteresis_on_the_game_opus55_clip() -> None:
     """B04-T2 on the real clip (opt-in, -m bench): the game-opus55 a_homura_idle study clip (25 frames of
     72x63 from its own video pipeline, 255-colour shipped palette). Harness check: the game's quantizer on the
     float frames reproduces the study's -45.1% noise flips. forge_palette on the 8-bit RGBA frames (what
@@ -518,7 +524,7 @@ def test_bench_hysteresis_on_the_game_opus55_clip():
     assert len(frames) == 25 and frames[0][1].shape == (63, 72)
     game_lab = game.to_oklab(np.array(colours, np.float32)).astype(np.float32)
 
-    def game_quantize(clip, hysteresis):
+    def game_quantize(clip: Sequence[Any], hysteresis: bool) -> list[Any]:
         maps, previous = [], None
         for rgb, alpha in clip:
             if hysteresis:
@@ -529,7 +535,7 @@ def test_bench_hysteresis_on_the_game_opus55_clip():
             previous = index
         return maps
 
-    def study_noise_flip(maps, clip):
+    def study_noise_flip(maps: Sequence[Any], clip: Sequence[Any]) -> float:
         labs = [game.to_oklab(rgb).astype(np.float32) for rgb, _alpha in clip]
         flips = []
         for second in range(1, len(maps)):
@@ -544,15 +550,16 @@ def test_bench_hysteresis_on_the_game_opus55_clip():
 
     clip = []
     for rgb, alpha in frames:  # 8-bit straight RGBA, rounded half-up, RGB zeroed under alpha 0
-        pixels = np.zeros(alpha.shape + (4,), np.uint8)
+        pixels = np.zeros((*alpha.shape, 4), np.uint8)
         pixels[..., :3] = np.floor(np.clip(rgb, 0, 255) + 0.5)
         pixels[..., 3] = np.floor(np.clip(alpha, 0, 1) * 255 + 0.5)
         pixels[pixels[..., 3] == 0] = 0
         clip.append(pixels)
-    palette = fp.Palette(tuple(tuple(int(value) for value in colour) for colour in colours), transparent_index=255)
+    palette = fp.Palette(tuple((int(r), int(g), int(b)) for r, g, b in colours), transparent_index=255)
     unseeded = fp.quantize_sequence(clip, palette, loop=False)
     eight_bit = [(pixels[..., :3].astype(np.float32), pixels[..., 3].astype(np.float32) / 255) for pixels in clip]
-    assert all(np.array_equal(ours, theirs) for ours, theirs in zip(unseeded, game_quantize(eight_bit, True)))
+    theirs_maps = game_quantize(eight_bit, True)
+    assert all(np.array_equal(ours, theirs) for ours, theirs in zip(unseeded, theirs_maps, strict=True))
     plain = [fp.cleanup_alpha(fp.cleanup_orphans(fp.quantize_image(pixels, palette), 1)) for pixels in clip]
     nearest, held = fp.flip_stats(plain, clip), fp.flip_stats(unseeded, clip)
     looped = fp.flip_stats(fp.quantize_sequence(clip, palette, loop=True), clip, loop=True)
@@ -564,7 +571,7 @@ def test_bench_hysteresis_on_the_game_opus55_clip():
     assert held["alpha_flip"] <= nearest["alpha_flip"]
 
 
-def test_hysteresis_switches_real_changes_at_once():
+def test_hysteresis_switches_real_changes_at_once() -> None:
     palette = fp.Palette(((200, 40, 40), (40, 40, 200), (20, 20, 20)))
     frames = []
     for step in range(5):
@@ -576,10 +583,10 @@ def test_hysteresis_switches_real_changes_at_once():
     assert [int(frame[3, 3]) for frame in out] == [0, 0, 0, 1, 1]
 
 
-def test_alpha_band_keeps_previous_opacity():
+def test_alpha_band_keeps_previous_opacity() -> None:
     palette = fp.Palette(((120, 120, 120),))
 
-    def frame(alpha):
+    def frame(alpha: int) -> RGBA:
         pixels = np.zeros((5, 5, 4), np.uint8)
         pixels[..., :3] = 120
         pixels[..., 3] = 255
@@ -593,14 +600,14 @@ def test_alpha_band_keeps_previous_opacity():
     assert opaque == [True, True, True, False, False, False, True, True]
 
 
-def test_loop_seeds_frame_zero_from_the_last_frame():
+def test_loop_seeds_frame_zero_from_the_last_frame() -> None:
     palette = fp.Palette(((100, 100, 100), (110, 110, 110)))
     lab = fp.to_oklab(palette.rgb).astype(np.float64)
     near_first = (104, 104, 104)  # slightly nearer index 0, but within the margin of index 1
     assert np.sum((fp.to_oklab(np.array(near_first, np.uint8)) - lab[0]) ** 2) < \
         np.sum((fp.to_oklab(np.array(near_first, np.uint8)) - lab[1]) ** 2)
 
-    def flat(colour):
+    def flat(colour: tuple[int, int, int]) -> RGBA:
         pixels = np.zeros((4, 4, 4), np.uint8)
         pixels[..., :3] = colour
         pixels[..., 3] = 255
@@ -614,23 +621,23 @@ def test_loop_seeds_frame_zero_from_the_last_frame():
     assert pingpong[0][0, 0] == 1, "a ping-pong's first frame follows frame 1"
 
 
-def test_pingpong_after_quantize_exact_mirror():
+def test_pingpong_after_quantize_exact_mirror() -> None:
     """B04-T2: ping-pong is applied after quantizing, so the way back is the way forth, pixel for pixel."""
     clip = noisy_clip(4, frames=6)
     palette = fp.build_palette(clip, 12)
     cycle = fp.quantize_sequence(clip, palette, pingpong=True)
     assert len(cycle) == 2 * len(clip) - 2
     forward, back = cycle[:len(clip)], cycle[len(clip):]
-    for mirrored, original in zip(back, forward[-2:0:-1]):
+    for mirrored, original in zip(back, forward[-2:0:-1], strict=True):
         assert mirrored is original
     separately = fp.quantize_sequence(clip + clip[-2:0:-1], palette, loop=True)
-    assert any(not np.array_equal(a, b) for a, b in zip(separately[len(clip):], forward[-2:0:-1])), \
+    assert any(not np.array_equal(a, b) for a, b in zip(separately[len(clip):], forward[-2:0:-1], strict=True)), \
         "quantizing the mirrored frames again would not give an exact mirror"
     assert len(fp.quantize_sequence(clip[:2], palette, pingpong=True)) == 2
     assert len(fp.quantize_sequence(clip[:1], palette, pingpong=True)) == 1
 
 
-def test_quantize_sequence_stats_and_validation():
+def test_quantize_sequence_stats_and_validation() -> None:
     clip = noisy_clip(5, frames=4)
     palette = fp.build_palette(clip, 8)
     frames, stats = fp.quantize_sequence(clip, palette, return_stats=True)
@@ -642,13 +649,13 @@ def test_quantize_sequence_stats_and_validation():
         fp.quantize_sequence([clip[0], clip[0][:10]], palette)
     with pytest.raises(fp.PaletteError):
         fp.quantize_sequence(clip, palette, alpha_band=(0.7, 0.2))
-    with pytest.raises(fp.PaletteError, match="fraction 0..1"):  # 0..255 belongs to quantize_image
+    with pytest.raises(fp.PaletteError, match=r"fraction 0\.\.1"):  # 0..255 belongs to quantize_image
         fp.quantize_sequence(clip, palette, alpha_threshold=128)
     with pytest.raises(fp.PaletteError):
         fp.quantize_sequence(clip, palette.replace(transparent_index=None))
 
 
-def test_flip_stats_counts_known_flips():
+def test_flip_stats_counts_known_flips() -> None:
     a = np.array([[1, 1], [255, 2]], np.uint8)
     b = np.array([[1, 3], [2, 2]], np.uint8)
     stats = fp.flip_stats([a, b])
@@ -660,7 +667,7 @@ def test_flip_stats_counts_known_flips():
 
 # --------------------------------------------------------------------------- variants and LUTs
 
-def test_variant_colors():
+def test_variant_colors() -> None:
     palette = fp.Palette(((24, 20, 36), (200, 120, 60), (240, 220, 180), (0, 0, 0)), transparent_index=3)
     assert fp.variant_colors(palette, "hitflash")[:3].tolist() == [[255, 255, 255]] * 3
     assert fp.variant_colors(palette, "silhouette", color="#102030")[:3].tolist() == [[16, 32, 48]] * 3
@@ -678,7 +685,7 @@ def test_variant_colors():
         fp.variant_colors(palette, "sparkle")
 
 
-def test_luts_snap_lut_image_and_palettize():
+def test_luts_snap_lut_image_and_palettize() -> None:
     palette = fp.Palette(((0, 0, 0), (255, 255, 255), (220, 40, 40), (40, 60, 200)))
     document = fp.luts(palette, skins={"skin-blue": {"2": "#2850c8"}}, snap=True)
     assert document["rows"] == ["identity", "hitflash", "frozen", "silhouette", "skin-blue"]
@@ -700,18 +707,18 @@ def test_luts_snap_lut_image_and_palettize():
 
 # --------------------------------------------------------------------------- grid detection
 
-def _upscaled(scale=6, pad=((2, 1), (3, 2))):
+def _upscaled(scale: int = 6, pad: tuple[tuple[int, int], tuple[int, int]] = ((2, 1), (3, 2))) -> RGBA:
     logical = np.zeros((10, 12, 4), np.uint8)
     logical[1:9, 2:10] = (200, 80, 40, 255)
     logical[3:6, 4:7] = (30, 30, 60, 255)
     logical[7, 8] = (240, 220, 120, 255)
     big = np.repeat(np.repeat(logical, scale, 0), scale, 1)
-    return np.pad(big, pad + ((0, 0),))
+    return np.pad(big, (*pad, (0, 0)))
 
 
 
 
-def test_grid_score_at_a_given_period():
+def test_grid_score_at_a_given_period() -> None:
     measured = fp.grid_score(_upscaled(), 6)
     assert measured == fp.detect_grid(_upscaled())
     assert fp.grid_score(_upscaled(), 6, phase=(3, 2))["phase"] == [3, 2]
@@ -722,7 +729,7 @@ def test_grid_score_at_a_given_period():
         fp.grid_score(_upscaled(), 1)
 
 
-def test_palette_files_round_trip_and_never_clobber(tmp_path):
+def test_palette_files_round_trip_and_never_clobber(tmp_path: Path) -> None:
     palette = fp.Palette(((26, 28, 44), (93, 39, 93), (255, 205, 117)), names=("ink", None, "high light"),
                          reserved=(True, False, False), transparent_index=255, locked=True,
                          source="test palette", name="Test")

@@ -1,89 +1,74 @@
-#!/usr/bin/env python3
-"""Keyer benchmark: report v2 tables 4-A (defects) and 4-B (stability, fidelity, speed) on a real clip.
+"""抠图基准：在真实视频上复现 report v2 的表 4-A（缺陷）和 4-B（稳定性、保真度、速度）。
 
-Opt-in and local: it reads FORGE_BENCH_CLIP (a video, or a directory of decoded
-frames named frame_0001.png ...) and, for the auto interior-despill rule, the
-optional reference still FORGE_BENCH_REFERENCE. Frames are 0-based; the
-default window 57:88 is report v2's 57-87.
+只在本机手动跑：读环境变量 FORGE_BENCH_CLIP（视频，或解码好的 frame_0001.png ... 目录），自动内部去溢色
+规则要的参考图从 FORGE_BENCH_REFERENCE 读（可不给）。帧号从 0 数；默认窗口 57:88 就是报告里的 57-87。
 
-    python tests/benchmarks/keyer_bench.py --clip <grok-native.mp4 or frames-raw dir> --reference <input.png> --frames 57:88
-    python -m pytest tests/benchmarks/keyer_bench.py -m bench
+    FORGE_BENCH_CLIP=<grok-native.mp4 或 frames-raw 目录> uv run pytest -s -m bench tests/benchmarks/keyer_bench.py
 
-Methods: ``legacy`` (cfed170 video keyer, despill 0.5: the report's Forge
-column), ``soft`` (soft_matte, auto interior despill: the frozen v13
-prototype), ``soft+hysteresis`` (plus temporal_alpha_hysteresis),
-``soft-local`` (local_background) and ``dominance``.
+`-s` 时会打印两张表。代码里也可以直接调 `run_bench(...)` 再 `format_tables(...)`。
 
-Metrics are a port of the audit's edge_metrics.py (no ground truth; proxies):
-K is the median of a 16 px border ring of the raw frame; defBG is |C-K| <= 24,
-defFG |C-K| >= 180; the band is within 4 px of both defBG and non-defBG, from
-the raw frame only, shared by every method. E = alpha * max(0, min(R,B) - G)
-of the output colour. Flips: band pixels whose raw colour changed by <= 20
-(max channel) while alpha changed by > 0.25, per frame pair.
+方法：`legacy`（cfed170 视频抠图，despill 0.5：报告里的 Forge 一栏）、`soft`（soft_matte 加自动内部
+去溢色：冻结的 v13 原型）、`soft+hysteresis`（再加 temporal_alpha_hysteresis）、`soft-local`
+（local_background）、`dominance`。
+
+指标移植自审计的 edge_metrics.py（没有真值，都是代理指标）：K 是原始帧 16 像素边框的中位数；defBG 是
+|C-K| <= 24，defFG 是 |C-K| >= 180；边缘带是离 defBG 和非 defBG 都在 4 像素以内的像素，只由原始帧算出，
+所有方法共用。E = alpha * max(0, min(R,B) - G)，按输出颜色算。翻转：边缘带里原始颜色变化 <= 20（最大
+通道差）而透明度变化 > 0.25 的像素，按每对帧计。
+
+上游：agent-sprite-forge 0.7.0 的 tests/benchmarks/keyer_bench.py。
 """
+
 from __future__ import annotations
 
-import argparse
-import importlib.util
 import json
 import os
-import shutil
 import subprocess
-import sys
 import time
+from collections.abc import Callable
+from itertools import pairwise
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from PIL import Image
 
+from galley.anim import matte as fm
+from galley.core.media import find_ffmpeg, find_ffprobe
 from galley.image import raster
 
-ROOT = Path(__file__).resolve().parents[2]
+Array = npt.NDArray[Any]
 METHODS = ("legacy", "soft", "soft+hysteresis", "soft-local", "dominance")
 DEF_BG, DEF_FG, BAND_R, REF_R = 24.0, 180.0, 4, 6
 
 
-def _load_forge_matte():
-    spec = importlib.util.spec_from_file_location("forge_matte_bench", ROOT / "shared" / "forge_matte.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 # --------------------------------------------------------------------------- frames
 
-def _parse_window(text: str) -> range:
-    start, _, stop = text.partition(":")
-    window = range(int(start), int(stop))
-    if len(window) < 2:
-        raise ValueError(f"--frames needs at least two frames (start:stop, 0-based); got {text!r}.")
-    return window
-
-
 def _video_size(clip: Path) -> tuple[int, int]:
-    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+    probe = subprocess.run([find_ffprobe(), "-v", "error", "-select_streams", "v:0", "-show_entries",
                             "stream=width,height", "-of", "json", str(clip)],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
     stream = json.loads(probe.stdout)["streams"][0]
     return int(stream["width"]), int(stream["height"])
 
 
-def load_frames(clip: Path, wanted: set[int]) -> tuple[dict[int, np.ndarray], int]:
-    """RGB frames by 0-based index, and the clip's frame count. Directories hold frame_0001.png ..."""
+def load_frames(clip: Path, wanted: set[int]) -> tuple[dict[int, Array], int]:
+    """按 0 起的帧号取 RGB 帧（只取 `wanted` 里的），并给出片段的总帧数。目录里放 frame_0001.png ...。"""
     if clip.is_dir():
         paths = sorted(clip.glob("frame_*.png")) or sorted(clip.glob("*.png"))
-        frames = {index: np.asarray(Image.open(paths[index]).convert("RGB")) for index in sorted(wanted)
+        found = {index: np.asarray(Image.open(paths[index]).convert("RGB")) for index in sorted(wanted)
                   if index < len(paths)}
-        return frames, len(paths)
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        raise RuntimeError("Decoding a video needs ffmpeg and ffprobe on PATH; or pass a frames directory.")
+        return found, len(paths)
     width, height = _video_size(clip)
     size = width * height * 3
-    process = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(clip), "-map", "0:v:0", "-f", "rawvideo",
+    process = subprocess.Popen([find_ffmpeg(), "-v", "error", "-i", str(clip), "-map", "0:v:0", "-f", "rawvideo",
                                 "-pix_fmt", "rgb24", "pipe:1"], stdout=subprocess.PIPE)
-    frames, count = {}, 0
+    frames: dict[int, Array] = {}
+    count = 0
+    assert process.stdout is not None
     try:
         while (chunk := process.stdout.read(size)) and len(chunk) == size:
             if count in wanted:
@@ -97,7 +82,7 @@ def load_frames(clip: Path, wanted: set[int]) -> tuple[dict[int, np.ndarray], in
 
 # --------------------------------------------------------------------------- report v2 edge metrics (port)
 
-def _grow(mask: np.ndarray, radius: int) -> np.ndarray:
+def _grow(mask: Array, radius: int) -> Array:
     result = mask.copy()
     for _ in range(radius):
         grown = result.copy()
@@ -110,17 +95,19 @@ def _grow(mask: np.ndarray, radius: int) -> np.ndarray:
     return result
 
 
-def _luma(rgb: np.ndarray) -> np.ndarray:
+def _luma(rgb: Array) -> Array:
     return rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
 
 
-def _cbcr(rgb: np.ndarray) -> np.ndarray:
+def _cbcr(rgb: Array) -> Array:
     y = _luma(rgb)
     return np.stack([(rgb[..., 2] - y) * 0.564, (rgb[..., 0] - y) * 0.713], axis=-1)
 
 
 class RawFrame:
-    def __init__(self, rgb: np.ndarray):
+    """一张原始帧上算好的、各方法共用的量：背景色 K、defBG / defFG、边缘带、深处主体等。"""
+
+    def __init__(self, rgb: Array) -> None:
         self.rgb = rgb.astype(np.float32)
         ring = np.zeros(rgb.shape[:2], bool)
         ring[:16] = ring[-16:] = True
@@ -138,7 +125,7 @@ class RawFrame:
         self.m_K = float(min(self.K[0], self.K[2]) - self.K[1])
 
 
-def _offchroma(raw: RawFrame, colour: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+def _offchroma(raw: RawFrame, colour: Array, alpha: Array) -> Array:
     ys, xs = np.nonzero(raw.band & (alpha >= 0.1))
     height, width = alpha.shape
     chroma = _cbcr(colour[ys, xs])
@@ -153,7 +140,8 @@ def _offchroma(raw: RawFrame, colour: np.ndarray, alpha: np.ndarray) -> np.ndarr
     return np.where(np.isfinite(best), best * alpha[ys, xs], 0.0)
 
 
-def frame_metrics(raw: RawFrame, rgba: np.ndarray, forge_core) -> dict:
+def frame_metrics(raw: RawFrame, rgba: Array, forge_core: ModuleType = raster) -> dict[str, Any]:
+    """一帧抠图结果的 report v2 指标；`forge_core` 是提供 `label_components` 的模块（默认 raster）。"""
     colour = rgba[..., :3].astype(np.float32)
     alpha = rgba[..., 3].astype(np.float32) / 255.0
     excess = np.maximum(0.0, np.minimum(colour[..., 0], colour[..., 2]) - colour[..., 1])
@@ -178,7 +166,8 @@ def frame_metrics(raw: RawFrame, rgba: np.ndarray, forge_core) -> dict:
     }
 
 
-def pair_flips(first: RawFrame, second: RawFrame, alpha_a: np.ndarray, alpha_b: np.ndarray) -> int:
+def pair_flips(first: RawFrame, second: RawFrame, alpha_a: Array, alpha_b: Array) -> int:
+    """一对相邻帧之间的翻转像素数（边缘带内、原始颜色几乎没变、透明度变化 > 0.25）。"""
     changed = np.abs(first.rgb - second.rgb).max(-1) <= 20
     return int(((first.band | second.band) & changed & (np.abs(alpha_a - alpha_b) > 0.25)).sum())
 
@@ -186,8 +175,13 @@ def pair_flips(first: RawFrame, second: RawFrame, alpha_a: np.ndarray, alpha_b: 
 # --------------------------------------------------------------------------- bench
 
 def run_bench(clip: Path, window: range, reference: Path | None = None,
-              methods: tuple[str, ...] = METHODS) -> dict:
-    fm = _load_forge_matte()
+              methods: tuple[str, ...] = METHODS) -> dict[str, Any]:
+    """在 `clip` 的 `window` 帧上跑各抠图方法，返回决定、参数和每种方法的指标均值（`summary`）。"""
+    if len(window) < 2:
+        raise ValueError(f"The window needs at least two frames (0-based); got {window!r}.")
+    unknown = sorted(set(methods) - set(METHODS))
+    if unknown:
+        raise ValueError(f"Unknown methods: {', '.join(unknown)}.")
     wanted = set(window)
     probe_frames, count = load_frames(clip, {0})
     count = count or len(probe_frames)
@@ -200,18 +194,20 @@ def run_bench(clip: Path, window: range, reference: Path | None = None,
     decision = fm.auto_interior_despill(reference_rgb, [frames[index] for index in samples])
     decision["clip_sample_frames"] = samples  # clip frame numbers, not positions in the sample list
     params = fm.KeyParams(interior_despill=decision["interior_despill"])
-    keyers = {
+    keyers: dict[str, Callable[[Array], Array]] = {
         "legacy": lambda rgb: np.asarray(fm.legacy_border_flood_key(rgb, 55.0, 0.5)),
         "soft": lambda rgb: fm.soft_matte(rgb, params),
         "soft-local": lambda rgb: fm.soft_matte(rgb, params, local_background=True),
         "dominance": lambda rgb: fm.dominance_matte(rgb, fm.estimate_key(rgb)[0]),
     }
     raws = {index: RawFrame(frames[index]) for index in window}
-    outputs, seconds = {}, {}
+    outputs: dict[str, list[Array]] = {}
+    seconds: dict[str, float] = {}
     for method in methods:
         base = "soft" if method == "soft+hysteresis" else method
         if base not in outputs:
-            keyed, times = [], []
+            keyed: list[Array] = []
+            times: list[float] = []
             for index in window:
                 start = time.perf_counter()
                 keyed.append(keyers[base](frames[index]))
@@ -221,12 +217,12 @@ def run_bench(clip: Path, window: range, reference: Path | None = None,
             start = time.perf_counter()
             outputs[method] = fm.temporal_alpha_hysteresis(outputs["soft"])
             seconds[method] = seconds["soft"] + (time.perf_counter() - start) / len(window)
-    summary = {}
+    summary: dict[str, dict[str, Any]] = {}
     for method in methods:
-        rows = [frame_metrics(raws[index], rgba, raster) for index, rgba in zip(window, outputs[method])]
+        rows = [frame_metrics(raws[index], rgba, raster) for index, rgba in zip(window, outputs[method], strict=True)]
         alphas = [rgba[..., 3].astype(np.float32) / 255.0 for rgba in outputs[method]]
         flips = [pair_flips(raws[a], raws[b], alphas[k], alphas[k + 1])
-                 for k, (a, b) in enumerate(zip(window, window[1:]))]
+                 for k, (a, b) in enumerate(pairwise(window))]
         row = {key: float(np.mean([r[key] for r in rows])) for key in rows[0]}
         row.update({"flips_per_pair": float(np.mean(flips)), "seconds_per_frame": seconds[method],
                     "leak_frames_nonzero": int(sum(r["leak_px"] > 0 for r in rows))})
@@ -245,9 +241,10 @@ TABLE_4B = [("flips per frame pair", "flips_per_pair"), ("luma recon error", "lu
             ("seconds per frame", "seconds_per_frame")]
 
 
-def format_tables(result: dict) -> str:
+def format_tables(result: dict[str, Any]) -> str:
+    """把 `run_bench` 的结果排成 report v2 的表 4-A、4-B（Markdown）。"""
     methods = list(result["summary"])
-    lines = []
+    lines: list[str] = []
     for title, table in (("Table 4-A defects", TABLE_4A), ("Table 4-B stability, fidelity, speed", TABLE_4B)):
         lines += [f"{title} (frames {result['frames'][0]}:{result['frames'][1]}, mean per frame)", "",
                   "| metric | " + " | ".join(methods) + " |", "|---|" + "---:|" * len(methods)]
@@ -261,48 +258,17 @@ def format_tables(result: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Reproduce report v2 keying tables 4-A and 4-B on a local clip.")
-    parser.add_argument("--clip", type=Path, default=os.environ.get("FORGE_BENCH_CLIP"),
-                        help="Video or frames directory (default: FORGE_BENCH_CLIP).")
-    parser.add_argument("--reference", type=Path, default=os.environ.get("FORGE_BENCH_REFERENCE"),
-                        help="Reference still for the auto interior-despill rule (default: FORGE_BENCH_REFERENCE).")
-    parser.add_argument("--frames", default="57:88", help="0-based start:stop window (default 57:88).")
-    parser.add_argument("--methods", default=",".join(METHODS), help=f"Comma list from {', '.join(METHODS)}.")
-    parser.add_argument("--json-out", type=Path, help="Also write the full result as JSON (new file).")
-    args = parser.parse_args(argv)
-    try:
-        if args.clip is None:
-            raise ValueError("Pass --clip or set FORGE_BENCH_CLIP.")
-        methods = tuple(name.strip() for name in args.methods.split(",") if name.strip())
-        unknown = sorted(set(methods) - set(METHODS))
-        if unknown:
-            raise ValueError(f"Unknown methods: {', '.join(unknown)}.")
-        result = run_bench(args.clip, _parse_window(args.frames), args.reference, methods)
-        if args.json_out:
-            with open(args.json_out, "x", encoding="utf-8") as stream:
-                json.dump(result, stream, indent=2)
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-    print(format_tables(result))
-    return 0
-
-
 @pytest.mark.bench
-def test_keyer_bench_soft_matte_window():
-    """A2-T8: on FORGE_BENCH_CLIP frames 57:88 the soft matte reports fringe 0 and leak 0."""
+def test_keyer_bench_soft_matte_window() -> None:
+    """A2-T8: on FORGE_BENCH_CLIP frames 57:88 the soft matte reports fringe 0 and leak 0 (tables printed with -s)."""
     clip = os.environ.get("FORGE_BENCH_CLIP")
     if not clip:
         pytest.skip("set FORGE_BENCH_CLIP to the Ryo clip or its frames-raw directory")
     reference = os.environ.get("FORGE_BENCH_REFERENCE")
-    result = run_bench(Path(clip), range(57, 88), Path(reference) if reference else None,
-                       ("soft", "soft+hysteresis"))
+    result = run_bench(Path(clip), range(57, 88), Path(reference) if reference else None)
+    print(format_tables(result))
     for method in ("soft", "soft+hysteresis"):
         row = result["summary"][method]
         assert row["spill_px8"] == 0 and row["leak_px"] == 0, (method, row)
     assert result["summary"]["soft+hysteresis"]["flips_per_pair"] <= 5.7
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())

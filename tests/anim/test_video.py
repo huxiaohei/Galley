@@ -1,39 +1,41 @@
-"""forge_av (A5): functional ffmpeg probes, decoding, encoders and container checks.
+"""视频读写（galley.anim.video）：实际跑一遍的能力检查、解码、编码器和容器检查。
 
-Fixtures are synthetic and deterministic. Tests that run ffmpeg carry the
-``ffmpeg`` marker and skip when ffmpeg/ffprobe are not on PATH.
+素材都是程序生成的、结果确定。要运行 ffmpeg 的测试带 ``ffmpeg`` 标记，找不到 ffmpeg / ffprobe
+或它们缺 VP9 透明度、libx264 时跳过。上游：tests/test_forge_av.py。
 """
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
+import os
 import re
-import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw
-
-ROOT = Path(__file__).resolve().parents[2]
-CANONICAL = ROOT / "shared" / "forge_av.py"
-VENDORED = [ROOT / "skills" / skill / "scripts" / "forge_av.py" for skill in ("video2dsprite", "generate2dmap")]
 
 from galley.anim import video as AV
 
-FFMPEG = shutil.which("ffmpeg")
-HAVE_FFMPEG = bool(FFMPEG and shutil.which("ffprobe"))
+Frame = NDArray[np.uint8]
+
+FFMPEG_PATH, _ = AV._locate("ffmpeg")
+FFPROBE_PATH, _ = AV._locate("ffprobe")
+HAVE_FFMPEG = bool(FFMPEG_PATH and FFPROBE_PATH)
 _FFMPEG_MARK = pytest.mark.ffmpeg
-_NEEDS_FFMPEG = pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg/ffprobe not on PATH")
+_NEEDS_FFMPEG = pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg/ffprobe not found")
 QUIET = ["-hide_banner", "-loglevel", "error", "-nostdin"]
 
 
 @pytest.fixture(scope="session")
-def working_ffmpeg():
+def working_ffmpeg() -> dict[str, Any]:
     """Skip unless this ffmpeg really round-trips VP9 alpha and encodes libx264."""
     info = AV.ffmpeg_info()
     if not all(info["functional"].values()):
@@ -41,12 +43,18 @@ def working_ffmpeg():
     return info
 
 
-def ffmpeg_test(test):
+def ffmpeg_test[F: Callable[..., object]](test: F) -> F:
     """Mark ``test`` @ffmpeg; skip it when ffmpeg/ffprobe are missing or not functional."""
-    return _FFMPEG_MARK(_NEEDS_FFMPEG(pytest.mark.usefixtures("working_ffmpeg")(test)))
+    for mark in (pytest.mark.usefixtures("working_ffmpeg"), _NEEDS_FFMPEG, _FFMPEG_MARK):
+        test = mark(test)
+    return test
 
 
-def sprite_frames(count=6, size=(48, 40)):
+def ffmpeg() -> str:
+    return AV.ffmpeg_path()
+
+
+def sprite_frames(count: int = 6, size: tuple[int, int] = (48, 40)) -> list[Frame]:
     """A moving opaque disk and a half-transparent bar; colour is zero where alpha is 0."""
     w, h = size
     yy, xx = np.mgrid[:h, :w]
@@ -60,7 +68,7 @@ def sprite_frames(count=6, size=(48, 40)):
     return frames
 
 
-def antialiased_frames(count=4, size=96, supersample=4):
+def antialiased_frames(count: int = 4, size: int = 96, supersample: int = 4) -> list[Frame]:
     """Soft-edged sprite: shapes drawn at 4x and downscaled (Pillow premultiplies)."""
     frames = []
     for i in range(count):
@@ -75,7 +83,7 @@ def antialiased_frames(count=4, size=96, supersample=4):
     return frames
 
 
-def scene_frames(count=24, size=(64, 48)):
+def scene_frames(count: int = 24, size: tuple[int, int] = (64, 48)) -> list[Frame]:
     """Opaque smooth texture that completes one cycle over ``count`` frames."""
     w, h = size
     yy, xx = np.mgrid[:h, :w].astype(np.float64)
@@ -88,9 +96,9 @@ def scene_frames(count=24, size=(64, 48)):
     return frames
 
 
-def alpha_gates(decoded, source):
+def alpha_gates(decoded_frames: list[Frame], source_frames: list[Frame]) -> None:
     """Dusk packed-alpha gates: alpha MAE <= 3.5, endpoints 0/255, visible RGB MAE <= 12."""
-    decoded, source = np.stack(decoded).astype(int), np.stack(source).astype(int)
+    decoded, source = np.stack(decoded_frames).astype(int), np.stack(source_frames).astype(int)
     assert np.abs(decoded[..., 3] - source[..., 3]).mean() <= 3.5
     assert np.median(decoded[..., 3][source[..., 3] == 0]) <= 1
     assert np.median(decoded[..., 3][source[..., 3] == 255]) >= 253
@@ -98,11 +106,12 @@ def alpha_gates(decoded, source):
     assert np.abs(decoded[..., :3] - source[..., :3])[visible].mean() <= 12
 
 
-def x264_options(path: Path) -> dict:
+def x264_options(path: Path) -> dict[str, str]:
     """Settings x264 records in its SEI, e.g. keyint, scenecut and open_gop."""
     match = re.search(rb"x264 - core [^\x00]*", path.read_bytes())
     assert match, f"no x264 SEI in {path}"
-    return dict(item.split("=", 1) for item in match.group(0).decode("latin-1").split() if "=" in item)
+    pairs = (item.split("=", 1) for item in match.group(0).decode("latin-1").split() if "=" in item)
+    return {key: value for key, value in pairs}
 
 
 def box(kind: bytes, payload: bytes = b"", large: bool = False) -> bytes:
@@ -111,15 +120,22 @@ def box(kind: bytes, payload: bytes = b"", large: bool = False) -> bytes:
     return (8 + len(payload)).to_bytes(4, "big") + kind + payload
 
 
+def ffprobe_tags(movie: Path, entries: str) -> dict[str, Any]:
+    data = json.loads(AV.run([AV.ffprobe_path(), "-v", "error", "-select_streams", "0", "-show_entries",
+                              entries, "-of", "json", str(movie)]))
+    tags: dict[str, Any] = data["streams"][0]
+    return tags
+
+
 # ---------------------------------------------------------------- processes and discovery
 
-def test_run_decodes_utf8_with_replacement():
+def test_run_decodes_utf8_with_replacement() -> None:
     """report v2 P1-1: subprocess output is UTF-8 with replacement, never the console code page."""
     program = "import sys; sys.stdout.buffer.write(b'caf\\xc3\\xa9 \\xff ok')"
-    assert AV.run([sys.executable, "-c", program]) == "caf\u00e9 \ufffd ok"
+    assert AV.run([sys.executable, "-c", program]) == "café � ok"
 
 
-def test_run_raises_ascii_errors_for_failure_timeout_and_missing_tool(tmp_path):
+def test_run_raises_ascii_errors_for_failure_timeout_and_missing_tool(tmp_path: Path) -> None:
     program = "import sys; sys.stderr.buffer.write('bad \\u2192 input'.encode('utf-8')); sys.exit(3)"
     with pytest.raises(AV.ForgeAVError) as failed:
         AV.run([sys.executable, "-c", program])
@@ -132,32 +148,49 @@ def test_run_raises_ascii_errors_for_failure_timeout_and_missing_tool(tmp_path):
         AV.run([str(tmp_path / "no-such-tool.exe")])
 
 
+def test_configured_ffmpeg_path_is_used_and_missing_tools_are_reported(tmp_path: Path) -> None:
+    """配置里写的 ffmpeg 不存在时，查找和能力检查都如实报出来，不偷偷退回 PATH 里的那个。"""
+    AV.set_ffmpeg_path(str(tmp_path / "bin" / "ffmpeg"))
+    try:
+        with pytest.raises(AV.ForgeAVError, match="ffmpeg"):
+            AV.ffmpeg_path()
+        with pytest.raises(AV.ForgeAVError, match="ffprobe"):
+            AV.ffprobe_path()
+        problems = AV.encoder_problems()
+        assert set(problems) == {"ffmpeg", "ffprobe"}
+        assert AV.ffmpeg_info()["functional"] == {"vp9_alpha": False, "libx264": False}
+    finally:
+        AV.set_ffmpeg_path("")
+
+
 @ffmpeg_test
-def test_capabilities_functional(tmp_path, monkeypatch):
+def test_capabilities_functional(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     info = AV.ffmpeg_info()
     assert info["functional"] == {"vp9_alpha": True, "libx264": True}, info["errors"]
     assert info["ffmpeg"] and info["ffprobe"] and info["version"] and not info["errors"]
+    assert AV.encoder_problems() == {}
     info["functional"]["vp9_alpha"] = False
     assert AV.ffmpeg_info()["functional"]["vp9_alpha"], "callers must not mutate the cache"
     # The check is a real round trip: the native VP9 decoder drops alpha and fails it.
-    AV._check_vp9_alpha(FFMPEG, tmp_path)
+    AV._check_vp9_alpha(ffmpeg(), tmp_path)
     with pytest.raises(AV.ForgeAVError, match="did not survive a vp9 decode"):
-        AV._check_vp9_alpha(FFMPEG, tmp_path, decoder="vp9")
-    monkeypatch.setattr(AV.shutil, "which", lambda name: None)
+        AV._check_vp9_alpha(ffmpeg(), tmp_path, decoder="vp9")
+    monkeypatch.setattr(AV, "_locate", lambda name: (None, f"{name} missing"))
     missing = AV.ffmpeg_info()
     assert missing["functional"] == {"vp9_alpha": False, "libx264": False}
     assert missing["ffmpeg"] is None and set(missing["errors"]) == {"ffmpeg", "ffprobe"}
+    assert AV.encoder_problems() == {"ffmpeg": "ffmpeg missing", "ffprobe": "ffprobe missing"}
 
 
 # ---------------------------------------------------------------- probing and decoding
 
 @ffmpeg_test
-def test_probe_reports_audio_stream(tmp_path):
+def test_probe_reports_audio_stream(tmp_path: Path) -> None:
     """report v2 3.5: Grok returned an AAC track and an MJPEG cover with the clip."""
     cover = tmp_path / "cover.png"
     Image.new("RGB", (128, 128), (10, 200, 30)).save(cover)
     clip = tmp_path / "grok-like.mp4"
-    subprocess.run([FFMPEG, *QUIET, "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=24:duration=1",
+    subprocess.run([ffmpeg(), *QUIET, "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=24:duration=1",
                     "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5", "-i", str(cover),
                     "-map", "0:v", "-map", "1:a", "-map", "2:v", "-c:v:0", "libx264", "-pix_fmt:v:0", "yuv420p",
                     "-c:a", "aac", "-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic", str(clip)],
@@ -176,7 +209,7 @@ def test_probe_reports_audio_stream(tmp_path):
 
 
 @ffmpeg_test
-def test_vp9_alpha_roundtrip(tmp_path):
+def test_vp9_alpha_roundtrip(tmp_path: Path) -> None:
     frames = sprite_frames()
     movie = tmp_path / "sprite.webm"
     result = AV.encode_vp9_alpha(frames, movie, "24/1")
@@ -185,8 +218,7 @@ def test_vp9_alpha_roundtrip(tmp_path):
     info = AV.probe(movie)
     assert info["vp9_alpha"] and info["has_alpha"] and info["codec"] == "vp9"
     assert (info["nb_frames"], info["fps_rational"], info["width"], info["height"]) == (6, "24/1", 48, 40)
-    tags = json.loads(AV.run(["ffprobe", "-v", "error", "-select_streams", "0", "-show_entries",
-                              "stream=color_space,color_range", "-of", "json", str(movie)]))["streams"][0]
+    tags = ffprobe_tags(movie, "stream=color_space,color_range")
     assert (tags["color_space"], tags["color_range"]) == ("bt709", "tv")
     alpha_gates(AV.decode_rgba(movie), frames)
     # The native decoder path (alpha="off") yields opaque frames.
@@ -200,14 +232,14 @@ def test_vp9_alpha_roundtrip(tmp_path):
 
 
 @ffmpeg_test
-def test_vp8_alpha_decodes_with_libvpx(tmp_path):
+def test_vp8_alpha_decodes_with_libvpx(tmp_path: Path) -> None:
     """Older WebM tools write VP8 alpha; the native vp8 decoder drops it too."""
     frames = sprite_frames(3)
     movie = tmp_path / "vp8.webm"
-    made = subprocess.run([FFMPEG, *QUIET, "-f", "rawvideo", "-pix_fmt", "rgba", "-video_size", "48x40",
+    made = subprocess.run([ffmpeg(), *QUIET, "-f", "rawvideo", "-pix_fmt", "rgba", "-video_size", "48x40",
                            "-framerate", "24", "-i", "pipe:0", "-c:v", "libvpx", "-pix_fmt", "yuva420p",
                            "-auto-alt-ref", "0", "-crf", "10", "-b:v", "1M", str(movie)],
-                          input=b"".join(frame.tobytes() for frame in frames), capture_output=True)
+                          input=b"".join(frame.tobytes() for frame in frames), capture_output=True, check=False)
     if made.returncode:
         pytest.skip("this ffmpeg has no libvpx VP8 encoder")
     info = AV.probe(movie)
@@ -216,7 +248,7 @@ def test_vp8_alpha_decodes_with_libvpx(tmp_path):
 
 
 @ffmpeg_test
-def test_alpha_modes_and_decode_limits(tmp_path):
+def test_alpha_modes_and_decode_limits(tmp_path: Path) -> None:
     clip = tmp_path / "scene.mp4"
     AV.encode_h264_loop(scene_frames(24), clip, 24)
     with pytest.raises(ValueError, match="no alpha channel"):
@@ -234,7 +266,7 @@ def test_alpha_modes_and_decode_limits(tmp_path):
 
 
 @ffmpeg_test
-def test_extract_frames_timing_and_no_clobber(tmp_path):
+def test_extract_frames_timing_and_no_clobber(tmp_path: Path) -> None:
     clip = tmp_path / "scene.mp4"
     AV.encode_h264_loop(scene_frames(24), clip, 24)
     every = AV.extract_frames(clip, tmp_path / "all")
@@ -258,12 +290,12 @@ def test_extract_frames_timing_and_no_clobber(tmp_path):
 
 
 @ffmpeg_test
-def test_display_rotation_swaps_probe_and_decode_size(tmp_path):
+def test_display_rotation_swaps_probe_and_decode_size(tmp_path: Path) -> None:
     clip = tmp_path / "scene.mp4"
     AV.encode_h264_loop(scene_frames(4), clip, 24)
     rotated = tmp_path / "rotated.mp4"
-    made = subprocess.run([FFMPEG, *QUIET, "-display_rotation", "90", "-i", str(clip), "-c", "copy", str(rotated)],
-                          capture_output=True)
+    made = subprocess.run([ffmpeg(), *QUIET, "-display_rotation", "90", "-i", str(clip), "-c", "copy", str(rotated)],
+                          capture_output=True, check=False)
     if made.returncode:
         pytest.skip("this ffmpeg cannot write display rotation (needs 7.0+)")
     info = AV.probe(rotated)
@@ -273,7 +305,7 @@ def test_display_rotation_swaps_probe_and_decode_size(tmp_path):
 
 # ---------------------------------------------------------------- encoders
 
-def test_packed_geometry_pads_each_half_to_even():
+def test_packed_geometry_pads_each_half_to_even() -> None:
     geometry = AV.packed_geometry(403, 407)
     assert geometry == {"layout": "rgb-left-alpha-right", "width": 403, "height": 407,
                         "halfWidth": 404, "halfHeight": 408, "encodedSize": [808, 408]}
@@ -289,7 +321,7 @@ def test_packed_geometry_pads_each_half_to_even():
 
 
 @ffmpeg_test
-def test_packed_alpha_even_padding(tmp_path):
+def test_packed_alpha_even_padding(tmp_path: Path) -> None:
     """Dusk iOS contract: a 403x407 clip packs into 404x408 halves (808x408 MP4)."""
     frames = sprite_frames(3, (403, 407))
     movie = tmp_path / "odd.mp4"
@@ -298,16 +330,15 @@ def test_packed_alpha_even_padding(tmp_path):
     assert (result["width"], result["height"], result["layout"]) == (403, 407, "rgb-left-alpha-right")
     info = AV.probe(movie)
     assert (info["codec"], info["width"], info["height"], info["pix_fmt"]) == ("h264", 808, 408, "yuv420p")
-    tags = json.loads(AV.run(["ffprobe", "-v", "error", "-select_streams", "0", "-show_entries",
-                              "stream=color_space,color_range,color_primaries,color_transfer",
-                              "-of", "json", str(movie)]))["streams"][0]
+    tags = ffprobe_tags(movie, "stream=color_space,color_range,color_primaries,color_transfer")
     assert tags == {"color_range": "tv", "color_space": "bt709", "color_transfer": "bt709",
                     "color_primaries": "bt709"}
     assert AV.moov_before_mdat(movie)
     alpha_gates([AV.unpack_packed_alpha(frame, result) for frame in AV.decode_rgba(movie)], frames)
 
 
-ENCODERS = {
+Encoder = Callable[..., dict[str, Any]]
+ENCODERS: dict[str, tuple[Encoder, str, Callable[[int, tuple[int, int]], list[Frame]]]] = {
     "vp9": (AV.encode_vp9_alpha, "clip.webm", sprite_frames),
     "packed": (AV.encode_packed_alpha, "clip.mp4", sprite_frames),
     "loop": (AV.encode_h264_loop, "clip.mp4", scene_frames),
@@ -317,7 +348,7 @@ ENCODERS = {
 @ffmpeg_test
 @pytest.mark.parametrize("fps", ["30000/1001", "24000/1001"])
 @pytest.mark.parametrize("encoder", sorted(ENCODERS))
-def test_rational_fps_exact_duration(tmp_path, encoder, fps):
+def test_rational_fps_exact_duration(tmp_path: Path, encoder: str, fps: str) -> None:
     encode, name, make = ENCODERS[encoder]
     movie = tmp_path / name
     result = encode(make(10, (32, 32)), movie, fps)
@@ -329,7 +360,7 @@ def test_rational_fps_exact_duration(tmp_path, encoder, fps):
 
 
 @ffmpeg_test
-def test_premultiplied_scaling_no_dark_halo(tmp_path):
+def test_premultiplied_scaling_no_dark_halo(tmp_path: Path) -> None:
     """Dusk premult_check: a red-255 disk downscaled 64 -> 23; straight scaling darkens its edge."""
     yy, xx = np.mgrid[:64, :64]
     disk = np.zeros((64, 64, 4), np.uint8)
@@ -340,12 +371,12 @@ def test_premultiplied_scaling_no_dark_halo(tmp_path):
     assert chain.startswith("format=gbrap16le,premultiply=")
     assert chain.index("premultiply=") < chain.index("scale=23:23:flags=lanczos") < chain.index("unpremultiply=")
 
-    def soft(frame):
+    def soft(frame: Frame) -> NDArray[np.bool_]:
         return (frame[..., 3] > 20) & (frame[..., 3] < 235)
 
     (premultiplied,) = AV.decode_rgba(png, size=(23, 23))
     straight = np.frombuffer(subprocess.run(
-        [FFMPEG, *QUIET, "-i", str(png), "-vf", "format=rgba,scale=23:23:flags=lanczos",
+        [ffmpeg(), *QUIET, "-i", str(png), "-vf", "format=rgba,scale=23:23:flags=lanczos",
          "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"], check=True, capture_output=True).stdout,
         np.uint8).reshape(23, 23, 4)
     assert soft(premultiplied).sum() >= 20
@@ -355,7 +386,7 @@ def test_premultiplied_scaling_no_dark_halo(tmp_path):
         AV.premultiplied_scale_filter(0, 23)
 
 
-def test_edge_bleed_fills_only_the_transparent_ring():
+def test_edge_bleed_fills_only_the_transparent_ring() -> None:
     frame = np.zeros((12, 12, 4), np.uint8)
     frame[4:8, 4:8] = (200, 40, 10, 255)
     frame[4, 8] = (0, 0, 250, 64)  # a soft edge pixel keeps its own colour
@@ -371,28 +402,28 @@ def test_edge_bleed_fills_only_the_transparent_ring():
 
 
 @ffmpeg_test
-def test_edge_bleed_keeps_soft_edges_true(tmp_path, monkeypatch):
+def test_edge_bleed_keeps_soft_edges_true(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """4:2:0 chroma along soft edges must not average in the black under alpha 0."""
     frames = antialiased_frames()
     soft = (np.stack(frames)[..., 3] >= 32) & (np.stack(frames)[..., 3] <= 223)
 
-    def edge_error(tag):
+    def edge_error(tag: str) -> list[float]:
         webm = AV.encode_vp9_alpha(frames, tmp_path / f"{tag}.webm", 24)
         packed = AV.encode_packed_alpha(frames, tmp_path / f"{tag}.mp4", 24)
         decoded = (AV.decode_rgba(tmp_path / webm["file"]),
                    [AV.unpack_packed_alpha(f, packed) for f in AV.decode_rgba(tmp_path / packed["file"])])
         source = np.stack(frames)[..., :3].astype(int)
-        return [np.abs(np.stack(d)[..., :3].astype(int) - source)[soft].mean() for d in decoded]
+        return [float(np.abs(np.stack(d)[..., :3].astype(int) - source)[soft].mean()) for d in decoded]
 
     bled = edge_error("bled")
     monkeypatch.setattr(AV, "_edge_bleed", lambda f: np.where(f[..., 3:] == 0, 0, f).astype(np.uint8))
     zeroed = edge_error("zeroed")
-    for with_bleed, without in zip(bled, zeroed):
+    for with_bleed, without in zip(bled, zeroed, strict=True):
         assert with_bleed <= 9 and with_bleed * 2.5 <= without
 
 
 @ffmpeg_test
-def test_h264_loop_gop_aligned_and_closed(tmp_path):
+def test_h264_loop_gop_aligned_and_closed(tmp_path: Path) -> None:
     """hd2d seam-codec: loop GOPs must end exactly at the wrap; keyint divides the loop."""
     frames = scene_frames(24)
     aligned = AV.encode_h264_loop(frames, tmp_path / "k8.mp4", 24, keyint=8)
@@ -416,7 +447,7 @@ def test_h264_loop_gop_aligned_and_closed(tmp_path):
 
 
 @ffmpeg_test
-def test_fps_capped_at_60(tmp_path):
+def test_fps_capped_at_60(tmp_path: Path) -> None:
     """Dusk iOS: 60 frames at 125 fps (0.480 s) became 29 frames at 60 fps (0.4833 s)."""
     result = AV.encode_packed_alpha(sprite_frames(60, (16, 16)), tmp_path / "fx.mp4", 125)
     assert (result["fps"], result["frameCount"], result["fpsCapped"], result["inputFps"]) == ("60/1", 29, True, "125/1")
@@ -430,13 +461,15 @@ def test_fps_capped_at_60(tmp_path):
         AV.encode_vp9_alpha(sprite_frames(2, (16, 16)), tmp_path / "fast.webm", 24, max_fps=120)
 
 
-def test_encoder_arguments_are_validated_before_ffmpeg_runs(tmp_path):
+def test_encoder_arguments_are_validated_before_ffmpeg_runs(tmp_path: Path) -> None:
     frames = sprite_frames(4, (16, 16))
     out = tmp_path / "clip.webm"
-    for kwargs, error in [(dict(fps_rational=0), ValueError), (dict(fps_rational="fast"), ValueError),
-                          (dict(fps_rational=True), TypeError), (dict(fps_rational=24, crf=99), ValueError),
-                          (dict(fps_rational=24, keyint=3), ValueError), (dict(fps_rational=24, keyint=2.0), TypeError),
-                          (dict(fps_rational=24, max_fps=90), ValueError)]:
+    cases: list[tuple[dict[str, Any], type[Exception]]] = [
+        ({"fps_rational": 0}, ValueError), ({"fps_rational": "fast"}, ValueError),
+        ({"fps_rational": True}, TypeError), ({"fps_rational": 24, "crf": 99}, ValueError),
+        ({"fps_rational": 24, "keyint": 3}, ValueError), ({"fps_rational": 24, "keyint": 2.0}, TypeError),
+        ({"fps_rational": 24, "max_fps": 90}, ValueError)]
+    for kwargs, error in cases:
         with pytest.raises(error):
             AV.encode_vp9_alpha(frames, out, **kwargs)
     with pytest.raises(ValueError, match="no frames"):
@@ -447,7 +480,7 @@ def test_encoder_arguments_are_validated_before_ffmpeg_runs(tmp_path):
 
 
 @ffmpeg_test
-def test_encoders_never_clobber_and_leave_no_partial_output(tmp_path):
+def test_encoders_never_clobber_and_leave_no_partial_output(tmp_path: Path) -> None:
     taken = tmp_path / "taken.webm"
     taken.write_bytes(b"keep")
     with pytest.raises(FileExistsError):
@@ -463,7 +496,7 @@ def test_encoders_never_clobber_and_leave_no_partial_output(tmp_path):
 
 
 @ffmpeg_test
-def test_encodes_are_deterministic_and_accept_frame_directories(tmp_path):
+def test_encodes_are_deterministic_and_accept_frame_directories(tmp_path: Path) -> None:
     frames = sprite_frames(4)
     folder = tmp_path / "frames"
     folder.mkdir()
@@ -478,7 +511,7 @@ def test_encodes_are_deterministic_and_accept_frame_directories(tmp_path):
 
 # ---------------------------------------------------------------- container checks
 
-def test_moov_before_mdat_reads_box_headers(tmp_path):
+def test_moov_before_mdat_reads_box_headers(tmp_path: Path) -> None:
     fast, slow, tail = tmp_path / "fast.mp4", tmp_path / "slow.mp4", tmp_path / "tail.mp4"
     fast.write_bytes(box(b"ftyp", b"isom") + box(b"moov", b"m" * 20) + box(b"mdat", b"d" * 50, large=True))
     slow.write_bytes(box(b"ftyp", b"isom") + box(b"mdat", b"d" * 50) + box(b"moov", b"m" * 20))
@@ -493,17 +526,17 @@ def test_moov_before_mdat_reads_box_headers(tmp_path):
 
 
 @ffmpeg_test
-def test_faststart_detected(tmp_path):
+def test_faststart_detected(tmp_path: Path) -> None:
     fast = tmp_path / "fast.mp4"
     AV.encode_h264_loop(scene_frames(4, (32, 32)), fast, 24)
     assert AV.moov_before_mdat(fast)
     slow = tmp_path / "slow.mp4"  # a plain remux writes moov after mdat
-    subprocess.run([FFMPEG, *QUIET, "-i", str(fast), "-c", "copy", str(slow)], check=True, capture_output=True)
+    subprocess.run([ffmpeg(), *QUIET, "-i", str(fast), "-c", "copy", str(slow)], check=True, capture_output=True)
     assert not AV.moov_before_mdat(slow)
 
 
 @ffmpeg_test
-def test_duration_and_packet_count(tmp_path):
+def test_duration_and_packet_count(tmp_path: Path) -> None:
     loop, webm = tmp_path / "loop.mp4", tmp_path / "loop.webm"
     AV.encode_h264_loop(scene_frames(12, (32, 32)), loop, 12)
     AV.encode_vp9_alpha(sprite_frames(12, (32, 32)), webm, 12)
@@ -513,11 +546,11 @@ def test_duration_and_packet_count(tmp_path):
         assert AV.timestamps_increasing(movie)
 
 
-def test_timestamps_increasing_uses_dts_not_pts(tmp_path, monkeypatch):
+def test_timestamps_increasing_uses_dts_not_pts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Dusk qa-video-contract: B-frames reorder PTS in packet order; DTS must rise."""
     clip = tmp_path / "clip.mp4"
 
-    def packets(*rows):
+    def packets(*rows: dict[str, str]) -> None:
         monkeypatch.setattr(AV, "_video_packets", lambda path: list(rows))
 
     packets({"pts_time": "0.00", "dts_time": "-0.08"}, {"pts_time": "0.12", "dts_time": "-0.04"},
@@ -533,9 +566,8 @@ def test_timestamps_increasing_uses_dts_not_pts(tmp_path, monkeypatch):
     assert not AV.timestamps_increasing(clip)
 
 
-
-
-def test_unlink_settled_retries_while_windows_still_holds_the_file(tmp_path, monkeypatch):
+def test_unlink_settled_retries_while_windows_still_holds_the_file(tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     # GitHub's Windows runners lock fresh files briefly (antivirus, a killed ffmpeg), so
     # cleanup must retry instead of failing with WinError 32 and leaving a partial file behind.
     target = tmp_path / ".clip.webm.0123456789ab.partial"
@@ -543,15 +575,15 @@ def test_unlink_settled_retries_while_windows_still_holds_the_file(tmp_path, mon
     held = {"left": 2}
     real_unlink = Path.unlink
 
-    def held_unlink(self, missing_ok=False):
+    def held_unlink(self: Path, missing_ok: bool = False) -> None:
         if self == target and held["left"]:
             held["left"] -= 1
             raise PermissionError(32, "The process cannot access the file because it is being used by another process")
-        return real_unlink(self, missing_ok=missing_ok)
+        real_unlink(self, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", held_unlink)
-    monkeypatch.setattr(AV.os, "name", "nt")
-    monkeypatch.setattr(AV.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
     AV._unlink_settled(target)
     assert not target.exists() and held["left"] == 0
 

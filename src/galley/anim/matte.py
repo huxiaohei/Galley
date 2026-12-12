@@ -1,61 +1,48 @@
-"""Shared chroma keyer for the Agent Sprite Forge skills (API version 1.1).
+"""色键抠图：把纯色背景（品红、绿、蓝）上的画面抠成带软边的透明图，并修补颜色和闪烁。
 
-One canonical keyer replaces the three diverged copies (S11, MAP-12):
+- 抠图：`soft_matte` 是主力，按"已知背景色"的混合模型算软边透明度（加权 YCbCr 空间、候选透明度、
+  向内单调、反混色、去色带、可选的内部去溢色和去噪点），被主体围住的背景色空洞也按颜色判成背景；
+  `soft_matte_regions` 在整张序列图上只抠有内容的区域，结果和 `soft_matte` 逐字节相同；
+  `dominance_matte` 是按"偏向背景色的程度"直接算透明度的快速抠图；`legacy_hard_key` /
+  `legacy_border_flood_key` 逐字节复刻上游旧版（cfed170）的两种二值抠图，留作对照。
+- 背景色：`estimate_key` 从边框估计实际的背景色（生成的图会偏色）；`choose_key_color` 按定稿图的
+  颜色挑一个不和设计撞色的背景色；`key_material_share` / `auto_interior_despill` 判断要不要做内部去溢色。
+- 修颜色：`despill`、`unmix`、`protect_mask`、`protect_design_colours`、`complement_cleanup`；
+  `remove_enclosed_pockets` 清掉抠图后残留的背景色空洞。
+- 视频：`temporal_alpha_hysteresis` 压住帧间透明度闪烁，`flip_count` 量闪烁。
+- `matte_qa` 量抠图残留；`key_still` 是给静态图的一步到位入口。
 
-* ``legacy_hard_key`` and ``legacy_border_flood_key`` reproduce the cfed170
-  sprite/prop-pack and video keyers bit for bit, vectorised (S03, MAP-13).
-* ``soft_matte`` is the frozen v13 known-key matting keyer of the 2026-10-05
-  edge audit (report v2 P0-1/P0-2): weighted-YCbCr matting, candidate alpha,
-  inward monotonicity, un-mixing, a colour-clean band, optional interior
-  despill and speck removal. Enclosed key holes are background by colour, so
-  they never survive as opaque pockets.
-* ``dominance_matte`` is the fast production key of the Dusk Crossing clips.
-* ``despill``, ``unmix``, ``protect_mask``, ``protect_design_colours`` and
-  ``complement_cleanup`` repair colour; ``temporal_alpha_hysteresis`` and
-  ``flip_count`` handle clips; ``matte_qa`` measures residue; ``key_still``
-  is the one-call still-image keyer.
+约定：图片是 8 位直通透明度 RGBA（`H x W x 4` 的 uint8 数组或 Pillow 图）；输出在透明度为 0 处
+RGB 清零。背景色写成名字（`magenta`、`green`、`blue`）、`#rrggbb` 或 RGB 三元组。某颜色对背景色的
+"偏向度"（dominance）是它偏向背景色那几个通道的程度：品红是 `min(R, B) - G`，绿是 `G - max(R, B)`，
+蓝是 `B - max(R, G)`。没有逐像素的 Python 循环。
 
-API 1.1 (Phase 3 integration) adds ``soft_matte_regions``, the same bytes
-as ``soft_matte`` on a sheet for a fraction of the work, which ``key_still``
-now uses (D15), and keyword-only ``threshold``/``edge_threshold`` for
-``key_still(quality="hard")``. Distances and dilations come from forge_core
-1.1 (``distance_to``, ``dilate_square``); results are unchanged.
+阈值都是上游拿实测视频（Ryo 片段等）调出来的，不要改；行内注释里的 S03、D15、report v2 之类是上游的
+决策和报告编号，方便以后对照上游同步。
 
-This file is vendored byte-for-byte into the sprite, map and video skills as
-listed in ``shared/VENDORED.json``; edit only ``shared/forge_matte.py`` and run
-``python tools/vendor_sync.py --write`` then ``--check``. It imports the
-``forge_core`` copy that sits next to it.
-
-Conventions: images are 8-bit straight-alpha RGBA (``H x W x 4`` uint8 arrays
-or Pillow images); keyed output has RGB zeroed where alpha is 0. A key is a
-declared name (``magenta``, ``green``, ``blue``), ``#rrggbb`` or an RGB triple.
-A key's *dominance* is how far a colour leans to the key's channels: for
-magenta ``min(R, B) - G``, for green ``G - max(R, B)``, for blue
-``B - max(R, G)``. Nothing here is a per-pixel Python loop.
+上游：agent-sprite-forge 0.7.0 的 shared/forge_matte.py（API 1.1）。
 """
 
 from __future__ import annotations
 
 import math
 import operator
-import sys
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any, NamedTuple, Sequence
+from typing import Any, Literal, NamedTuple, overload
 
 import numpy as np
+import numpy.typing as npt
 from PIL import Image
 
-_HERE = str(Path(__file__).resolve().parent)
 from galley.image import raster
 
-_CORE_API = str(raster.UPSTREAM_CORE_API).split(".")
-if _CORE_API[0] != "1" or len(_CORE_API) < 2 or not _CORE_API[1].isdigit() or int(_CORE_API[1]) < 1:
-    raise ImportError("forge_matte needs forge_core API version 1.1 or a later 1.x next to it; "
-                      "run tools/vendor_sync.py --write.")
+Array = npt.NDArray[Any]
+U8 = npt.NDArray[np.uint8]
+F32 = npt.NDArray[np.float32]
+Mask = npt.NDArray[np.bool_]
 
-
-FORGE_MATTE_API_VERSION = "1.1"
+FORGE_MATTE_API_VERSION = "1.1"  # 上游 forge_matte 的 API 版本，导出包的 libraries 里记它
 
 DECLARED_KEYS = {"magenta": (255, 0, 255), "green": (0, 255, 0), "blue": (0, 0, 255)}
 KEY_QUALITIES = ("hard", "soft", "dominance", "auto")
@@ -82,10 +69,10 @@ _OPAQUE = 250             # ring pixels at or above this alpha count as opaque b
 
 @dataclass(frozen=True)
 class KeyParams:
-    """Soft-matte parameters; the fields and defaults are those of keyer_proto_v13_frozen.py.
+    """`soft_matte` 的参数；字段和默认值照搬上游定稿的 keyer_proto_v13_frozen.py。
 
-    Frozen after tuning on Ryo frames 10, 30, 100-107 and 135 (report v2 5.1).
-    Still images (no chroma subsampling) use ``STILL_KEY_PARAMS``.
+    在 Ryo 片段的第 10、30、100-107、135 帧上调好后冻结（report v2 5.1），不要改。
+    静态图（色度没有二次采样）用 `STILL_KEY_PARAMS`。
     """
 
     w_chroma: float = 0.2     # chroma weight in the matting space (luma weight 1)
@@ -119,21 +106,23 @@ class KeyParams:
                 and min(self.r_c, self.ref_r, self.speck_steps, self.gf_r) >= 0):
             raise ValueError(f"Invalid KeyParams: {self}")
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
+        """全部字段的字典（写进报告用）。"""
         return asdict(self)
 
 
+DEFAULT_KEY_PARAMS = KeyParams()  # 视频帧用的默认参数
 STILL_KEY_PARAMS = KeyParams(w_chroma=1.0, r_c=3)  # stills have full-resolution chroma (report v2 P2-2)
 
 
 class _KeyModel(NamedTuple):
-    rgb: np.ndarray            # float32 (3,)
-    high: tuple[int, ...]      # the key's channels (above mid-grey)
-    low: tuple[int, ...]       # the other channels
-    luma_gain: float           # BT.601 luma of the key channels, restored by despill
+    rgb: F32                # float32 (3,)
+    high: tuple[int, ...]   # the key's channels (above mid-grey)
+    low: tuple[int, ...]    # the other channels
+    luma_gain: float        # BT.601 luma of the key channels, restored by despill
 
 
-def _key_rgb(key: Any) -> np.ndarray:
+def _key_rgb(key: Any) -> F32:
     """A key name, ``#rrggbb`` or an RGB triple as a float32 ``(3,)`` array."""
     if isinstance(key, str):
         text = key.strip().lower()
@@ -161,22 +150,22 @@ def _key_model(key: Any) -> _KeyModel:
     return _KeyModel(rgb, high, low, round(sum(_LUMA[c] for c in high), 6))
 
 
-def _dominance(rgb: np.ndarray, model: _KeyModel) -> np.ndarray:
+def _dominance(rgb: Array, model: _KeyModel) -> Array:
     """``min(key channels) - max(other channels)``: for magenta exactly ``min(R, B) - G``."""
     high = [rgb[..., c] for c in model.high]
     low = [rgb[..., c] for c in model.low]
     lead = high[0] if len(high) == 1 else np.minimum(high[0], high[1])
     rest = low[0] if len(low) == 1 else np.maximum(low[0], low[1])
-    return lead - rest
+    return np.asarray(lead - rest)
 
 
-def _hex(rgb: Sequence[float]) -> str:
-    return "#" + "".join(f"{int(round(float(v))):02x}" for v in rgb)
+def _hex(rgb: Any) -> str:
+    return "#" + "".join(f"{round(float(v)):02x}" for v in rgb)
 
 
 # --------------------------------------------------------------------------- array helpers
 
-def _pixels(image: Any) -> np.ndarray:
+def _pixels(image: Any) -> U8:
     """uint8 ``H x W x 3`` or ``H x W x 4`` array of an Image or array (premultiplied modes refused)."""
     if isinstance(image, Image.Image):
         if image.mode in ("RGBa", "La"):
@@ -190,7 +179,7 @@ def _pixels(image: Any) -> np.ndarray:
     return array
 
 
-def _rgba(image: Any) -> np.ndarray:
+def _rgba(image: Any) -> U8:
     """A new uint8 RGBA array (RGB input becomes opaque)."""
     array = _pixels(image)
     if array.shape[2] == 4:
@@ -198,7 +187,7 @@ def _rgba(image: Any) -> np.ndarray:
     return np.dstack([array, np.full(array.shape[:2], 255, np.uint8)])
 
 
-def _split(image: Any) -> tuple[np.ndarray, np.ndarray | None]:
+def _split(image: Any) -> tuple[Array, Array | None]:
     """``(rgb, alpha)`` uint8 arrays; alpha is None for RGB input."""
     array = _pixels(image)
     if array.shape[2] == 3:
@@ -206,7 +195,7 @@ def _split(image: Any) -> tuple[np.ndarray, np.ndarray | None]:
     return array[..., :3], array[..., 3]
 
 
-def _alpha01(plane: Any) -> np.ndarray:
+def _alpha01(plane: Any) -> F32:
     """Alpha in 0..1 (float32) from a uint8 plane, a 0..1 float plane, a bool mask or an RGBA frame."""
     if isinstance(plane, Image.Image):
         array = np.asarray(plane) if plane.mode == "L" else np.asarray(plane.convert("RGBA"))[..., 3]
@@ -223,7 +212,7 @@ def _alpha01(plane: Any) -> np.ndarray:
     return np.clip(array.astype(np.float32), 0.0, 1.0)
 
 
-def _mask(mask: Any, shape: tuple[int, int], name: str) -> np.ndarray | None:
+def _mask(mask: Any, shape: tuple[int, int], name: str) -> Mask | None:
     if mask is None:
         return None
     array = np.asarray(mask, dtype=bool)
@@ -232,7 +221,7 @@ def _mask(mask: Any, shape: tuple[int, int], name: str) -> np.ndarray | None:
     return array
 
 
-def _grow(mask: np.ndarray) -> np.ndarray:
+def _grow(mask: Array) -> Array:
     """One 8-neighbour (3 x 3) dilation step; the canvas exterior never counts."""
     grown = mask.copy()
     grown[:, 1:] |= mask[:, :-1]
@@ -248,7 +237,7 @@ def _grow(mask: np.ndarray) -> np.ndarray:
 # this module's former _distance_to and _dilate with identical results (D30).
 
 
-def _box_max(image: np.ndarray, radius: int) -> np.ndarray:
+def _box_max(image: Array, radius: int) -> Array:
     result = image.copy()
     for _ in range(radius):
         grown = result.copy()
@@ -261,7 +250,7 @@ def _box_max(image: np.ndarray, radius: int) -> np.ndarray:
     return result
 
 
-def _box_sum(image: np.ndarray, radius: int) -> np.ndarray:
+def _box_sum(image: Array, radius: int) -> Array:
     """Sum over a ``(2r+1)^2`` window via an integral image (edges clipped), as float32.
 
     The integral image accumulates in the input's dtype (float32 in v13);
@@ -277,7 +266,7 @@ def _box_sum(image: np.ndarray, radius: int) -> np.ndarray:
     return (integral[y1][:, x1] - integral[y0][:, x1] - integral[y1][:, x0] + integral[y0][:, x0]).astype(np.float32)
 
 
-def _guided_filter(guide: np.ndarray, source: np.ndarray, radius: int, eps: float) -> np.ndarray:
+def _guided_filter(guide: Array, source: Array, radius: int, eps: float) -> Array:
     """He et al. guided filter with a grey guide; box sums via integral images."""
     count = _box_sum(np.ones_like(guide), radius)
     mean_i = _box_sum(guide, radius) / count
@@ -289,13 +278,13 @@ def _guided_filter(guide: np.ndarray, source: np.ndarray, radius: int, eps: floa
     return (_box_sum(a, radius) / count) * guide + _box_sum(b, radius) / count
 
 
-def _disk(radius: int) -> np.ndarray:
+def _disk(radius: int) -> Array:
     offsets = [(dy, dx) for dy in range(-radius, radius + 1) for dx in range(-radius, radius + 1)
                if (dy or dx) and dy * dy + dx * dx <= radius * radius + radius]
     return np.array(offsets, np.int32).reshape(-1, 2)
 
 
-def _border_connected(mask: np.ndarray, connectivity: int) -> np.ndarray:
+def _border_connected(mask: Array, connectivity: int) -> Array:
     """True pixels whose ``connectivity``-connected component touches the canvas edge."""
     labels, count = raster.label_components(mask, connectivity)
     touching = np.zeros(count + 1, bool)
@@ -306,7 +295,7 @@ def _border_connected(mask: np.ndarray, connectivity: int) -> np.ndarray:
     return touching[labels]
 
 
-def _to_oklab(rgb: np.ndarray) -> np.ndarray:
+def _to_oklab(rgb: Array) -> Array:
     """sRGB 0..255 (any shape ``... x 3``) to OKLab (Ottosson 2020), float32."""
     c = np.asarray(rgb, np.float32) / np.float32(255.0)
     linear = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4).astype(np.float32)
@@ -318,7 +307,7 @@ def _to_oklab(rgb: np.ndarray) -> np.ndarray:
                                     [0.0259040371, 0.7827717662, -0.8086757660]], np.float32).T
 
 
-def _matting_space(w_chroma: float) -> tuple[np.ndarray, np.ndarray]:
+def _matting_space(w_chroma: float) -> tuple[Array, Array]:
     """``(M, M^-1)``: RGB to the weighted space ``(Y, sqrt(w)Cb, sqrt(w)Cr)`` and back."""
     weight = np.float32(np.sqrt(w_chroma))
     matrix = (_YCC * np.array([[1.0], [weight], [weight]], np.float32)).astype(np.float32)
@@ -327,33 +316,27 @@ def _matting_space(w_chroma: float) -> tuple[np.ndarray, np.ndarray]:
 
 # --------------------------------------------------------------------------- key estimation and choice
 
-def _ring_mask(height: int, width: int, ring: int) -> np.ndarray:
+def _ring_mask(height: int, width: int, ring: int) -> Array:
     mask = np.zeros((height, width), bool)
     mask[:ring] = mask[-ring:] = True
     mask[:, :ring] = mask[:, -ring:] = True
     return mask
 
 
-def estimate_key(rgb: Any, declared: Any = "magenta", ring: int = 8) -> tuple[np.ndarray, dict[str, Any]]:
-    """Estimate the backdrop key from the border ring (report v2 5.1; jev process-sprite.py:57-82).
+def estimate_key(rgb: Any, declared: Any = "magenta", ring: int = 8) -> tuple[F32, dict[str, Any]]:
+    """从边框一圈估计实际的背景色（report v2 5.1；jev process-sprite.py:57-82）。
 
-    Ring pixels within 160 of the declared key are key candidates; when they
-    are at least 12% of the ring, the key is their median, refined by the
-    median of the ring pixels within 48 of it. Generated media drift: Grok
-    JPEGs give (235, 21, 175), Codex PNGs (249, 5, 249), image-to-video frames
-    (202, 80, 177). The estimate is valid when it still leans to the declared
-    key's channels (dominance >= 60); otherwise the declared key is returned.
+    边框里离声明的背景色 160 以内的像素算候选；候选占边框 12% 以上时，取它们的中位数，再用离这个
+    中位数 48 以内的边框像素重取一次中位数。生成的图会偏色：Grok 的 JPEG 是 (235, 21, 175)、Codex 的
+    PNG 是 (249, 5, 249)、图生视频的帧是 (202, 80, 177)。估出来的颜色仍偏向声明色的通道（偏向度
+    >= 60）才算有效，否则退回声明的颜色。
 
-    ``rgb`` may carry alpha (RGBA array or image). Transparent ring pixels are
-    ignored, and an image with real transparency whose key coverage is below
-    1% (or whose ring is mostly transparent) reports ``use_native_alpha``:
-    keep its own alpha instead of keying.
+    `rgb` 可以带透明度（RGBA 数组或图）。边框上透明的像素不算；图本身有真透明、背景色覆盖不到 1%
+    （或边框大半透明）时报 `use_native_alpha`：保留它自己的透明度，不要抠。
 
-    Returns ``(key, info)``: ``key`` is float32 ``(3,)``; ``info`` holds
-    ``key``, ``declared``, ``declared_rgb``, ``source`` (border_median,
-    declared or native_alpha), ``valid``, ``reason``, ``ring_px``,
-    ``near_share``, ``ring_share``, ``coverage``, ``distance_from_declared``,
-    ``native_alpha`` and ``use_native_alpha``.
+    返回 `(key, info)`：`key` 是 float32 的 `(3,)`；`info` 有 `key`、`declared`、`declared_rgb`、
+    `source`（border_median、declared 或 native_alpha）、`valid`、`reason`、`ring_px`、`near_share`、
+    `ring_share`、`coverage`、`distance_from_declared`、`native_alpha`、`use_native_alpha`。
     """
     ring = operator.index(ring)
     if ring < 1:
@@ -410,7 +393,7 @@ def estimate_key(rgb: Any, declared: Any = "magenta", ring: int = 8) -> tuple[np
     return key, info
 
 
-def _material_share(rgb: np.ndarray, subject: np.ndarray, model: _KeyModel, min_excess: float) -> float:
+def _material_share(rgb: Array, subject: Array, model: _KeyModel, min_excess: float) -> float:
     """Share of deep-interior subject pixels (more than 6 px from non-subject) with dominance >= min_excess."""
     deep = subject & (raster.distance_to(~subject, 6) > 6)
     if not deep.any():
@@ -420,17 +403,12 @@ def _material_share(rgb: np.ndarray, subject: np.ndarray, model: _KeyModel, min_
 
 def key_material_share(rgb: Any, key: Any = None, *, min_excess: float = 8.0,
                        subject_distance: float = 64.0) -> float:
-    """Share of the subject's deep-interior pixels whose key dominance is at least ``min_excess``.
+    """主体深处（离非主体 6 像素以上）偏向度不低于 `min_excess` 的像素占比。
 
-    The subject is every pixel at least ``subject_distance`` (RGB) from the
-    key, opaque pixels only when ``rgb`` has alpha; deep means more than 6 px
-    from non-subject. At or below ``KEY_MATERIAL_SHARE_MAX`` (0.5%,
-    sprite-gen's bar for --spill auto) the subject owns no key-coloured
-    material, so every key tint inside it was painted by the generator and
-    interior despill may remove it (report v2 5.1). The prototype used 120,
-    which misses purple designs 100-120 from magenta such as (180, 60, 200)
-    and would grey them; 64 still gives 0.000116 for the Ryo master.
-    ``key`` None or a name estimates the key from the border.
+    主体是离背景色至少 `subject_distance`（RGB 距离）的像素，`rgb` 带透明度时只算不透明的。占比不超过
+    `KEY_MATERIAL_SHARE_MAX`（0.5%）时，说明主体本身没有背景色系的材质，里面的背景色调都是生成器
+    画上去的，可以做内部去溢色（report v2 5.1）。上游原型用 120，会漏掉离品红 100-120 的紫色设计
+    （如 (180, 60, 200)）把它洗灰；64 对 Ryo 定稿图仍给出 0.000116。`key` 为 None 或名字时从边框估计。
     """
     colour, alpha = _split(rgb)
     pixels = colour.astype(np.float32)
@@ -447,17 +425,12 @@ def key_material_share(rgb: Any, key: Any = None, *, min_excess: float = 8.0,
 
 def auto_interior_despill(reference: Any = None, frames: Sequence[Any] = (), *, key: Any = None,
                           sample: int = 16) -> dict[str, Any]:
-    """Decide KeyParams.interior_despill for a clip: the auto rule of report v2 5.1.
+    """给一段视频决定 `KeyParams.interior_despill`：report v2 5.1 的自动规则。
 
-    Interior despill is on only when the subject owns no key-coloured
-    material: the reference still (the approved master, when given) and the
-    median of up to ``sample`` evenly spaced frames both have a
-    key_material_share at or below ``KEY_MATERIAL_SHARE_MAX`` (0.5%). On the
-    Ryo clip the reference gives 0.000116 and the clip median 0.0024, so it
-    is on; a purple or pink costume turns it off. Returns the decision for
-    pipeline metadata: ``interior_despill``, ``reference_share``,
-    ``clip_sample_frames``, ``clip_median_share``, ``clip_max_share`` and
-    ``rule``.
+    只有主体没有背景色系材质时才开：参考图（有定稿图时传它）和最多 `sample` 张均匀抽取的帧的中位数，
+    两者的 `key_material_share` 都不超过 `KEY_MATERIAL_SHARE_MAX`（0.5%）。Ryo 片段上参考图是
+    0.000116、片段中位数 0.0024，所以开；紫色或粉色的衣服会让它关。返回写进流程元数据的决定：
+    `interior_despill`、`reference_share`、`clip_sample_frames`、`clip_median_share`、`clip_max_share`、`rule`。
     """
     if reference is None and len(frames) == 0:
         raise ValueError("auto_interior_despill needs a reference still or clip frames.")
@@ -470,7 +443,7 @@ def auto_interior_despill(reference: Any = None, frames: Sequence[Any] = (), *, 
     if len(frames):
         count = min(operator.index(sample), len(frames))
         last = len(frames) - 1
-        picks = sorted({int(math.floor(k * last / max(1, count - 1) + 0.5)) for k in range(count)})
+        picks = sorted({math.floor(k * last / max(1, count - 1) + 0.5) for k in range(count)})
         shares = [key_material_share(frames[index], key) for index in picks]
         decision.update({"clip_sample_frames": picks, "clip_median_share": float(np.median(shares)),
                          "clip_max_share": float(max(shares))})
@@ -479,7 +452,7 @@ def auto_interior_despill(reference: Any = None, frames: Sequence[Any] = (), *, 
     return decision
 
 
-def _subject_pixels(master: np.ndarray, alpha: np.ndarray | None) -> np.ndarray:
+def _subject_pixels(master: Array, alpha: Array | None) -> Array:
     """The master's subject colours: its visible pixels, or, on an opaque master with a uniform
     border colour, the pixels more than 2 px inside that backdrop (the anti-aliased rim is a mix).
     A master that is all backdrop counts as all subject."""
@@ -498,21 +471,18 @@ def _subject_pixels(master: np.ndarray, alpha: np.ndarray | None) -> np.ndarray:
 
 
 def choose_key_color(master_rgba: Any, candidates: Sequence[Any] = ("magenta", "green", "blue")) -> dict[str, Any]:
-    """Pick the chroma key that the master's own colours do not fight (Dusk prepare-actors.py L18).
+    """按定稿图自己的颜色挑一个不撞色的背景色（Dusk prepare-actors.py L18）。
 
-    A candidate is rejected when more than ``KEY_MATERIAL_SHARE_MAX`` of the
-    master's subject pixels lean to it by ``OVERLAP_DOMINANCE`` (40) or more,
-    for example a purple costume (180, 60, 200) or a pink scarf against
-    magenta. The first acceptable candidate in order wins; when every
-    candidate overlaps, the least overlapping one is returned with status
-    ``conflict``. The subject is the visible pixels of an RGBA master, or the
-    pixels away from a uniform border colour of an opaque one.
+    某候选色在主体像素里有超过 `KEY_MATERIAL_SHARE_MAX` 的像素偏向度达到 `OVERLAP_DOMINANCE`（40）时
+    淘汰，比如紫衣服 (180, 60, 200)、粉围巾配品红。按顺序取第一个没淘汰的；全被淘汰时取撞得最少的，
+    `status` 为 `conflict`。主体是 RGBA 定稿图的可见像素，或不透明定稿图里离均匀边框色较远的像素。
+    返回的 `prompt_background` 可以直接写进出图提示词。
     """
     colour, alpha = _split(master_rgba)
     subject = _subject_pixels(colour, alpha).astype(np.float32)
     if subject.shape[0] == 0:
         raise ValueError("The master has no visible subject pixels.")
-    rows = []
+    rows: list[dict[str, Any]] = []
     for candidate in candidates:
         model = _key_model(candidate)
         dominance = _dominance(subject, model)
@@ -546,13 +516,11 @@ def choose_key_color(master_rgba: Any, candidates: Sequence[Any] = ("magenta", "
 # --------------------------------------------------------------------------- legacy keyers (bit-exact)
 
 def legacy_hard_key(rgba: Any, threshold: float = 100, edge_threshold: float = 150) -> Image.Image:
-    """Vectorised, bit-identical ``generate2dsprite.remove_bg_magenta`` (cfed170 L426-471).
+    """逐位复刻上游旧版 `generate2dsprite.remove_bg_magenta`（cfed170 L426-471）的向量化版本。
 
-    Visible pixels closer than ``threshold`` to #FF00FF are cleared anywhere;
-    then pixels closer than ``edge_threshold`` are cleared where they connect
-    to the canvas border through transparent or cleared pixels (8-connected).
-    Cleared pixels become (0, 0, 0, 0); RGB already hidden under alpha 0 is
-    kept. Unlike the original, the input is never modified.
+    离 #FF00FF 小于 `threshold` 的可见像素一律清掉；再把离它小于 `edge_threshold`、经透明或已清掉的
+    像素（8 连通）连到画布边的像素清掉。清掉的像素变成 (0, 0, 0, 0)；原本透明度 0 下藏着的 RGB 保留。
+    和原版不同，不改传入的图。
     """
     pixels = _rgba(rgba)
     channels = pixels[..., :3].astype(np.int32)
@@ -569,12 +537,11 @@ _LEGACY_MAGENTA = np.array([255, 0, 255], dtype=np.float32)
 
 
 def legacy_border_flood_key(rgba: Any, dist: float = 55.0, despill: float = 0.0) -> Image.Image:
-    """Vectorised, bit-identical ``video2dsprite.chroma_key_rgba`` (cfed170 L103-173).
+    """逐位复刻上游旧版 `video2dsprite.chroma_key_rgba`（cfed170 L103-173）的向量化版本。
 
-    Magenta-ish pixels (RGB distance <= ``dist`` or bright pink) 4-connected to
-    the canvas border become transparent; enclosed key holes stay opaque
-    (remove them with remove_enclosed_pockets). ``despill`` (0..1) subtracts
-    that share of the excess from the first visible ring where it exceeds 20.
+    偏品红的像素（RGB 距离 <= `dist` 或亮粉）4 连通到画布边的变透明；被围住的背景色空洞仍不透明
+    （用 `remove_enclosed_pockets` 去掉）。`despill`（0..1）从第一圈可见像素里减去偏向度超过 20 的
+    那部分的这个比例。
     """
     if not math.isfinite(despill) or not 0 <= despill <= 1:
         raise ValueError("despill must be between 0 and 1")
@@ -611,7 +578,7 @@ def legacy_border_flood_key(rgba: Any, dist: float = 55.0, despill: float = 0.0)
 
 # --------------------------------------------------------------------------- mattes
 
-def _local_key(pixels: np.ndarray, background: np.ndarray, key: np.ndarray, radius: int) -> np.ndarray:
+def _local_key(pixels: Array, background: Array, key: Array, radius: int) -> Array:
     """B(x): mean colour of the background pixels within ``radius`` (Chebyshev); ``key`` where there are none."""
     count = _box_sum(background.astype(np.float64), radius)  # float64 input: exact whole-frame sums
     local = np.empty(pixels.shape, np.float32)
@@ -621,7 +588,7 @@ def _local_key(pixels: np.ndarray, background: np.ndarray, key: np.ndarray, radi
     return local
 
 
-def _clamp_excess(rgb: np.ndarray, limit: np.ndarray, where: np.ndarray, model: _KeyModel) -> np.ndarray:
+def _clamp_excess(rgb: Array, limit: Array, where: Array, model: _KeyModel) -> Array:
     """Clamp key dominance to ``limit`` on ``where``, preserving BT.601 luma (v13 ``_despill``)."""
     excess = _dominance(rgb, model)
     cut = np.where(where, np.maximum(0.0, excess - limit), 0.0).astype(np.float32)
@@ -632,7 +599,7 @@ def _clamp_excess(rgb: np.ndarray, limit: np.ndarray, where: np.ndarray, model: 
     return np.clip(out, 0.0, 255.0)
 
 
-def _finish(alpha: np.ndarray, colour: np.ndarray, native: np.ndarray | None) -> np.ndarray:
+def _finish(alpha: Array, colour: Array, native: Array | None) -> U8:
     alpha8 = np.round(alpha * 255.0).astype(np.uint8)
     if native is not None:
         np.minimum(alpha8, native, out=alpha8)
@@ -641,47 +608,48 @@ def _finish(alpha: np.ndarray, colour: np.ndarray, native: np.ndarray | None) ->
     return rgba
 
 
-def soft_matte(rgb: Any, params: KeyParams = KeyParams(), key: Any = None, *,
+@overload
+def soft_matte(rgb: Any, params: KeyParams = ..., key: Any = ..., *, local_background: bool | int = ...,
+               protect: Any = ..., return_debug: Literal[False] = ...) -> U8: ...
+
+
+@overload
+def soft_matte(rgb: Any, params: KeyParams = ..., key: Any = ..., *, local_background: bool | int = ...,
+               protect: Any = ..., return_debug: Literal[True]) -> tuple[U8, dict[str, Any]]: ...
+
+
+@overload
+def soft_matte(rgb: Any, params: KeyParams = ..., key: Any = ..., *, local_background: bool | int = ...,
+               protect: Any = ..., return_debug: bool) -> U8 | tuple[U8, dict[str, Any]]: ...
+
+
+def soft_matte(rgb: Any, params: KeyParams = DEFAULT_KEY_PARAMS, key: Any = None, *,
                local_background: bool | int = False, protect: Any = None,
-               return_debug: bool = False) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
-    """Known-key soft matte of a flat chroma backdrop (frozen v13; report v2 P0-1, P0-2).
+               return_debug: bool = False) -> U8 | tuple[U8, dict[str, Any]]:
+    """已知背景色的软边抠图，用于纯色背景（上游定稿的 v13；report v2 P0-1、P0-2）。
 
-    Model: each observed pixel is ``C = a*F + (1-a)*K`` of a subject colour F
-    and the known key K. Decoded H.264/VP9 frames are 4:2:0 and the encoder
-    smears key chroma 3-4 px into the subject, so matting runs in the weighted
-    space ``S = (Y, sqrt(w)Cb, sqrt(w)Cr)`` (w = ``w_chroma``) and colours are
-    cleaned over a wider band (``r_c``) than alpha is softened (``r_a``):
+    模型：每个像素是主体色 F 和背景色 K 的混合 `C = a*F + (1-a)*K`。H.264/VP9 解码出的帧是 4:2:0，
+    编码器会把背景的色度抹进主体 3-4 像素，所以抠图在加权空间 `S = (Y, sqrt(w)Cb, sqrt(w)Cr)`
+    （w = `w_chroma`）里算，去色的范围（`r_c`）比软化透明度的范围（`r_a`）宽：
 
-    1. background: ``|S(C)-S(K)| <= t_bg``, or a strongly key-leaning pixel
-       still within ``t_fg`` (haze, glow and blur painted into the backdrop).
-       Enclosed key holes are background too (report v2 P0-1).
-    2. alpha zone: non-background pixels within ``r_a`` px of background, plus
-       any within ``t_fg`` of K. Alpha is the projection onto line-consistent
-       candidates farther from the background (soft-min over ``radius`` px);
-       without a candidate, 1 for the subject's own extremes, else 0.
-    3. alpha never drops stepping inward (``monotone``).
-    4. colour: candidate chroma at the un-mixed luma ``Y_K + (Y_C - Y_K)/a``.
-    5. colour-clean band (``r_c`` px): key dominance is clamped to the local
-       deep-interior excess + ``excess_slack``, luma preserved, so a purple
-       subject keeps its purple. ``interior_despill`` clamps every visible
-       pixel instead; decide it per clip with auto_interior_despill.
-    6. specks: alpha > 0 survives only within ``speck_steps`` 8-steps of
-       alpha >= 0.5.
+    1. 背景：`|S(C)-S(K)| <= t_bg`，或明显偏向背景色且仍在 `t_fg` 以内的像素（画进背景的雾、光晕、
+       模糊）。被围住的背景色空洞也是背景（report v2 P0-1）。
+    2. 透明度区：离背景 `r_a` 像素以内的非背景像素，加上离 K 不到 `t_fg` 的。透明度是投影到
+       `radius` 像素内、比它离背景更远、和它共线的候选上（软最小）；没有候选时，主体自己的极端色
+       取 1，否则取 0。
+    3. 往里走透明度不降（`monotone`）。
+    4. 颜色：用候选的色度，亮度取反混色 `Y_K + (Y_C - Y_K)/a`。
+    5. 去色带（`r_c` 像素）：偏向度压到附近主体深处的偏向度 + `excess_slack`，亮度不变，所以紫色
+       主体仍是紫色。`interior_despill` 改成压所有可见像素；每段视频用 `auto_interior_despill` 决定。
+    6. 噪点：透明度 > 0 的像素只有在透明度 >= 0.5 的像素 `speck_steps` 步（8 邻域）以内才保留。
 
-    ``key``: None or a declared name estimates it from the border ring
-    (estimate_key); ``#rrggbb`` or an RGB triple is used as given. With a
-    magenta key and ``local_background`` off the output equals the frozen
-    prototype bit for bit. ``local_background`` (True = 12 px, or a radius)
-    re-mattes against B(x), the mean of the background within that radius
-    (report v2 P2-1): edges over a drifting or vignetted backdrop un-mix 2-4x
-    closer to the subject colour; a narrow gap filled with bright glow is not
-    helped, since B(x) comes from the plain backdrop around it. ``protect`` (a
-    boolean mask, see protect_mask) marks design pixels that are never
-    background, zone or despill pixels; they stay opaque and serve as
-    candidates. Light purples within ``t_fg`` of magenta at the video weight,
-    such as (180, 60, 200), are keyed out unless protected. RGBA input keeps
-    its own alpha as an upper bound. Returns RGBA uint8, plus a debug dict
-    with ``return_debug``.
+    `key`：None 或名字时用 `estimate_key` 从边框估计；`#rrggbb` 或 RGB 三元组原样用。品红背景且
+    不开 `local_background` 时，输出和上游冻结的原型逐位相同。`local_background`（True = 12 像素，
+    或给半径）改为对 B(x)（该半径内背景像素的均值）抠（report v2 P2-1）：背景有渐变或暗角时边缘的
+    反混色准 2-4 倍；窄缝里填满亮光晕的帮不上，因为 B(x) 取自周围的纯背景。`protect`（布尔掩码，
+    见 `protect_mask`）标出的设计色像素永远不算背景、透明度区或去色区，保持不透明并可作候选。
+    视频权重下离品红 `t_fg` 以内的浅紫（如 (180, 60, 200)）不保护就会被抠掉。RGBA 输入的透明度
+    作为上限保留。返回 uint8 RGBA；`return_debug` 时再带一个调试字典。
     """
     colour, native = _split(rgb)
     p = params
@@ -835,7 +803,7 @@ def _soft_matte_reach(params: KeyParams) -> int:
     return cap + max(params.ref_r, params.radius + params.r_a - 1 + params.speck_steps)
 
 
-def _float32_sums_exact(colour: np.ndarray, content: np.ndarray, model: _KeyModel, params: KeyParams,
+def _float32_sums_exact(colour: Array, content: Array, model: _KeyModel, params: KeyParams,
                         crops: Sequence[tuple[int, int, int, int]]) -> bool:
     """True when every float32 integral image of soft_matte's colour-clean band is exact.
 
@@ -863,21 +831,16 @@ def _float32_sums_exact(colour: np.ndarray, content: np.ndarray, model: _KeyMode
                and np.count_nonzero(content[y0:y1, x0:x1]) <= _FLOAT32_EXACT_SUM for x0, y0, x1, y1 in crops)
 
 
-def soft_matte_regions(rgb: Any, params: KeyParams = KeyParams(), key: Any = None) -> np.ndarray:
-    """``soft_matte(rgb, params, key)``, byte for byte, matting only the parts of a sheet that hold content (D15).
+def soft_matte_regions(rgb: Any, params: KeyParams = DEFAULT_KEY_PARAMS, key: Any = None) -> U8:
+    """和 `soft_matte(rgb, params, key)` 逐字节相同，但只抠序列图里有内容的部分（D15）。
 
-    A pixel within ``t_bg / ||M||_F`` (RGB distance) of the key, or with
-    alpha 0, always comes out (0, 0, 0, 0), and every soft-matte step is
-    local (at most _soft_matte_reach, 17 px, away). So content is found on a
-    16 px tile grid, each 8-connected group of content tiles is matted inside
-    its box plus a 32 px margin, and only the group's own tiles are copied
-    back. One whole-sheet call is made instead when that cannot be faster or
-    exact: more than 64 groups (a noisy backdrop), crops covering 75% of the
-    sheet, ``refine="guided"``, a reach beyond the margin, or float32 sums of
-    the colour-clean band that could round (see _float32_sums_exact). On the
-    2048 px 4x4 perf sheet about half the area is matted. ``key`` None or a
-    declared name is estimated from the whole image's colour, as soft_matte
-    does. local_background and protect are not offered; use soft_matte.
+    离背景色 `t_bg / ||M||_F`（RGB 距离）以内或透明度 0 的像素一定输出 (0, 0, 0, 0)，而软抠图每一步
+    都是局部的（最远 17 像素，见 `_soft_matte_reach`）。所以按 16 像素的格子找内容，每组 8 连通的
+    内容格子在外框加 32 像素边距里单独抠，只把本组的格子拷回去。以下情况改为整张一次抠完（更快或
+    才精确）：超过 64 组（背景有噪点）、裁出的范围占整张 75% 以上、`refine="guided"`、影响范围超过
+    边距、去色带的 float32 求和可能有舍入（见 `_float32_sums_exact`）。2048 像素 4x4 的序列图大约只
+    抠一半面积。`key` 为 None 或名字时和 `soft_matte` 一样从整张图估计。不提供 `local_background`
+    和 `protect`，要用就调 `soft_matte`。
     """
     pixels = _pixels(rgb)
     colour = pixels[..., :3]
@@ -905,7 +868,7 @@ def soft_matte_regions(rgb: Any, params: KeyParams = KeyParams(), key: Any = Non
     labels, count = raster.label_components(tile_mask, 8)
     if count > _REGION_MAX_GROUPS:
         return soft_matte(pixels, p, K)
-    groups = []
+    groups: list[tuple[int, tuple[int, int, int, int], tuple[int, int, int, int]]] = []
     for label in range(1, count + 1):
         rows, cols = np.nonzero(labels == label)
         tiles = (int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1)
@@ -930,17 +893,14 @@ def soft_matte_regions(rgb: Any, params: KeyParams = KeyParams(), key: Any = Non
 
 
 def dominance_matte(rgb: Any, key: Any = "magenta", lo: float = 20.0, hi: float = 140.0, *,
-                    protect: Any = None) -> np.ndarray:
-    """Fast dominance key of the Dusk Crossing production clips (process-clips.py L15-29).
+                    protect: Any = None) -> U8:
+    """按偏向度直接算透明度的快速抠图，Dusk Crossing 量产片段用的（process-clips.py L15-29）。
 
-    ``dom`` is the key dominance (magenta ``min(R, B) - G``, green
-    ``G - max(R, B)``, blue ``B - max(R, G)``); ``alpha = clip((hi - dom) /
-    (hi - lo))``. Pure key (key channels > 145, others < 30) gets a hard 0,
-    and every pixel with alpha < 0.995 loses its key excess ``max(0, dom)``.
-    Every subject colour with dominance above ``lo`` turns partly transparent,
-    so use soft_matte for subjects that own key-coloured material. A key that
-    is not a declared name only selects its channel pattern. ``protect`` pixels
-    stay opaque and untouched. Alpha uses NumPy's rint, as in the source.
+    `dom` 是偏向度（品红 `min(R, B) - G`，绿 `G - max(R, B)`，蓝 `B - max(R, G)`）；
+    `alpha = clip((hi - dom) / (hi - lo))`。纯背景色（背景通道 > 145、其余 < 30）直接为 0，透明度
+    < 0.995 的像素都减掉偏向度 `max(0, dom)`。偏向度超过 `lo` 的主体色都会变得半透明，所以主体有
+    背景色系材质时用 `soft_matte`。不是名字的 `key` 只取它的通道模式。`protect` 的像素保持不透明、
+    不改。透明度用 NumPy 的 rint 取整，和原版一致。
     """
     if not hi > lo:
         raise ValueError("dominance_matte needs hi > lo.")
@@ -968,7 +928,7 @@ def dominance_matte(rgb: Any, key: Any = "magenta", lo: float = 20.0, hi: float 
     return rgba
 
 
-def _key_pockets(rgba: np.ndarray, key_rgb: np.ndarray, min_area: int, max_dist: float) -> tuple[np.ndarray, int]:
+def _key_pockets(rgba: Array, key_rgb: Array, min_area: int, max_dist: float) -> tuple[Array, int]:
     """Visible key-coloured regions: 8-connected pixels within ``2 * max_dist`` of the key that hold
     at least ``min_area`` pixels within ``max_dist`` (so codec noise inside a hole goes with it)."""
     visible = rgba[..., 3] > 0
@@ -984,14 +944,13 @@ def _key_pockets(rgba: np.ndarray, key_rgb: np.ndarray, min_area: int, max_dist:
 
 
 def remove_enclosed_pockets(rgba: Any, key: Any, min_area: int = 16,
-                            max_dist: float = 24.0) -> tuple[np.ndarray, int]:
-    """Clear key-coloured regions a matte left visible, such as holes no border flood reached.
+                            max_dist: float = 24.0) -> tuple[U8, int]:
+    """清掉抠图后仍可见的背景色区域，比如边框泛洪够不着的空洞。
 
-    A pocket is an 8-connected region of visible pixels within ``2 * max_dist``
-    (RGB) of ``key`` holding at least ``min_area`` pixels within ``max_dist``;
-    it becomes (0, 0, 0, 0). Pass the key the matte used (estimate_key); a
-    name means the declared colour. 16 of 145 Ryo frames shipped such pockets
-    (report v2 P0-1). Returns ``(rgba, pockets_removed)``.
+    空洞是离 `key` 在 `2 * max_dist`（RGB）以内、8 连通的可见像素区域，且其中至少有 `min_area` 个
+    像素离 `key` 在 `max_dist` 以内；它会变成 (0, 0, 0, 0)。传抠图用的那个背景色（`estimate_key`
+    的结果）；传名字时用声明的颜色。Ryo 的 145 帧里有 16 帧带着这种空洞（report v2 P0-1）。
+    返回 `(rgba, 去掉的空洞数)`。
     """
     pixels = _rgba(rgba)
     pockets, count = _key_pockets(pixels, _key_rgb(key), operator.index(min_area), float(max_dist))
@@ -1002,21 +961,17 @@ def remove_enclosed_pockets(rgba: Any, key: Any, min_area: int = 16,
 # --------------------------------------------------------------------------- despill and colour repair
 
 def despill(rgba: Any, mode: str = "edge", radius: int = 1, margin: int = 12, protect: Any = None, *,
-            key: Any = "magenta") -> tuple[np.ndarray, dict[str, Any]]:
-    """Remove key spill from visible pixels; alpha never changes (S24, MAP-03).
+            key: Any = "magenta") -> tuple[U8, dict[str, Any]]:
+    """去掉可见像素上的背景色溢色；透明度不变（S24、MAP-03）。
 
-    Where a pixel's key dominance exceeds ``margin`` it is subtracted from the
-    key channels (magenta: R and B), leaving a neutral colour. ``edge`` treats
-    pixels within ``radius`` px (Chebyshev; the canvas exterior is not
-    transparency) of alpha 0 and is bit-identical to the sprite skill's
-    ``despill_chroma_edges`` for margin 12 and radius 0-3. ``all`` treats every
-    visible pixel; ``auto`` picks ``all`` when the subject owns no
-    key-coloured material (deep-interior share <= 0.5%), else ``edge``;
-    ``off`` copies. ``protect`` pixels are never changed. Real purple art at
-    an edge cannot be told from spill without ``protect``.
+    像素的偏向度超过 `margin` 时，从背景色的通道（品红是 R 和 B）里减去偏向度，变成中性色。`edge`
+    只处理离透明度 0 不超过 `radius` 像素（切比雪夫距离；画布外不算透明）的像素，margin 12、radius
+    0-3 时和上游旧版 sprite 的 `despill_chroma_edges` 逐位相同。`all` 处理所有可见像素；`auto` 在
+    主体没有背景色系材质（深处占比 <= 0.5%）时选 `all`，否则 `edge`；`off` 只复制。`protect` 的
+    像素不改。边缘上真正的紫色设计，不给 `protect` 就分不出是不是溢色。
 
-    Returns ``(rgba, report)``; the report holds ``mode``, ``applied``,
-    ``radius``, ``margin``, ``changed_px`` and, for auto, ``key_material_share``.
+    返回 `(rgba, report)`；report 有 `mode`、`applied`、`radius`、`margin`、`changed_px`，auto 时
+    还有 `key_material_share`。
     """
     if mode not in DESPILL_MODES:
         raise ValueError(f"Unknown despill mode {mode!r}; use one of {', '.join(DESPILL_MODES)}.")
@@ -1054,11 +1009,11 @@ def despill(rgba: Any, mode: str = "edge", radius: int = 1, margin: int = 12, pr
     return pixels, report
 
 
-def unmix(rgb: Any, alpha: Any, key: Any) -> np.ndarray:
-    """Recover the subject colour ``F = (C - (1 - a) K) / a`` of key-mixed pixels (report v2 5.2).
+def unmix(rgb: Any, alpha: Any, key: Any) -> U8:
+    """反混色，求出和背景色混合前的主体色 `F = (C - (1 - a) K) / a`（report v2 5.2）。
 
-    ``alpha`` is a uint8 plane or 0..1 floats; pixels with alpha below 1/255
-    become 0. Returns uint8 RGB (half-up rounding, clipped to 0..255).
+    `alpha` 是 uint8 的平面或 0..1 的浮点；透明度低于 1/255 的像素给 0。返回 uint8 RGB（一半往上进，
+    截到 0..255）。
     """
     colour, _ = _split(rgb)
     a = _alpha01(alpha)
@@ -1072,19 +1027,18 @@ def unmix(rgb: Any, alpha: Any, key: Any) -> np.ndarray:
     return np.clip(np.floor(subject + 0.5), 0, 255).astype(np.uint8)
 
 
-def _parse_colours(colors: Any) -> np.ndarray:
+def _parse_colours(colors: Any) -> Array:
     if isinstance(colors, str) or (len(colors) == 3 and all(
             isinstance(v, (int, float, np.integer, np.floating)) for v in colors)):
         colors = [colors]
     return np.stack([_key_rgb(colour) for colour in colors]).astype(np.float32)
 
 
-def protect_mask(rgb: Any, colors: Any, tol: float = 0.03) -> np.ndarray:
-    """Pixels within OKLab distance ``tol`` of any listed design colour (``#rrggbb`` or RGB).
+def protect_mask(rgb: Any, colors: Any, tol: float = 0.03) -> Mask:
+    """离任一列出的设计色（`#rrggbb` 或 RGB）OKLab 距离不超过 `tol` 的像素。
 
-    Pass the mask as ``protect=`` to soft_matte, dominance_matte or despill so
-    a design colour near the key (for example #972fbf against magenta) is
-    never keyed or despilled (game-opus55 masa_dragon_rekey.py L196-221).
+    把它作为 `protect=` 传给 `soft_matte`、`dominance_matte` 或 `despill`，接近背景色的设计色（如品红
+    背景下的 #972fbf）就不会被抠掉或去色（game-opus55 masa_dragon_rekey.py L196-221）。
     """
     colour, _ = _split(rgb)
     palette = _to_oklab(_parse_colours(colors))
@@ -1095,7 +1049,7 @@ def protect_mask(rgb: Any, colors: Any, tol: float = 0.03) -> np.ndarray:
     return mask
 
 
-def _sphere(count: int) -> np.ndarray:
+def _sphere(count: int) -> Array:
     """``count`` unit vectors spread evenly over the sphere (Fibonacci lattice), float32."""
     index = np.arange(count) + 0.5
     z = 1.0 - 2.0 * index / count
@@ -1104,22 +1058,17 @@ def _sphere(count: int) -> np.ndarray:
     return np.stack([radius * np.cos(angle), radius * np.sin(angle), z], axis=-1).astype(np.float32)
 
 
-def protect_design_colours(rgb: Any, key: Any, *, params: KeyParams = KeyParams(),
-                           margin: float = 8.0) -> tuple[np.ndarray, dict[str, Any]]:
-    """Move design colours the soft keyer would eat just out of its reach, with the least visible change.
+def protect_design_colours(rgb: Any, key: Any, *, params: KeyParams = DEFAULT_KEY_PARAMS,
+                           margin: float = 8.0) -> tuple[U8, dict[str, Any]]:
+    """把软抠图会吃掉的设计色挪到它够不着的地方，改动尽量看不出来。
 
-    A colour is at risk when its weighted matting distance to the key (the
-    soft_matte space of ``params``) is below ``t_fg + margin``: soft_matte
-    would treat it as partial alpha or background, as it does with #972fbf or
-    (180, 60, 200) against magenta at the video weight. Each at-risk colour
-    moves to the nearest 8-bit colour, by OKLab distance, at that matting
-    distance; 257 directions are searched per colour (masa_dragon_rekey
-    protect, generalised). Use it on a master's subject pixels before they
-    meet the key: with alpha only visible pixels change, without alpha every
-    pixel counts as subject. Alpha never changes.
+    某颜色到背景色的加权抠图距离（`params` 的 `soft_matte` 空间）小于 `t_fg + margin` 时有风险：
+    `soft_matte` 会把它当成半透明或背景，视频权重下品红背景的 #972fbf、(180, 60, 200) 就是这样。
+    每个有风险的颜色挪到恰好在那个距离上、OKLab 距离最近的 8 位颜色；每个颜色搜 257 个方向
+    （masa_dragon_rekey 的 protect 推广而来）。在定稿图的主体像素和背景色合成之前用：有透明度时只改
+    可见像素，没有时所有像素都算主体。透明度不变。
 
-    Returns ``(pixels, report)``; the report lists ``changed_px`` and one row
-    per colour with ``from``, ``to``, ``px`` and the OKLab ``delta_e``.
+    返回 `(pixels, report)`；report 有 `changed_px`，每个颜色一行 `from`、`to`、`px` 和 OKLab 的 `delta_e`。
     """
     pixels = _pixels(rgb).copy()
     colour = pixels[..., :3]
@@ -1176,16 +1125,13 @@ def protect_design_colours(rgb: Any, key: Any, *, params: KeyParams = KeyParams(
 
 def complement_cleanup(rgba: Any, hue_band: tuple[int, int] = (32, 120), *, min_saturation: int = 54,
                        min_alpha: int = 8, strength: float = 0.94,
-                       tint: tuple[float, float, float] = (1.035, 0.998, 0.93)) -> tuple[np.ndarray, int]:
-    """Opt-in: neutralise codec chroma complements (green next to a magenta key); alpha unchanged.
+                       tint: tuple[float, float, float] = (1.035, 0.998, 0.93)) -> tuple[U8, int]:
+    """可选：把编码器带出的补色（品红背景旁的绿色）中和掉；透明度不变。
 
-    Visible pixels (alpha > ``min_alpha``) with Pillow HSV saturation above
-    ``min_saturation`` and hue inside ``hue_band`` (0-255 scale, inclusive;
-    lo > hi wraps) are blended ``strength`` of the way to a warm grey of the
-    same BT.601 luma (``tint`` per channel). The default band is yellow-green
-    to cyan, the complement of magenta (hd2d warehouse CHARACTER-QA.md:31,
-    policy warehouse-chroma-v3). Use it only when the subject owns no colours
-    in the band. Returns ``(rgba, changed_px)``.
+    可见（透明度 > `min_alpha`）、Pillow HSV 饱和度高于 `min_saturation`、色相在 `hue_band` 内
+    （0-255 刻度，含两端；lo > hi 时绕回）的像素，向同 BT.601 亮度的暖灰（每通道乘 `tint`）混合
+    `strength` 的比例。默认色相带是黄绿到青，品红的补色（hd2d warehouse CHARACTER-QA.md:31，
+    warehouse-chroma-v3）。只在主体本身没有这个色相带的颜色时用。返回 `(rgba, 改了的像素数)`。
     """
     pixels = _rgba(rgba)
     lo, hi = (int(v) for v in hue_band)
@@ -1204,8 +1150,8 @@ def complement_cleanup(rgba: Any, hue_band: tuple[int, int] = (32, 120), *, min_
 
 # --------------------------------------------------------------------------- temporal stability
 
-def _hysteresis_pass(alphas: list[np.ndarray], lo: float, hi: float, max_step: float, levels: int,
-                     previous: np.ndarray, state: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
+def _hysteresis_pass(alphas: list[Array], lo: float, hi: float, max_step: float, levels: int,
+                     previous: Array, state: Array) -> tuple[list[Array], Array]:
     """One causal pass; with ``levels`` (255 for 8-bit output) results stay on that grid."""
     out = []
     for alpha in alphas:
@@ -1221,23 +1167,16 @@ def _hysteresis_pass(alphas: list[np.ndarray], lo: float, hi: float, max_step: f
 
 
 def temporal_alpha_hysteresis(alphas: Sequence[Any], band: tuple[float, float] = (0.4, 0.6),
-                              loop: bool = False, *, max_step: float = 0.25) -> list[np.ndarray]:
-    """Damp matte flicker across a clip with a coverage hysteresis (report v2 P2-1).
+                              loop: bool = False, *, max_step: float = 0.25) -> list[Array]:
+    """用覆盖状态的迟滞压住视频里抠图的闪烁（report v2 P2-1）。
 
-    Each pixel has a coverage state, opaque or transparent; it changes only
-    when alpha leaves the ambiguous ``band`` on the other side (a Schmitt
-    trigger, as in game-opus55 quantize_seq). While the state holds, alpha
-    may move at most ``max_step`` per frame; a decisive change passes at once,
-    and alpha 0 always passes (there is no colour to show). On the Ryo clip
-    (frames 57-87, soft matte with auto despill) this takes report v2's flips
-    per frame pair from 9.6 to 3.5 with fringe and leak still 0; alpha lags
-    in-band changes by up to a frame (key-hued opaque pixels 173 -> 196 per
-    frame, luma re-explanation error 2.82 -> 3.27). Static clips come back
-    unchanged. With
-    ``loop`` the filter runs twice so frame 0 continues from the last frame.
+    每个像素有一个覆盖状态（不透明或透明）；只有透明度越过模糊带 `band` 到另一侧时状态才变（施密特
+    触发器，同 game-opus55 quantize_seq）。状态不变时透明度每帧最多变 `max_step`；决定性的变化立即
+    通过，透明度 0 总是通过（没有颜色可显示）。Ryo 片段（第 57-87 帧，软抠图加自动去溢色）上每对帧
+    的翻转从 9.6 降到 3.5，溢色和漏背景仍为 0；带内变化最多滞后一帧。静止的片段原样返回。`loop` 时
+    跑两遍，让第 0 帧接着最后一帧。
 
-    ``alphas`` are uint8 planes, 0..1 float planes or RGBA frames; the result
-    has the same form (uint8 rounded half-up; RGBA frames keep their RGB).
+    `alphas` 是 uint8 平面、0..1 浮点平面或 RGBA 帧；结果形式相同（uint8 一半往上进；RGBA 帧保留 RGB）。
     """
     lo, hi = float(band[0]), float(band[1])
     if not 0.0 <= lo < hi <= 1.0 or not max_step > 0:
@@ -1260,8 +1199,8 @@ def temporal_alpha_hysteresis(alphas: Sequence[Any], band: tuple[float, float] =
     else:
         filtered, _ = _hysteresis_pass(planes[1:], lo, hi, max_step, levels, first, state)
         filtered.insert(0, first.copy())
-    results = []
-    for source, plane in zip(alphas, filtered):
+    results: list[Array] = []
+    for source, plane in zip(alphas, filtered, strict=True):
         array = np.asarray(source)
         if isinstance(source, Image.Image) or (array.ndim == 3 and array.shape[2] in (2, 4)):
             frame = _rgba(source)
@@ -1279,14 +1218,12 @@ def temporal_alpha_hysteresis(alphas: Sequence[Any], band: tuple[float, float] =
 
 def flip_count(frames: Sequence[Any], *, delta: float = 0.25, raw: Sequence[Any] | None = None,
                raw_tolerance: int = 20) -> float:
-    """Matte flips per consecutive frame pair: pixels whose alpha changes by more than ``delta``.
+    """每对相邻帧之间透明度变化超过 `delta` 的像素数（抠图翻转），取平均。
 
-    ``frames`` are RGBA frames or alpha planes (uint8 or 0..1 floats). With
-    ``raw`` (the source frames, same count), only pixels whose source colour
-    changed by at most ``raw_tolerance`` (max channel) count, so real motion
-    is excluded: this is report v2's flip metric, which also restricts the
-    count to a raw-derived edge band (cfed170 video 20.4, frozen v13 9.6,
-    sprite-gen best 1.1 per pair on Ryo frames 57-87).
+    `frames` 是 RGBA 帧或透明度平面（uint8 或 0..1 浮点）。给了 `raw`（同样张数的原始帧）时，只算
+    原始颜色变化不超过 `raw_tolerance`（最大通道差）的像素，排除真实的运动：这就是 report v2 的翻转
+    指标（那边还限定在由原始帧算出的边缘带里；Ryo 第 57-87 帧上 cfed170 视频 20.4、冻结的 v13 9.6、
+    sprite-gen 最好 1.1）。
     """
     planes = [_alpha01(frame) for frame in frames]
     if len(planes) < 2:
@@ -1311,18 +1248,15 @@ def flip_count(frames: Sequence[Any], *, delta: float = 0.25, raw: Sequence[Any]
 
 def matte_qa(rgba: Any, key: Any, *, key_tolerance: float = KEY_TOLERANCE, spill_threshold: float = 20.0,
              min_pocket_area: int = 16) -> dict[str, Any]:
-    """Key-residue metrics of a keyed RGBA image (report v2 P0-3), for gates and matte_report.v1.
+    """量抠好的 RGBA 图上的背景色残留（report v2 P0-3），给质检门槛和 matte_report.v1 用。
 
-    ``opaque_key_px``: pixels with alpha >= 128 within ``key_tolerance`` (RGB)
-    of the key. ``outer_ring_spill_fraction``: share of the outer visible ring
-    (visible pixels with a transparent or off-canvas 4-neighbour) whose
-    straight colour has key dominance above ``spill_threshold`` (cfed170 video:
-    about 0.70; target <= 0.01). ``semitransparent_fraction``: share of visible
-    pixels with 0 < alpha < 255. ``enclosed_key_pockets``: visible key-coloured
-    regions of at least ``min_pocket_area`` px (remove_enclosed_pockets rule,
-    ``max_dist`` = key_tolerance / 2). Also ``key_hued_px`` (alpha >= 128 and
-    dominance >= 100: glow or design colour; informational), ``visible_px``,
-    ``outer_ring_px`` and the thresholds. Pass the key the matte used.
+    `opaque_key_px`：透明度 >= 128 且离背景色在 `key_tolerance`（RGB）以内的像素数。
+    `outer_ring_spill_fraction`：最外一圈可见像素（4 邻域有透明或在画布外的）里，直通颜色偏向度超过
+    `spill_threshold` 的占比（cfed170 视频约 0.70；目标 <= 0.01）。`semitransparent_fraction`：可见
+    像素里 0 < alpha < 255 的占比。`enclosed_key_pockets`：至少 `min_pocket_area` 像素的可见背景色
+    区域（`remove_enclosed_pockets` 的规则，`max_dist` = key_tolerance / 2）。另有 `key_hued_px`
+    （透明度 >= 128 且偏向度 >= 100：光晕或设计色，仅供参考）、`visible_px`、`outer_ring_px` 和各阈值。
+    传抠图用的那个背景色。
     """
     pixels = _rgba(rgba)
     key_rgb = _key_rgb(key)
@@ -1365,26 +1299,19 @@ def matte_qa(rgba: Any, key: Any, *, key_tolerance: float = KEY_TOLERANCE, spill
 
 def key_still(rgba: Any, quality: str = "auto", key: Any = "auto", resampler_hint: str = "lanczos", *,
               threshold: float = 100, edge_threshold: float = 150) -> tuple[Image.Image, dict[str, Any]]:
-    """Key a generated still (sprite sheet, prop pack, master) in one call (report v2 P2-2, S24).
+    """一步抠好一张生成的静态图（序列图、道具包、定稿图）（report v2 P2-2、S24）。
 
-    ``quality``: ``hard`` is legacy_hard_key (binary alpha, the cfed170 sprite
-    keyer; magenta-family keys only) with its #FF00FF distances ``threshold``
-    and ``edge_threshold`` (keyword-only, default 100 and 150, recorded in
-    ``info["thresholds"]``); ``soft`` is soft_matte with ``STILL_KEY_PARAMS``
-    (w_chroma 1.0, r_c 3: stills have full-resolution chroma) and interior
-    despill when the image owns no key-coloured material, computed by
-    soft_matte_regions (D15: the same bytes, matting only the parts of a sheet
-    that hold content); ``dominance`` is dominance_matte; ``auto`` is soft
-    unless ``resampler_hint`` is ``nearest`` (pixel art keeps binary alpha).
-    ``key``: ``auto`` estimates a magenta backdrop, a declared name estimates
-    that key, ``#rrggbb`` or RGB is used as given. An image with real
-    transparency and no key backdrop is returned unchanged (quality
-    ``native_alpha``). RGBA input keeps its alpha as an upper bound.
+    `quality`：`hard` 是 `legacy_hard_key`（二值透明度，上游旧版 sprite 的抠法；只限品红系背景），
+    用它的 #FF00FF 距离 `threshold` 和 `edge_threshold`（仅限关键字，默认 100 和 150，记在
+    `info["thresholds"]`）；`soft` 是用 `STILL_KEY_PARAMS`（w_chroma 1.0、r_c 3：静态图色度是全分辨率）
+    的 `soft_matte`，图里没有背景色系材质时开内部去溢色，由 `soft_matte_regions` 计算（D15：字节相同，
+    只抠有内容的部分）；`dominance` 是 `dominance_matte`；`auto` 在 `resampler_hint` 为 `nearest`
+    时取 hard（像素画保持二值透明度），否则取 soft。`key`：`auto` 估计品红背景，名字估计那种背景色，
+    `#rrggbb` 或 RGB 原样用。有真透明而没有背景色的图原样返回（quality 为 `native_alpha`）。RGBA
+    输入的透明度作为上限保留。
 
-    Returns ``(image, info)``: ``info`` holds ``quality``,
-    ``requested_quality``, ``key``, ``key_estimate``, the soft-matte
-    ``params``, ``interior_despill``, ``key_material_share``, ``thresholds``
-    (hard only) and ``qa`` (matte_qa of the result).
+    返回 `(image, info)`：`info` 有 `quality`、`requested_quality`、`key`、`key_estimate`、软抠图的
+    `params`、`interior_despill`、`key_material_share`、`thresholds`（仅 hard）和 `qa`（结果的 `matte_qa`）。
     """
     if quality not in KEY_QUALITIES:
         raise ValueError(f"Unknown key quality {quality!r}; use one of {', '.join(KEY_QUALITIES)}.")

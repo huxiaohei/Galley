@@ -59,11 +59,10 @@ warn_unreachable = true
 pretty = true
 
 # 临时例外（第 2 阶段）：原样拷入的上游动画算法和它的测试，第 3 阶段改造完必须删掉
-exclude = ["^src/galley/anim/", "^src/galley/image/pixel/", "^tests/anim/",
-           "^tests/image/pixel/", "^tests/benchmarks/", "^tests/fixtures/"]
+exclude = ["^src/galley/anim/(_cli_legacy|clip|colour_lock|export|finish|loop|prepare|register|retime|review|validate)(\\.py|/)", "^tests/anim/(test_clip|test_clip_matte|test_colour_lock|test_export|test_export_v3|test_finish|test_loop|test_pixel_looks|test_register|test_retime|test_review|test_validate)\\.py$"]
 
 [[tool.mypy.overrides]]
-module = ["galley.anim", "galley.anim.*", "galley.image.pixel", "galley.image.pixel.*"]
+module = ["galley.anim._cli_legacy", "galley.anim.clip", "galley.anim.colour_lock", "galley.anim.export", "galley.anim.finish", "galley.anim.loop", "galley.anim.prepare", "galley.anim.register", "galley.anim.retime", "galley.anim.review", "galley.anim.validate", "galley.anim.finish.*"]
 ignore_errors = true
 follow_imports = "skip"
 
@@ -77,8 +76,31 @@ target-version = "py313"
 src = ["src", "."]
 
 # 临时例外（第 2 阶段），同上
-extend-exclude = ["src/galley/anim", "src/galley/image/pixel", "tests/anim", "tests/image/pixel",
-                  "tests/benchmarks", "tests/fixtures"]
+extend-exclude = [
+    "src/galley/anim/_cli_legacy.py",
+    "src/galley/anim/clip.py",
+    "src/galley/anim/colour_lock.py",
+    "src/galley/anim/export.py",
+    "src/galley/anim/finish",
+    "src/galley/anim/loop.py",
+    "src/galley/anim/prepare.py",
+    "src/galley/anim/register.py",
+    "src/galley/anim/retime.py",
+    "src/galley/anim/review.py",
+    "src/galley/anim/validate.py",
+    "tests/anim/test_clip.py",
+    "tests/anim/test_clip_matte.py",
+    "tests/anim/test_colour_lock.py",
+    "tests/anim/test_export.py",
+    "tests/anim/test_export_v3.py",
+    "tests/anim/test_finish.py",
+    "tests/anim/test_loop.py",
+    "tests/anim/test_pixel_looks.py",
+    "tests/anim/test_register.py",
+    "tests/anim/test_retime.py",
+    "tests/anim/test_review.py",
+    "tests/anim/test_validate.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "ANN", "RUF", "SIM", "PL"]

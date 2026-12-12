@@ -1,56 +1,44 @@
-"""Tests for shared/forge_matte.py (module A2-forge-matte).
+"""galley.anim.matte（色键抠图）的测试。
 
-Audit finding ids (2026-10-05) are named in the docstrings. Fixtures are
-synthetic (tests/fixtures/keys/make_key_fixtures.py) except four crops of the
-owner-generated Ryo clip, which are checked against their PROVENANCE.json.
-The cfed170 keyers are copied verbatim below as oracles, so the equivalence
-tests keep their meaning after the skills switch to forge_matte.
+审计（2026-10-05）的问题编号写在各测试的说明里。样例是合成的（tests/fixtures/anim/keys/
+make_key_fixtures.py），另有 Ryo 片段的四张裁图，用 PROVENANCE.json 核对。上游旧版（cfed170）的
+抠图原样抄在下面作对照，所以等价测试在改用新抠图后仍然有意义。
+
+上游：agent-sprite-forge 0.7.0 的 tests/test_forge_matte.py。
 """
+
 from __future__ import annotations
 
 import functools
 import hashlib
-import importlib.util
 import inspect
 import json
 import math
-import sys
 import time
 from collections import deque
-from dataclasses import fields, replace
+from collections.abc import Callable
+from dataclasses import FrozenInstanceError, fields, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from PIL import Image, ImageFilter
 
-
-ROOT = Path(__file__).resolve().parents[2]
-CANONICAL = ROOT / "shared" / "forge_matte.py"
-VENDORED_SKILLS = ("generate2dsprite", "generate2dmap", "video2dsprite")
-KEYS = ROOT / "tests" / "fixtures" / "anim" / "keys"
-
-
-def _local_load(name: str, path: Path):
-    """Load a module by path (tests/forge_testutils.py arrives with A0)."""
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 from galley.anim import matte as fm
 from galley.image import raster
-fx = _local_load("forge_key_fixtures", KEYS / "make_key_fixtures.py")
+from tests.fixtures.anim.keys import make_key_fixtures as fx
+
+Array = npt.NDArray[Any]
+KEYS = Path(__file__).resolve().parents[1] / "fixtures" / "anim" / "keys"
 
 
-def _sha256(array: np.ndarray) -> str:
+def _sha256(array: Array) -> str:
     return hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest()
 
 
-def _best_seconds(function, *args, repeat: int = 3) -> float:
+def _best_seconds(function: Callable[..., object], *args: Any, repeat: int = 3) -> float:
     function(*args)  # warm-up: scipy import, allocator
     best = math.inf
     for _ in range(repeat):
@@ -60,7 +48,7 @@ def _best_seconds(function, *args, repeat: int = 3) -> float:
     return best
 
 
-def _visible_fringe(rgba: np.ndarray) -> np.ndarray:
+def _visible_fringe(rgba: Array) -> Array:
     """Report v2 E: alpha * max(0, min(R, B) - G), the magenta a pixel adds to any neutral backdrop."""
     colour = rgba[..., :3].astype(np.float32)
     return rgba[..., 3] / 255.0 * np.maximum(0.0, np.minimum(colour[..., 0], colour[..., 2]) - colour[..., 1])
@@ -68,9 +56,10 @@ def _visible_fringe(rgba: np.ndarray) -> np.ndarray:
 
 # --------------------------------------------------------------------------- cfed170 oracles (verbatim)
 
-def _cfed170_remove_bg_magenta(img: Image.Image, threshold: int = 100, edge_threshold: int = 150) -> Image.Image:
+def _cfed170_remove_bg_magenta(img: Image.Image, threshold: float = 100,
+                               edge_threshold: float = 150) -> Image.Image:
     """skills/generate2dsprite/scripts/generate2dsprite.py:426-471 at cfed170 (the map copy is identical)."""
-    pixels = img.load()
+    pixels: Any = img.load()
     width, height = img.size
 
     def dist(r: int, g: int, b: int) -> float:
@@ -120,13 +109,13 @@ def _cfed170_remove_bg_magenta(img: Image.Image, threshold: int = 100, edge_thre
 _CFED170_MAGENTA = np.array([255, 0, 255], dtype=np.float32)
 
 
-def _cfed170_near_magenta_mask(rgb: np.ndarray, dist: float = 55.0) -> np.ndarray:
+def _cfed170_near_magenta_mask(rgb: Array, dist: float = 55.0) -> Array:
     """skills/video2dsprite/scripts/video2dsprite.py:103-111 at cfed170."""
     f = rgb.astype(np.float32)
     d = np.linalg.norm(f - _CFED170_MAGENTA, axis=2)
     r, g, b = f[:, :, 0], f[:, :, 1], f[:, :, 2]
     pinkish = (r > 160) & (b > 160) & (g < 140) & ((r + b) / 2 - g > 40)
-    return (d <= dist) | pinkish
+    return np.asarray((d <= dist) | pinkish)
 
 
 def _cfed170_chroma_key_rgba(im: Image.Image, dist: float = 55.0, despill: float = 0.0) -> Image.Image:
@@ -210,7 +199,7 @@ def _cfed170_despill_chroma_edges(img: Image.Image, radius: int = 0) -> Image.Im
 
 # --------------------------------------------------------------------------- random cases
 
-def _random_blobs(rng: np.random.Generator, width: int, height: int) -> np.ndarray:
+def _random_blobs(rng: np.random.Generator, width: int, height: int) -> Array:
     """sprite-audit verify_fast_ops.py: subject colours, near-key bands, hidden RGB, partial alpha, noise."""
     arr = np.zeros((height, width, 4), np.uint8)
     arr[..., :3] = (255, 0, 255)
@@ -233,7 +222,7 @@ def _random_blobs(rng: np.random.Generator, width: int, height: int) -> np.ndarr
     return arr
 
 
-def _random_key_blocks(rng: np.random.Generator, width: int, height: int) -> np.ndarray:
+def _random_key_blocks(rng: np.random.Generator, width: int, height: int) -> Array:
     """sprite-audit m01_duplicate_keyers.py: opaque near-magenta blocks straddling every threshold."""
     arr = np.zeros((height, width, 4), np.uint8)
     arr[..., :3] = (255, 0, 255)
@@ -258,15 +247,15 @@ SHEET_FLOOD_KEY_SHA256 = "f1a1e728c8a263fb7532867fd6eebe952142127c688742af68ddf4
 
 
 @functools.lru_cache(maxsize=1)
-def _legacy_sheet() -> np.ndarray:
+def _legacy_sheet() -> Array:
     sheet = fx.legacy_sheet()
     sheet.setflags(write=False)
     return sheet
 
 
-# --------------------------------------------------------------------------- API surface and vendoring
+# --------------------------------------------------------------------------- API surface
 
-def test_api_surface_matches_appendix_a():
+def test_api_surface_matches_appendix_a() -> None:
     """plan Appendix A: every frozen forge_matte name exists with its documented parameters (API 1.1 only adds)."""
     assert fm.FORGE_MATTE_API_VERSION == "1.1"
     assert fm.DECLARED_KEYS == {"magenta": (255, 0, 255), "green": (0, 255, 0), "blue": (0, 0, 255)}
@@ -297,7 +286,7 @@ def test_api_surface_matches_appendix_a():
         "auto", "auto", "lanczos")
 
 
-def test_keyparams_fields_match_v13():
+def test_keyparams_fields_match_v13() -> None:
     """report v2 5.1: KeyParams keeps keyer_proto_v13_frozen.py's fields, order and defaults exactly."""
     v13 = [("w_chroma", 0.2), ("t_bg", 18.0), ("t_fg", 40.0), ("keylike", 0.5), ("r_a", 3), ("r_c", 6),
            ("radius", 4), ("tau", 6.0), ("kappa", 0.6), ("temp", 0.4), ("a_lo", 0.04), ("a_hi", 0.96),
@@ -305,18 +294,17 @@ def test_keyparams_fields_match_v13():
            ("interior_despill", False), ("snap", "ramp"), ("refine", "none"), ("gf_r", 2), ("gf_eps", 0.004)]
     assert [(f.name, f.default) for f in fields(fm.KeyParams)] == v13
     assert fm.KeyParams().to_dict() == dict(v13)
-    with pytest.raises(Exception):
-        fm.KeyParams().w_chroma = 1.0  # frozen
+    params: Any = fm.KeyParams()
+    with pytest.raises(FrozenInstanceError):
+        params.w_chroma = 1.0  # frozen
     with pytest.raises(ValueError):
         fm.KeyParams(snap="soft")
     assert (fm.STILL_KEY_PARAMS.w_chroma, fm.STILL_KEY_PARAMS.r_c) == (1.0, 3)
 
 
-
-
 # --------------------------------------------------------------------------- A2-T1 legacy keyers
 
-def test_legacy_hard_key_equivalence():
+def test_legacy_hard_key_equivalence() -> None:
     """S03, S11 (verify_fast_ops, m01): 400 + 400 random cases equal cfed170 remove_bg_magenta byte for byte."""
     rng = np.random.default_rng(20261005)
     mismatches = []
@@ -330,7 +318,7 @@ def test_legacy_hard_key_equivalence():
     assert mismatches == []
 
 
-def test_legacy_border_flood_equivalence():
+def test_legacy_border_flood_equivalence() -> None:
     """S11, report v2 4.3: 200 random cases equal cfed170 video chroma_key_rgba, despill included."""
     rng = np.random.default_rng(55)
     mismatches = []
@@ -347,7 +335,7 @@ def test_legacy_border_flood_equivalence():
         fm.legacy_border_flood_key(_random_key_blocks(rng, 4, 4), despill=1.2)
 
 
-def test_legacy_keyers_2048_sheet_match_cfed170_output():
+def test_legacy_keyers_2048_sheet_match_cfed170_output() -> None:
     """S03, MAP-13: a 2048^2 sheet with every keyer branch keys byte-identically to the cfed170 originals.
 
     The pure-Python originals take 22 s and 7 s on this sheet, so their output
@@ -359,7 +347,7 @@ def test_legacy_keyers_2048_sheet_match_cfed170_output():
     assert _sha256(np.asarray(fm.legacy_border_flood_key(sheet, 55.0, 0.5))) == SHEET_FLOOD_KEY_SHA256
 
 
-def test_legacy_keyers_leave_input_untouched_and_keep_hidden_rgb():
+def test_legacy_keyers_leave_input_untouched_and_keep_hidden_rgb() -> None:
     """The original mutated its argument; the shared keyer copies. Hidden RGB under alpha 0 survives (S11)."""
     pixels = _random_blobs(np.random.default_rng(3), 32, 32)
     pixels[0:4, 0:4] = (12, 34, 56, 0)
@@ -371,7 +359,7 @@ def test_legacy_keyers_leave_input_untouched_and_keep_hidden_rgb():
 
 
 @pytest.mark.perf
-def test_legacy_keyers_2048_perf():
+def test_legacy_keyers_2048_perf() -> None:
     """S03 (22-29 s per 2048^2 sheet in cfed170), MAP-13 (12.6 s at 1254^2): each legacy keyer <= 1 s."""
     sheet = _legacy_sheet()
     assert _best_seconds(fm.legacy_hard_key, sheet) <= 1.0
@@ -380,7 +368,7 @@ def test_legacy_keyers_2048_perf():
 
 # --------------------------------------------------------------------------- A2-T2 key estimation and choice
 
-def _drifted_scene(key, size: int = 128) -> np.ndarray:
+def _drifted_scene(key: tuple[int, int, int], size: int = 128) -> Array:
     """A subject on a drifted key, touching the right border ring, with +-3 noise on the backdrop."""
     rgb = np.empty((size, size, 3), np.int16)
     rgb[...] = key
@@ -391,7 +379,7 @@ def _drifted_scene(key, size: int = 128) -> np.ndarray:
     return np.clip(rgb, 0, 255).astype(np.uint8)
 
 
-def test_estimate_key_on_drifted_keys():
+def test_estimate_key_on_drifted_keys() -> None:
     """report v2 5.1, jev keyer_compare.json, amber-quay: drifted keys are estimated within 3 RGB."""
     cases = [(fx.grok_jpeg_pink()["rgb"], fx.GROK_KEY), (fx.codex_png_noisy()["rgb"], fx.CODEX_KEY)]
     cases += [(_drifted_scene(key), key) for key in ((202, 80, 177), (214, 83, 185), (235, 21, 175))]
@@ -405,7 +393,7 @@ def test_estimate_key_on_drifted_keys():
     assert info["valid"] and np.abs(key - (12, 230, 30)).max() <= 3
 
 
-def test_estimate_key_falls_back_to_native_alpha_or_declared():
+def test_estimate_key_falls_back_to_native_alpha_or_declared() -> None:
     """jev process-sprite.py:57-82: no key backdrop + real transparency -> keep the native alpha."""
     key, info = fm.estimate_key(fx.native_alpha()["rgba"])
     assert info["use_native_alpha"] and info["source"] == "native_alpha" and not info["valid"]
@@ -415,14 +403,14 @@ def test_estimate_key_falls_back_to_native_alpha_or_declared():
     assert not info["valid"] and info["source"] == "declared" and key.tolist() == [255.0, 0.0, 255.0]
 
 
-def test_key_material_share_counts_design_purple():
+def test_key_material_share_counts_design_purple() -> None:
     """report v2 5.1 auto rule: a navy design owns no key material; purple and pink costumes do."""
     assert fm.key_material_share(fx.plain_body(), "#ff00ff") == 0.0
     for purple in ((180, 60, 200), (151, 47, 191), (120, 40, 140), (240, 80, 190)):
         assert fm.key_material_share(fx.purple_material(purple=purple)[0], "#ff00ff") > fm.KEY_MATERIAL_SHARE_MAX
 
 
-def test_choose_key_avoids_purple_costume():
+def test_choose_key_avoids_purple_costume() -> None:
     """jev keyer_compare (purple cloth eaten by magenta keys), Dusk prepare-actors.py L18: pick a non-fighting key."""
     master = np.zeros((96, 96, 4), np.uint8)
     master[8:88, 16:80] = (*fx.NAVY, 255)
@@ -442,7 +430,7 @@ def test_choose_key_avoids_purple_costume():
 
 # --------------------------------------------------------------------------- A2-T3 soft matte
 
-def test_outlined_disk_edge_alpha_error_le_0_06():
+def test_outlined_disk_edge_alpha_error_le_0_06() -> None:
     """report v2 P0-2: mean |alpha - true coverage| over the edge band (the rim and 1 px either side) <= 0.06.
 
     The anti-aliased rim alone is held to 0.06 with the still parameters; the
@@ -459,7 +447,7 @@ def test_outlined_disk_edge_alpha_error_le_0_06():
     assert float(np.abs(still - truth)[rim].mean()) <= 0.06
 
 
-def test_420_chroma_blur_no_visible_fringe():
+def test_420_chroma_blur_no_visible_fringe() -> None:
     """report v2 4.3 root cause: 4:2:0 chroma smears key into the subject; no pixel adds visible magenta (E > 8)."""
     rgb, truth = fx.outlined_disk()
     keyed = fm.soft_matte(fx.chroma_420(rgb))
@@ -467,14 +455,14 @@ def test_420_chroma_blur_no_visible_fringe():
     assert keyed[..., 3][truth >= 0.999].min() >= 128  # no erosion (report v2 erosion_luma_px = 0)
 
 
-def test_thin_line_core_alpha_ge_0_9():
+def test_thin_line_core_alpha_ge_0_9() -> None:
     """report v2 P0-2: a 2 px dark line keeps its core (alpha >= 0.9)."""
     rgb, core = fx.thin_line()
     for params in (fm.KeyParams(), fm.STILL_KEY_PARAMS):
         assert fm.soft_matte(rgb, params, "#ff00ff")[..., 3][core].min() >= 0.9 * 255
 
 
-def test_fog_and_slit_glow_alpha_zero():
+def test_fog_and_slit_glow_alpha_zero() -> None:
     """report v2 5.1 (f101 haze): lighter/darker key haze and key glow in a 3 px slit are background."""
     rgb, fog, slit = fx.fog_and_slit()
     for params in (fm.KeyParams(), fm.STILL_KEY_PARAMS):
@@ -485,7 +473,7 @@ def test_fog_and_slit_glow_alpha_zero():
 
 @pytest.mark.parametrize("purple, params", [((120, 40, 140), fm.KeyParams()), ((180, 60, 200), fm.STILL_KEY_PARAMS),
                                             ((151, 47, 191), fm.STILL_KEY_PARAMS)])
-def test_purple_material_interior_bit_identical(purple, params):
+def test_purple_material_interior_bit_identical(purple: tuple[int, int, int], params: fm.KeyParams) -> None:
     """report v2 P0-2: the auto rule keeps interior despill off for purple material, whose interior stays exact."""
     rgb, interior = fx.purple_material(purple=purple)
     decision = fm.auto_interior_despill(rgb, [rgb])
@@ -495,7 +483,7 @@ def test_purple_material_interior_bit_identical(purple, params):
     assert (keyed[..., 3][interior] == 255).all()
 
 
-def test_auto_despill_rule_on_and_off():
+def test_auto_despill_rule_on_and_off() -> None:
     """report v2 5.1: a clean master turns interior despill on and the painted key tint goes; purple turns it off."""
     frame, tint = fx.tinted_body()
     on = fm.auto_interior_despill(fx.plain_body(), [frame])
@@ -508,10 +496,11 @@ def test_auto_despill_rule_on_and_off():
     off = fm.auto_interior_despill(fx.purple_material()[0], [frame])
     assert off["interior_despill"] is False and off["reference_share"] > 0.005
     ryo_like = fm.auto_interior_despill(frames=[frame] * 40, sample=16)
-    assert ryo_like["clip_sample_frames"] == sorted(set(ryo_like["clip_sample_frames"])) and ryo_like["interior_despill"]
+    assert ryo_like["clip_sample_frames"] == sorted(set(ryo_like["clip_sample_frames"]))
+    assert ryo_like["interior_despill"]
 
 
-def test_ring_with_300px_pocket_fully_keyed():
+def test_ring_with_300px_pocket_fully_keyed() -> None:
     """report v2 P0-1 (16/145 Ryo frames kept enclosed key holes): the hole is fully transparent."""
     scene = fx.enclosed_hole_ring()
     hole = scene["hole"]
@@ -526,7 +515,7 @@ def test_ring_with_300px_pocket_fully_keyed():
     assert np.array_equal(cleaned[body], legacy[body])  # only the hole and its key-mixed rim go
 
 
-def test_remove_enclosed_pockets_keeps_design_colours():
+def test_remove_enclosed_pockets_keeps_design_colours() -> None:
     """Pocket removal clears key-coloured holes only: purple cloth and its outline stay."""
     scene = fx.purple_costume_edge()
     keyed = np.asarray(fm.legacy_border_flood_key(scene["rgb"]))
@@ -534,7 +523,7 @@ def test_remove_enclosed_pockets_keeps_design_colours():
     assert pockets == 0 and np.array_equal(cleaned, keyed)
 
 
-def test_deterministic_twice():
+def test_deterministic_twice() -> None:
     """Same input, same bytes (plan Appendix D)."""
     rgb = fx.codex_png_noisy()["rgb"]
     first = fm.soft_matte(rgb, local_background=True)
@@ -542,7 +531,7 @@ def test_deterministic_twice():
     assert np.array_equal(fm.soft_matte(rgb), fm.soft_matte(rgb))
 
 
-def test_local_background_follows_drifting_backdrop():
+def test_local_background_follows_drifting_backdrop() -> None:
     """report v2 P2-1: with B(x) the edges over a drifting backdrop un-mix much closer to the subject colour."""
     size = 128
     coverage = fx.coverage(lambda x, y: (x - 64.0) ** 2 + (y - 64.0) ** 2 <= 40.0 ** 2, (size, size))
@@ -561,7 +550,7 @@ def test_local_background_follows_drifting_backdrop():
     assert errors[1] <= 0.6 * errors[0], errors
 
 
-def test_soft_matte_green_key_and_native_alpha_bound():
+def test_soft_matte_green_key_and_native_alpha_bound() -> None:
     """DECLARED_KEYS: the same matte keys a green screen; RGBA input keeps its alpha as an upper bound."""
     rgb, truth = fx.outlined_disk(key=(0, 255, 0))
     keyed = fm.soft_matte(rgb, fm.STILL_KEY_PARAMS, "green")
@@ -575,7 +564,7 @@ def test_soft_matte_green_key_and_native_alpha_bound():
 
 
 @pytest.mark.perf
-def test_soft_matte_perf_960():
+def test_soft_matte_perf_960() -> None:
     """report v2 P0-2: at most 0.8 s per 960^2 frame (frozen v13: 0.4-0.8 s depending on load)."""
     size = 960
     ys, xs = np.mgrid[0:size, 0:size]
@@ -590,7 +579,7 @@ def test_soft_matte_perf_960():
     assert _best_seconds(fm.soft_matte, rgb) <= 0.8
 
 
-def _ryo_crop(name: str) -> np.ndarray:
+def _ryo_crop(name: str) -> Array:
     provenance = json.loads((KEYS / "PROVENANCE.json").read_text(encoding="utf-8"))
     entry = {row["file"]: row for row in provenance["fixtures"]}[name]
     path = KEYS / name
@@ -602,7 +591,7 @@ def _ryo_crop(name: str) -> np.ndarray:
 
 
 @pytest.mark.parametrize("name", ["ryo-f057-crop.png", "ryo-f065-crop.png", "ryo-f070-crop.png", "ryo-f089-crop.png"])
-def test_ryo_crops_soft_matte_clean(name):
+def test_ryo_crops_soft_matte_clean(name: str) -> None:
     """report v2 4.3 and P0-3 on real frames: no key residue, pockets or visible fringe; soft edges present.
 
     Interior despill follows the clip decision recorded in PROVENANCE.json
@@ -619,7 +608,7 @@ def test_ryo_crops_soft_matte_clean(name):
 
 
 @pytest.mark.parametrize("name", ["ryo-f065-crop.png", "ryo-f089-crop.png"])
-def test_ryo_enclosed_holes_survive_legacy_and_pockets_remove_them(name):
+def test_ryo_enclosed_holes_survive_legacy_and_pockets_remove_them(name: str) -> None:
     """report v2 P0-1: the cfed170 flood keyer keeps these holes opaque; remove_enclosed_pockets clears them."""
     rgb = _ryo_crop(name)
     key, _ = fm.estimate_key(rgb)
@@ -633,7 +622,7 @@ def test_ryo_enclosed_holes_survive_legacy_and_pockets_remove_them(name):
 
 # --------------------------------------------------------------------------- A2-T4 dominance matte
 
-def test_dominance_no_opaque_key_pixels():
+def test_dominance_no_opaque_key_pixels() -> None:
     """study-dusk-crossing key_compare.json: 0 opaque key pixels (flood fill kept 179-1052) and soft edges."""
     for scene in (fx.grok_jpeg_pink(), fx.codex_png_noisy(), fx.enclosed_hole_ring()):
         keyed = fm.dominance_matte(scene["rgb"])
@@ -648,7 +637,7 @@ def test_dominance_no_opaque_key_pixels():
     assert keyed[0, 0, 3] == 0 and keyed[48, 48, 3] == 255
 
 
-def test_dominance_matches_dusk_formula():
+def test_dominance_matches_dusk_formula() -> None:
     """Dusk process-clips.py L15-29 (magenta branch), re-derived in the test."""
     rng = np.random.default_rng(9)
     rgb = rng.integers(0, 256, (40, 40, 3)).astype(np.uint8)
@@ -669,7 +658,7 @@ def test_dominance_matches_dusk_formula():
 # --------------------------------------------------------------------------- A2-T5 despill toolkit
 
 @pytest.mark.parametrize("radius", [0, 1, 2, 3])
-def test_edge_despill_matches_sprite_impl(radius):
+def test_edge_despill_matches_sprite_impl(radius: int) -> None:
     """S24, MAP-03: edge mode with margin 12 equals cfed170 despill_chroma_edges for radius 0-3."""
     rng = np.random.default_rng(100 + radius)
     for case in range(120):
@@ -682,7 +671,7 @@ def test_edge_despill_matches_sprite_impl(radius):
         assert report["applied"] == "edge"
 
 
-def test_despill_modes_and_alpha_unchanged():
+def test_despill_modes_and_alpha_unchanged() -> None:
     """despill off/all/auto: alpha never changes; auto picks all only without key material."""
     keyed = np.asarray(fm.legacy_hard_key(np.dstack([fx.tinted_body()[0], np.full((128, 128), 255, np.uint8)])))
     for mode in ("off", "edge", "all", "auto"):
@@ -698,7 +687,7 @@ def test_despill_modes_and_alpha_unchanged():
         fm.despill(keyed, "everything")
 
 
-def test_unmix_recovers_subject_colour():
+def test_unmix_recovers_subject_colour() -> None:
     """report v2 5.2: F = (C - (1 - a) K) / a recovers the subject within 1 per channel for a >= 0.2."""
     subject = np.array([40, 160, 210], np.float32)
     key = np.array([249, 5, 249], np.float32)
@@ -710,7 +699,7 @@ def test_unmix_recovers_subject_colour():
     assert recovered[alpha == 0].max() == 0
 
 
-def test_protect_keeps_design_purple():
+def test_protect_keeps_design_purple() -> None:
     """masa_dragon_rekey.py L196-221 (#972fbf), jev purple_edge_check: protected design colours survive keying."""
     scene = fx.purple_costume_edge()
     rgb, purple = scene["rgb"], scene["enclosed"] | scene["edge"]
@@ -732,14 +721,14 @@ def test_protect_keeps_design_purple():
     assert report["colors"] and report["colors"][0]["from"] == "#972fbf" and report["colors"][0]["delta_e"] <= 0.08
     assert np.array_equal(nudged[..., 3], master[..., 3]) and np.array_equal(nudged[8:20, 8:56], master[8:20, 8:56])
     for source, survives in ((master, False), (nudged, True)):
-        scene = np.empty((64, 64, 3), np.uint8)
-        scene[...] = fx.MAGENTA
-        scene[source[..., 3] > 0] = source[..., :3][source[..., 3] > 0]
-        alpha = fm.soft_matte(scene, key="magenta")[24:40, 24:40, 3]
+        backdrop = np.empty((64, 64, 3), np.uint8)
+        backdrop[...] = fx.MAGENTA
+        backdrop[source[..., 3] > 0] = source[..., :3][source[..., 3] > 0]
+        alpha = fm.soft_matte(backdrop, key="magenta")[24:40, 24:40, 3]
         assert bool((alpha == 255).all()) is survives
 
 
-def test_complement_cleanup_alpha_unchanged():
+def test_complement_cleanup_alpha_unchanged() -> None:
     """hd2d warehouse CHARACTER-QA.md:31: green chroma complements are neutralised; alpha and browns stay."""
     pixels = np.zeros((32, 32, 4), np.uint8)
     pixels[...] = (120, 90, 60, 255)            # brown costume
@@ -755,7 +744,7 @@ def test_complement_cleanup_alpha_unchanged():
 
 # --------------------------------------------------------------------------- A2-T6 temporal stability
 
-def test_hysteresis_reduces_flips_on_noisy_sequence():
+def test_hysteresis_reduces_flips_on_noisy_sequence() -> None:
     """report v2 P2-1 (9.6 flips per pair; Ryo 57-87 measured 9.6 -> 3.5): at least 40% fewer flips."""
     sequence = fx.noisy_static_sequence()["alphas"]
     for frames in (sequence, [np.floor(a * 255 + 0.5).astype(np.uint8) for a in sequence]):
@@ -766,7 +755,7 @@ def test_hysteresis_reduces_flips_on_noisy_sequence():
             assert fm.flip_count(filtered) <= 0.6 * before, (frames[0].dtype, loop)
 
 
-def test_hysteresis_noop_on_static():
+def test_hysteresis_noop_on_static() -> None:
     """A static clip comes back unchanged (float, uint8 and RGBA frames, with and without loop)."""
     alpha = fx.noisy_static_sequence()["truth"]
     for frame in (alpha, np.floor(alpha * 255 + 0.5).astype(np.uint8)):
@@ -776,7 +765,7 @@ def test_hysteresis_noop_on_static():
     assert all(np.array_equal(a, rgba) for a in fm.temporal_alpha_hysteresis([rgba] * 3))
 
 
-def test_hysteresis_passes_decisive_changes_and_never_invents_alpha():
+def test_hysteresis_passes_decisive_changes_and_never_invents_alpha() -> None:
     """A coverage change across the whole band passes at once; alpha 0 always stays 0."""
     frames = [np.array([[0.0, 1.0, 0.7, 0.3]], np.float32), np.array([[1.0, 0.0, 0.45, 0.0]], np.float32)]
     out = fm.temporal_alpha_hysteresis(frames)
@@ -785,7 +774,7 @@ def test_hysteresis_passes_decisive_changes_and_never_invents_alpha():
     assert abs(float(held[1][0, 0]) - 0.65) < 1e-6  # still opaque-side: at most 0.25 per frame
 
 
-def test_flip_count_with_raw_excludes_motion():
+def test_flip_count_with_raw_excludes_motion() -> None:
     """report v2 4.3 flip metric: |da| > 0.25 counts only where the source colour barely changed."""
     alpha_a = np.zeros((8, 8), np.uint8)
     alpha_b = alpha_a.copy()
@@ -801,7 +790,7 @@ def test_flip_count_with_raw_excludes_motion():
 
 # --------------------------------------------------------------------------- A2-T7 QA and key_still
 
-def test_matte_qa_flags_residue():
+def test_matte_qa_flags_residue() -> None:
     """report v2 P0-3: the binary flood key ships an opaque pocket and a magenta ring; the soft matte does not."""
     scene = fx.enclosed_hole_ring()
     legacy = fm.matte_qa(np.asarray(fm.legacy_border_flood_key(scene["rgb"])), "magenta")
@@ -814,7 +803,7 @@ def test_matte_qa_flags_residue():
     assert required <= set(soft) and json.loads(json.dumps(soft)) == soft
 
 
-def test_key_still_soft_has_soft_edges_and_no_magenta():
+def test_key_still_soft_has_soft_edges_and_no_magenta() -> None:
     """S24, report v2 P2-2: the still key has soft edges and leaves no magenta (Codex and Grok keys)."""
     for scene in (fx.codex_png_noisy(), fx.grok_jpeg_pink()):
         image, info = fm.key_still(scene["rgb"], quality="soft")
@@ -826,7 +815,7 @@ def test_key_still_soft_has_soft_edges_and_no_magenta():
         assert np.abs(np.asarray(info["key"]) - scene["key"]).max() <= 3
 
 
-def test_key_still_auto_modes():
+def test_key_still_auto_modes() -> None:
     """plan Appendix H: auto is soft for lanczos, hard (legacy, binary) for nearest; native alpha passes through."""
     rgb = fx.codex_png_noisy()["rgb"]
     assert fm.key_still(rgb)[1]["quality"] == "soft"
@@ -843,7 +832,7 @@ def test_key_still_auto_modes():
         fm.key_still(rgb, quality="best")
 
 
-def test_matte_qa_does_not_count_a_crimson_outline_as_magenta_spill():
+def test_matte_qa_does_not_count_a_crimson_outline_as_magenta_spill() -> None:
     # A finished sprite whose outline is a deep crimson scarf: min(R, B) - G is 21, but R >> B,
     # so it is a design colour, not key spill (the residue gate refused clean frames before).
     sprite = np.zeros((40, 40, 4), np.uint8)

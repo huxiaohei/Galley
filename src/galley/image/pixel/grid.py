@@ -1,41 +1,39 @@
-"""Pixel looks: a generated "pixel art" picture -> a real 1x sprite, and video frames -> that sprite's own grid.
+"""像素格子：把模型画的"像素画"图变成真正的 1 倍精灵，把视频帧读回这个精灵自己的格子上。
 
-An image model paints pixel art as big squares that are not all the same size and do not sit on an integer
-lattice; a video model then moves the figure off whatever grid it had. This module makes real pixels of both:
+上游：shared/forge_pixelgrid.py（agent-sprite-forge 0.7.0）。
 
-1. ``snap_picture``: the picture's own grid is found (edge profiles; each axis's cell from their FFT, a harmonic
-   doubled back and a whole multiple of the other axis divided, then a comb to a few thousandths of a px; the
-   finest strong autocorrelation period when the FFT finds no clear peak; an elastic walk along the profile's
-   peaks or a regular lattice that bends) and every cell gives one colour: the median of its
-   inner part; a cell that is mostly key colour is transparent. ``merge_palette`` then merges the cell colours
-   in OKLab, closest pair first, so a rare colour (an eye) keeps its own place.
-2. ``lock_palette`` / ``close_outline`` / ``drop_key_mixed`` / ``remove_islands`` / ``fill_single_holes``: the
-   small mechanical fixes of a snapped sprite or frame. Nothing here blends two colours.
-3. ``enlarge``: a 1x sprite as a picture on one exact grid (nearest, a whole factor): the reference an image
-   model is given for the next view, the manner anchor for the next character, the first frame of a clip.
-4. ``lattice_shift`` + ``snap_frame``: a clip whose first frame is such a picture (prepare_i2v_input.py
-   --pixel-art) has a known lattice. Every frame is read on that one lattice, which is the game's own grid:
-   what stands still stays on its cells, what moves is read where it is, and every colour goes to the nearest
-   colour of the sprite's palette.
-5. ``find_cycle`` / ``pick_cycle`` / ``pick_motion``: the frames of one loop, found from the frames themselves,
-   or of one action, spaced by how much moves.
-6. ``head_lock``: where a frame's head is nearly the sprite's own head, the sprite's head is put there (whole
-   pixels), so a face never boils.
+图片模型画像素画时，画的是大小不一、也不落在整数格子上的大方块；视频模型再把人物挪离原来的格子。
+这里把两者都变成真正的像素：
 
-7. ``fewer_colours`` / ``rule_outline`` / ``boots`` / ``fit_lattice`` / ``read_lattice`` / ``to_palette``: a master
-   and what is made from it. A softly shaded sprite keeps its hues (k-means, not pair merging); its outline is
-   closed by rule; a picture that shows a known sprite again (with one change, or with a second figure beside
-   it) is read on that sprite's own lattice, so one cell of the picture is one cell of the sprite.
+1. ``snap_picture``：找出图自己的格子（边缘轮廓；每个轴的格宽先由 FFT 给出，谐波折回一半、是另一轴整数倍的
+   除回去，再用梳子精确到千分之几像素；FFT 没有明显峰值时取最细的强自相关周期；然后沿轮廓峰值弹性行走，
+   或用一张会弯的规则格子），每格取一种颜色：格子内部的中位数；大部分是底色的格子透明。
+   ``merge_palette`` 再在 OKLab 里从最近的一对开始合并格子颜色，所以少见的颜色（眼睛）能保住自己的位置。
+2. ``lock_palette`` / ``close_outline`` / ``drop_key_mixed`` / ``remove_islands`` / ``fill_single_holes``：
+   对齐后的精灵或帧上的小修补。这里没有任何把两种颜色混起来的操作。
+3. ``enlarge``：把 1 倍精灵按一张精确的格子放大成图（最近邻、整数倍）：给图片模型画下一个视角的参考、
+   下一个角色的画风锚、一段视频的第一帧。
+4. ``lattice_shift`` + ``snap_frame``：第一帧是这种图的视频（prepare_i2v_input.py --pixel-art）格子是已知的。
+   每帧都在这一张格子上读，它就是游戏自己的格子：不动的东西留在原格，动的东西在它所在的地方读，每种颜色
+   换成精灵调色板里最近的颜色。
+5. ``find_cycle`` / ``pick_cycle`` / ``pick_motion``：从帧本身找出一个循环的帧，或者按动了多少均匀挑出一个
+   动作的帧。
+6. ``head_lock``：帧里的头和精灵的头几乎一样时，把精灵的头（整像素）贴上去，脸就不会抖。
+7. ``fewer_colours`` / ``rule_outline`` / ``boots`` / ``fit_lattice`` / ``read_lattice`` / ``to_palette``：主形象和由它
+   做出来的东西。柔和着色的精灵保留色相（用 k-means，不用两两合并）；描边按规则闭合；再次画出已知精灵的图
+   （有一处改动，或旁边多了个人）按那个精灵自己的格子读，图上的一格就是精灵的一格。
 
-Only numpy is needed. Sprites and frames are uint8 RGBA arrays with binary alpha (0 or 255).
+只依赖 numpy。精灵和帧都是透明度只有 0 和 255 的 uint8 RGBA 数组。
 """
 from __future__ import annotations
 
 import heapq
 import math
-from typing import Any, Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 
 SCHEMA = "forge.pixelgrid.v1"
 FLOOR = 10.0              # a channel step below this is noise, not an edge
@@ -55,60 +53,70 @@ TILE = 12                 # cells of one tile of the bent lattice
 TILE_SURE = 0.25          # how much more change a tile's best shift must lie on than its average shift
 FLAT_SPREAD = 40.0        # a video cell whose inner part spreads more than this (max channel std) is "not flat"
 LOCK_SHARE = 0.45         # the share of a head's cells that must already be equal before it is locked
-UNMIX_PENALTY = 40.0      # RGB distance a full share of key costs when an edge cell is explained as palette colour + key
+UNMIX_PENALTY = 40.0      # RGB distance a full share of key costs when an edge cell is explained as
+                          # palette colour + key
 UNMIX_MOST = 0.5          # an edge cell of a video frame that is more key than this goes
 UNMIX_CLEAR = 0.15        # a share of key that is counted as "this cell was mixed"
 UNMIX_PASSES = 3          # rings of edge cells that are unmixed, each bared by the one before
 UNMIX_LEFT = 28.0         # RGB distance an explanation as colour + key may leave over and still be believed
 NEAR4 = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
+type RGBA = NDArray[np.uint8]
+type Mask = NDArray[np.bool_]
+type Floats = NDArray[np.float64]
+
 
 # --------------------------------------------------------------------------- colour
 
-def to_oklab(rgb: Any) -> np.ndarray:
-    """sRGB 0..255 (..., 3) -> OKLab float64 (..., 3)."""
+def to_oklab(rgb: Any) -> Floats:
+    """sRGB 0..255 ``(..., 3)`` 转 OKLab，float64 ``(..., 3)``。"""
     c = np.asarray(rgb, np.float64) / 255.0
     c = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
-    l = 0.4122214708 * c[..., 0] + 0.5363325363 * c[..., 1] + 0.0514459929 * c[..., 2]
-    m = 0.2119034982 * c[..., 0] + 0.6806995451 * c[..., 1] + 0.1073969566 * c[..., 2]
-    s = 0.0883024619 * c[..., 0] + 0.2817188376 * c[..., 1] + 0.6299787005 * c[..., 2]
-    l, m, s = np.cbrt(l), np.cbrt(m), np.cbrt(s)
-    return np.stack([0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-                     1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-                     0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s], axis=-1)
+    l_ = 0.4122214708 * c[..., 0] + 0.5363325363 * c[..., 1] + 0.0514459929 * c[..., 2]
+    m_ = 0.2119034982 * c[..., 0] + 0.6806995451 * c[..., 1] + 0.1073969566 * c[..., 2]
+    s_ = 0.0883024619 * c[..., 0] + 0.2817188376 * c[..., 1] + 0.6299787005 * c[..., 2]
+    l_, m_, s_ = np.cbrt(l_), np.cbrt(m_), np.cbrt(s_)
+    lab: Floats = np.stack([0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+                            1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+                            0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_], axis=-1)
+    return lab
 
 
-def from_oklab(lab: Any) -> np.ndarray:
-    """OKLab (..., 3) -> sRGB 0..255 float64 (..., 3), clipped."""
+def from_oklab(lab: Any) -> Floats:
+    """OKLab ``(..., 3)`` 转 sRGB 0..255，float64 ``(..., 3)``，截断到色域内。"""
     lab = np.asarray(lab, np.float64)
-    l = lab[..., 0] + 0.3963377774 * lab[..., 1] + 0.2158037573 * lab[..., 2]
-    m = lab[..., 0] - 0.1055613458 * lab[..., 1] - 0.0638541728 * lab[..., 2]
-    s = lab[..., 0] - 0.0894841775 * lab[..., 1] - 1.2914855480 * lab[..., 2]
-    l, m, s = l ** 3, m ** 3, s ** 3
-    c = np.stack([4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-                  -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-                  -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s], axis=-1)
+    l_ = lab[..., 0] + 0.3963377774 * lab[..., 1] + 0.2158037573 * lab[..., 2]
+    m_ = lab[..., 0] - 0.1055613458 * lab[..., 1] - 0.0638541728 * lab[..., 2]
+    s_ = lab[..., 0] - 0.0894841775 * lab[..., 1] - 1.2914855480 * lab[..., 2]
+    l_, m_, s_ = l_ ** 3, m_ ** 3, s_ ** 3
+    c = np.stack([4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_,
+                  -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_,
+                  -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_], axis=-1)
     c = np.clip(c, 0.0, 1.0)
-    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1 / 2.4) - 0.055) * 255.0
+    rgb: Floats = np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(c, 1 / 2.4) - 0.055) * 255.0
+    return rgb
 
 
-def measure_key(rgb: np.ndarray, ring: int = 8) -> np.ndarray:
-    """The flat key colour of a picture or frame: the median of its border ring."""
+def measure_key(rgb: NDArray[Any], ring: int = 8) -> Floats:
+    """图或帧的平涂底色：四周 ``ring`` 像素宽的一圈的中位数。"""
     a = np.asarray(rgb, np.float64)[..., :3]
     edge = np.concatenate([a[:ring].reshape(-1, 3), a[-ring:].reshape(-1, 3), a[:, :ring].reshape(-1, 3),
                            a[:, -ring:].reshape(-1, 3)])
-    return np.median(edge, axis=0)
+    key: Floats = np.median(edge, axis=0)
+    return key
 
 
-def palette_of(rgba: np.ndarray) -> np.ndarray:
-    """The sprite's colours, sorted, uint8 (n, 3)."""
+def palette_of(rgba: RGBA) -> RGBA:
+    """精灵用到的颜色，排好序，uint8 ``(n, 3)``。"""
     op = rgba[..., 3] > 0
     return np.array(sorted({tuple(int(v) for v in c) for c in rgba[op][:, :3]}), dtype=np.uint8).reshape(-1, 3)
 
 
-def merge_palette(colours: np.ndarray, count: int, gap: float = MERGE_GAP) -> tuple[np.ndarray, np.ndarray]:
-    """Cell colours (n, 3) merged in OKLab, closest pair first, down to ``count`` colours; a pair closer than
-    ``gap`` always merges. Returns the palette (dark to light, uint8) and every input colour's palette index."""
+def merge_palette(colours: NDArray[Any], count: int, gap: float = MERGE_GAP) -> tuple[RGBA, NDArray[np.intp]]:
+    """在 OKLab 里从最近的一对开始合并格子颜色 ``(n, 3)``，直到剩 ``count`` 种；比 ``gap`` 还近的一对总要合并。
+
+    返回调色板（从暗到亮，uint8）和每个输入颜色的调色板序号。
+    """
     uniq, inverse, counts = np.unique(np.asarray(colours, np.uint8).reshape(-1, 3), axis=0, return_inverse=True,
                                       return_counts=True)
     lab = to_oklab(uniq)
@@ -118,7 +126,7 @@ def merge_palette(colours: np.ndarray, count: int, gap: float = MERGE_GAP) -> tu
     alive = np.ones(total, dtype=bool)
     left = total
 
-    def nearest(c: int) -> tuple[np.ndarray, int, float]:
+    def nearest(c: int) -> tuple[Floats, int, float]:
         d = ((lab - lab[c]) ** 2).sum(axis=1)
         d[~alive] = np.inf
         d[c] = np.inf
@@ -163,8 +171,8 @@ def merge_palette(colours: np.ndarray, count: int, gap: float = MERGE_GAP) -> tu
     return palette, index
 
 
-def lock_palette(rgba: np.ndarray, palette: np.ndarray) -> tuple[np.ndarray, dict]:
-    """Every opaque colour to the nearest colour of ``palette`` (OKLab). Returns the sprite and what moved."""
+def lock_palette(rgba: RGBA, palette: NDArray[Any]) -> tuple[RGBA, dict[str, Any]]:
+    """每个不透明颜色换成 ``palette`` 里最近的颜色（OKLab）。返回精灵和挪动情况 ``{"cells", "moved", "worst"}``。"""
     out = rgba.copy()
     op = out[..., 3] > 0
     if not op.any():
@@ -178,12 +186,12 @@ def lock_palette(rgba: np.ndarray, palette: np.ndarray) -> tuple[np.ndarray, dic
 
 # --------------------------------------------------------------------------- the grid of a still picture
 
-def _smooth(p: np.ndarray, k: int = 3) -> np.ndarray:
+def _smooth(p: NDArray[Any], k: int = 3) -> Floats:
     return np.convolve(p, np.ones(k) / k, mode="same")
 
 
-def edge_profile(a: np.ndarray, axis: int, lo: int, hi: int) -> np.ndarray:
-    """Colour change across every boundary along ``axis`` (1: between columns), summed over [lo, hi) of the other."""
+def edge_profile(a: NDArray[Any], axis: int, lo: int, hi: int) -> Floats:
+    """沿 ``axis``（1：列与列之间）每条边界上的颜色变化，在另一轴的 [lo, hi) 上求和；小于 FLOOR 的算噪声，再平滑。"""
     if axis == 1:
         d = np.abs(a[lo:hi, 1:] - a[lo:hi, :-1]).max(axis=2)
     else:
@@ -192,34 +200,41 @@ def edge_profile(a: np.ndarray, axis: int, lo: int, hi: int) -> np.ndarray:
     return _smooth(d.sum(axis=0 if axis == 1 else 1))
 
 
-def change_profile(a: np.ndarray, axis: int, lo: int, hi: int) -> np.ndarray:
-    """Like ``edge_profile`` but raw: every channel's change summed, nothing dropped and nothing smoothed. The FFT
-    and the comb read this one: smoothing weakens a rhythm of 5 or 6 px against its double, which then wins."""
+def change_profile(a: NDArray[Any], axis: int, lo: int, hi: int) -> Floats:
+    """和 ``edge_profile`` 一样，但不加工：所有通道的变化求和，什么都不丢、也不平滑。
+
+    FFT 和梳子读的是这一条：平滑会削弱 5、6 像素的节奏，让它的两倍反而胜出。
+    """
     if axis == 1:
-        return np.abs(a[lo:hi, 1:] - a[lo:hi, :-1]).sum(axis=2).sum(axis=0)
-    return np.abs(a[1:, lo:hi] - a[:-1, lo:hi]).sum(axis=2).sum(axis=1)
+        profile: Floats = np.abs(a[lo:hi, 1:] - a[lo:hi, :-1]).sum(axis=2).sum(axis=0)
+    else:
+        profile = np.abs(a[1:, lo:hi] - a[:-1, lo:hi]).sum(axis=2).sum(axis=1)
+    return profile
 
 
-def _autocorrelation(p: np.ndarray, top: int) -> np.ndarray:
+def _autocorrelation(p: NDArray[Any], top: int) -> Floats:
     q = p - p.mean()
     top = min(top, len(q) - 2)
     return np.array([0.0] + [float((q[:-lag] * q[lag:]).sum() / max(1, len(q) - lag)) for lag in range(1, top + 1)])
 
 
-def find_period(profile: np.ndarray, lo: int = PERIOD_MIN, hi: int = PERIOD_MAX) -> tuple[float, int]:
-    """The grid period of an edge profile in px: the finest lag whose autocorrelation peak is strong (a period
-    shows at its multiples too, the multiples never below it), refined by the peaks near its multiples.
-    Returns (period, how many multiples agreed); (0.0, 0) when the profile has no period."""
+def find_period(profile: NDArray[Any], lo: int = PERIOD_MIN, hi: int = PERIOD_MAX) -> tuple[float, int]:
+    """边缘轮廓的格子周期（像素）。
+
+    取自相关峰值够强的最细的那个滞后（周期在它的倍数上也会出现峰，倍数不会比它细），再用它各倍数附近的峰
+    细化。返回 ``(周期, 用了几个倍数)``；轮廓没有周期时是 ``(0.0, 0)``。
+    """
     ac = _autocorrelation(profile, hi * 8 + 4)
     hi = min(hi, len(ac) - 2)
-    found = [(lag, ac[lag]) for lag in range(max(2, lo), hi + 1) if ac[lag] > 0 and ac[lag] >= ac[lag - 1] and ac[lag] >= ac[lag + 1]]
+    found = [(lag, ac[lag]) for lag in range(max(2, lo), hi + 1)
+             if ac[lag] > 0 and ac[lag] >= ac[lag - 1] and ac[lag] >= ac[lag + 1]]
     if not found:
         return 0.0, 0
     top = max(v for _, v in found)
-    lag = min(l for l, v in found if v >= STRONG_PEAK * top)
+    lag = min(lg for lg, v in found if v >= STRONG_PEAK * top)
     period, used = float(lag), 1
     for k in range(2, 9):
-        centre = int(round(period * k))
+        centre = round(period * k)
         if centre + 3 >= len(ac):
             break
         window = ac[centre - 2:centre + 3]
@@ -227,20 +242,23 @@ def find_period(profile: np.ndarray, lo: int = PERIOD_MIN, hi: int = PERIOD_MAX)
     return round(period, 3), used
 
 
-def find_period_coarse(profile: np.ndarray, lo: int = WALK_MIN, hi: int = PERIOD_MAX) -> float:
-    """The period the walk starts from, for cells of ``lo`` px and more: the first strong autocorrelation peak,
-    refined by the peaks at twice and three times its lag. 0.0 when there is none."""
+def find_period_coarse(profile: NDArray[Any], lo: int = WALK_MIN, hi: int = PERIOD_MAX) -> float:
+    """弹性行走的起始周期（格子 ``lo`` 像素及以上）。
+
+    取第一个强自相关峰，再用两倍、三倍滞后处的峰细化。没有时是 0.0。
+    """
     ac = _autocorrelation(profile, hi * 3 + 2)
     hi = min(hi, len(ac) - 2)
     if hi <= lo:
         return 0.0
     best = float(ac[lo:hi + 1].max())
-    first = next((lag for lag in range(lo + 1, hi) if ac[lag] >= 0.55 * best and ac[lag] >= ac[lag - 1] and ac[lag] >= ac[lag + 1]),
+    first = next((lag for lag in range(lo + 1, hi)
+                  if ac[lag] >= 0.55 * best and ac[lag] >= ac[lag - 1] and ac[lag] >= ac[lag + 1]),
                  lo + int(ac[lo:hi + 1].argmax()))
     period = float(first)
     for k in (2, 3):
-        centre = int(round(period * k))
-        reach = max(2, int(round(period * 0.2)))
+        centre = round(period * k)
+        reach = max(2, round(period * 0.2))
         a, b = max(1, centre - reach), min(len(ac) - 1, centre + reach)
         if b > a:
             j = a + int(ac[a:b + 1].argmax())
@@ -249,42 +267,47 @@ def find_period_coarse(profile: np.ndarray, lo: int = WALK_MIN, hi: int = PERIOD
     return period
 
 
-def _detrend(p: np.ndarray, width: int = FFT_DETREND) -> np.ndarray:
-    """``p`` less its moving average over ``width`` px (mirrored at the ends): what stays is the grid's spikes."""
+def _detrend(p: NDArray[Any], width: int = FFT_DETREND) -> Floats:
+    """``p`` 减去它 ``width`` 像素的滑动平均（两端镜像）：剩下的是格子的尖峰。"""
     p = np.asarray(p, np.float64)
     w = max(3, min(width, len(p) // 2) | 1)
     padded = np.pad(p, w // 2, mode="reflect")
-    return p - np.convolve(padded, np.ones(w) / w, mode="valid")[:len(p)]
+    detrended: Floats = p - np.convolve(padded, np.ones(w) / w, mode="valid")[:len(p)]
+    return detrended
 
 
-def fft_cell(profile: np.ndarray, lo: float = PERIOD_MIN, hi: float = PERIOD_MAX) -> tuple[float, float]:
-    """The cell of an edge profile in px from its FFT: the strongest frequency among cells of ``lo`` .. ``hi`` px,
-    refined with a parabola (a cell of 5.6 px stays 5.6), doubled back when that peak was a harmonic (its half
-    frequency nearly as strong). Returns (cell, strength: the peak against the median of the band); (0.0, 0.0)
-    when the profile is too short or flat."""
+def fft_cell(profile: NDArray[Any], lo: float = PERIOD_MIN, hi: float = PERIOD_MAX) -> tuple[float, float]:
+    """用 FFT 从边缘轮廓求格宽（像素）。
+
+    在 ``lo`` .. ``hi`` 像素的格宽对应的频率里取最强的，用抛物线细化（5.6 像素的格子就是 5.6），这个峰如果是
+    谐波（它的半频几乎一样强）就折回一半频率。返回 ``(格宽, 强度：峰值比上频带中位数)``；轮廓太短或太平时
+    是 ``(0.0, 0.0)``。
+    """
     p = np.asarray(profile, np.float64)
     n = len(p)
     if n < 4 * lo:
         return 0.0, 0.0
     spec = np.abs(np.fft.rfft(_detrend(p) * np.hanning(n)))
-    k_lo, k_hi = max(1, int(math.ceil(n / hi))), min(len(spec) - 2, int(math.floor(n / lo)))
+    k_lo, k_hi = max(1, math.ceil(n / hi)), min(len(spec) - 2, math.floor(n / lo))
     if k_hi <= k_lo or spec[k_lo:k_hi + 1].max() <= 1e-9:
         return 0.0, 0.0
     band = spec[k_lo:k_hi + 1]
     k = k_lo + int(np.argmax(band))
     a, b, c = spec[k - 1], spec[k], spec[k + 1]
     kf = float(k) + (0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) != 0 else 0.0)
-    half = int(round(kf / 2))
+    half = round(kf / 2)
     if half >= k_lo and spec[half] > HARMONIC * spec[k]:
         kf /= 2
     return n / kf, float(spec[k] / (np.median(band) + 1e-9))
 
 
-def comb_cell(profile: np.ndarray, cell: float, span: float = COMB_SPAN, step: float = COMB_STEP) -> float:
-    """The cell near ``cell`` (within +-``span`` of it) to a few thousandths of a px: a comb with a tooth every P px
-    slides over the profile at every phase, and the P whose teeth sit on the most change wins. Over 80 cells an error
-    of 0.1 px a cell is 8 px at the far end, so the fit is sharp; staying near the FFT's cell keeps the comb of twice
-    the cell (every tooth of it also lands on an edge) out."""
+def comb_cell(profile: NDArray[Any], cell: float, span: float = COMB_SPAN, step: float = COMB_STEP) -> float:
+    """在 ``cell`` 附近（±``span`` 比例内）把格宽精确到千分之几像素。
+
+    每 P 像素一个齿的梳子在轮廓上滑过每个相位，齿落在变化最多处的那个 P 胜出。80 格里每格差 0.1 像素，
+    到另一头就差 8 像素，所以要拟合得很准；只在 FFT 给的格宽附近找，是为了不让两倍格宽的梳子（它的每个齿
+    也落在边上）混进来。
+    """
     q = np.clip(_smooth(_detrend(profile)), 0.0, None)
     n = len(q)
     xs = np.arange(n, dtype=np.float64)
@@ -302,10 +325,13 @@ def comb_cell(profile: np.ndarray, cell: float, span: float = COMB_SPAN, step: f
     return best
 
 
-def find_cells(profile_x: np.ndarray, profile_y: np.ndarray, lo: float = PERIOD_MIN, hi: float = PERIOD_MAX) -> dict:
-    """The cell of each axis of a picture from its edge profiles: the FFT's, then the comb's. An image model's blocks
-    are square, so an axis whose FFT cell is a whole multiple (2, 3 ...) of the other's (it saw runs of equal blocks)
-    is divided back. Returns {"cell": [x, y] (0.0 where none was found), "fft": [x, y], "strength": [x, y]}."""
+def find_cells(profile_x: NDArray[Any], profile_y: NDArray[Any], lo: float = PERIOD_MIN,
+               hi: float = PERIOD_MAX) -> dict[str, Any]:
+    """由图的边缘轮廓求每个轴的格宽：先 FFT，再梳子。
+
+    图片模型画的方块是方的，所以一个轴的 FFT 格宽是另一个轴的整数倍（2、3……，它看到的是一串相同的方块）时
+    要除回去。返回 ``{"cell": [x, y]（没找到的是 0.0）, "fft": [x, y], "strength": [x, y]}``。
+    """
     (cx, sx), (cy, sy) = fft_cell(profile_x, lo, hi), fft_cell(profile_y, lo, hi)
     fft = [round(cx, 3), round(cy, 3)]
     if min(cx, cy) > 0:
@@ -317,9 +343,11 @@ def find_cells(profile_x: np.ndarray, profile_y: np.ndarray, lo: float = PERIOD_
     return {"cell": [round(cx, 3), round(cy, 3)], "fft": fft, "strength": [round(sx, 2), round(sy, 2)]}
 
 
-def grid_lines(profile: np.ndarray, period: float, lo: int, hi: int) -> tuple[list[float], int]:
-    """Grid lines over [lo, hi]: an elastic walk from the strongest peak, both ways; each step snaps to the nearest
-    profile peak when there is one, so a drifting grid is followed. Line k is the boundary before pixel k."""
+def grid_lines(profile: NDArray[Any], period: float, lo: int, hi: int) -> tuple[list[float], int]:
+    """[lo, hi] 上的格线：从最强的峰出发向两边弹性行走，每一步有轮廓峰就吸附过去，所以能跟住漂移的格子。
+
+    第 k 条线是第 k 个像素之前的边界。返回 ``(格线, 吸附到峰的次数)``。
+    """
     p = profile
     peaks = [i for i in range(1, len(p) - 1) if p[i] >= p[i - 1] and p[i] >= p[i + 1] and p[i] > 0]
     inside = [i for i in peaks if lo <= i <= hi]
@@ -332,15 +360,16 @@ def grid_lines(profile: np.ndarray, period: float, lo: int, hi: int) -> tuple[li
 
     def step(pos: float, sign: int, per: float) -> tuple[float, bool]:
         predicted = pos + sign * per
-        reach = max(1, int(round(per * 0.3)))
-        a, b = max(0, int(round(predicted - 1)) - reach), min(len(p) - 1, int(round(predicted - 1)) + reach)
+        reach = max(1, round(per * 0.3))
+        a, b = max(0, round(predicted - 1) - reach), min(len(p) - 1, round(predicted - 1) + reach)
         if b <= a:
             return predicted, False
         j = a + int(p[a:b + 1].argmax())
         return (j + 1.0, True) if p[j] >= threshold else (predicted, False)
 
     for sign in (1, -1):
-        pos, per, gaps = lines[0], period, []
+        pos, per = lines[0], period
+        gaps: list[float] = []
         while lo - period <= pos + sign * per <= hi + period:
             new, ok = step(pos, sign, per)
             if ok:
@@ -352,13 +381,14 @@ def grid_lines(profile: np.ndarray, period: float, lo: int, hi: int) -> tuple[li
     return sorted(lines), snapped
 
 
-def _profile_at(p: np.ndarray, pos: Any) -> np.ndarray:
-    """The profile at float line positions (line k is the boundary before pixel k: index k - 1)."""
-    return np.interp(np.asarray(pos, np.float64) - 1.0, np.arange(len(p)), p, left=0.0, right=0.0)
+def _profile_at(p: NDArray[Any], pos: Any) -> Floats:
+    """轮廓在浮点格线位置上的值（第 k 条线是第 k 个像素之前的边界：下标 k - 1）。"""
+    values: Floats = np.interp(np.asarray(pos, np.float64) - 1.0, np.arange(len(p)), p, left=0.0, right=0.0)
+    return values
 
 
-def _regular_lattice(p: np.ndarray, lo: int, hi: int, period: float) -> tuple[float, float]:
-    """The regular lattice (a period within 3 percent of ``period``, and its first line) on the most colour change."""
+def _regular_lattice(p: NDArray[Any], lo: int, hi: int, period: float) -> tuple[float, float]:
+    """落在最多颜色变化上的规则格子（周期在 ``period`` 的 3% 以内，以及它的第一条线）。"""
     best = (-1.0, period, float(lo))
     for per in np.arange(period * 0.97, period * 1.03 + 1e-9, 0.005):
         k = np.arange(0, int((hi - lo) / per) + 2)
@@ -369,8 +399,8 @@ def _regular_lattice(p: np.ndarray, lo: int, hi: int, period: float) -> tuple[fl
     return best[1], best[2]
 
 
-def _tile_shift(p: np.ndarray, origin: float, per: float, k0: int, k1: int, centre: float) -> tuple[float, float]:
-    """The shift within half a cell of ``centre`` that puts the lines k0..k1 on the most change, and how sure."""
+def _tile_shift(p: NDArray[Any], origin: float, per: float, k0: int, k1: int, centre: float) -> tuple[float, float]:
+    """在 ``centre`` 半格以内、让第 k0..k1 条线落在最多变化上的偏移，以及有多确定。"""
     k = np.arange(k0, k1 + 1)
     shifts = centre + np.arange(-per / 2, per / 2, 0.25)
     score = np.array([_profile_at(p, origin + k * per + d).mean() for d in shifts])
@@ -381,9 +411,10 @@ def _tile_shift(p: np.ndarray, origin: float, per: float, k0: int, k1: int, cent
     return float(shifts[j]), float(score[j] / mean - 1.0)
 
 
-def _shift_field(profiles: Sequence[np.ndarray], origin: float, per: float, bands: int, windows: int, step: int) -> np.ndarray:
-    """The shifts of one line family on the tile grid (bands x windows), grown from the surest tile outwards: a
-    tile looks for its shift only within half a cell of what its finished neighbours say."""
+def _shift_field(profiles: Sequence[NDArray[Any]], origin: float, per: float, bands: int, windows: int,
+                 step: int) -> Floats:
+    """一族格线在分块网格（bands x windows）上的偏移，从最确定的块向外长：每块只在已完成的邻块所说位置的
+    半格以内找自己的偏移。"""
     first = np.zeros((bands, windows))
     for b in range(bands):
         for w in range(windows):
@@ -391,9 +422,9 @@ def _shift_field(profiles: Sequence[np.ndarray], origin: float, per: float, band
     shift = np.zeros((bands, windows))
     sure = np.zeros((bands, windows))
     done = np.zeros((bands, windows), dtype=bool)
-    b, w = np.unravel_index(int(first.argmax()), first.shape)
-    heap = [(-first[b, w], int(b), int(w))]
-    queued = {(int(b), int(w))}
+    start_b, start_w = (int(v) for v in np.unravel_index(int(first.argmax()), first.shape))
+    heap = [(-first[start_b, start_w], start_b, start_w)]
+    queued = {(start_b, start_w)}
     while heap:
         _, b, w = heapq.heappop(heap)
         near = [(bb, ww) for bb in (b - 1, b, b + 1) for ww in (w - 1, w, w + 1)
@@ -420,10 +451,10 @@ def _shift_field(profiles: Sequence[np.ndarray], origin: float, per: float, band
     return out
 
 
-def _sample_cells(a: np.ndarray, background: np.ndarray, left: np.ndarray, right: np.ndarray, top: np.ndarray,
-                  bottom: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """One colour per cell (the median of its inner part), its opacity and its purity: the share of the inner
-    part that has the cell's colour. ``left`` .. ``bottom`` are the cell's lines, (rows, cols) each."""
+def _sample_cells(a: NDArray[Any], background: Mask, left: Floats, right: Floats, top: Floats,
+                  bottom: Floats) -> tuple[RGBA, RGBA, NDArray[np.float32]]:
+    """每格一种颜色（内部的中位数）、它的不透明度和纯度：内部和这格颜色相同的比例。``left`` .. ``bottom`` 是
+    格子的四条线，各是 (rows, cols)。"""
     height, width = a.shape[:2]
     rows, cols = left.shape
     colour = np.zeros((rows, cols, 3), dtype=np.uint8)
@@ -433,9 +464,9 @@ def _sample_cells(a: np.ndarray, background: np.ndarray, left: np.ndarray, right
         for i in range(cols):
             mx = max(1.0, (right[j, i] - left[j, i]) * 0.2)
             my = max(1.0, (bottom[j, i] - top[j, i]) * 0.2)
-            xa, ya = max(0, int(round(left[j, i] + mx))), max(0, int(round(top[j, i] + my)))
-            xb = min(width, max(int(round(right[j, i] - mx)), xa + 1))
-            yb = min(height, max(int(round(bottom[j, i] - my)), ya + 1))
+            xa, ya = max(0, round(left[j, i] + mx)), max(0, round(top[j, i] + my))
+            xb = min(width, max(round(right[j, i] - mx), xa + 1))
+            yb = min(height, max(round(bottom[j, i] - my), ya + 1))
             if xa >= width or ya >= height or xb <= 0 or yb <= 0:
                 continue
             keep = ~background[ya:yb, xa:xb].reshape(-1)
@@ -449,14 +480,14 @@ def _sample_cells(a: np.ndarray, background: np.ndarray, left: np.ndarray, right
     return colour, alpha, purity
 
 
-def _mean_step(lines: np.ndarray, lo: int, hi: int) -> float:
-    """The mean distance between the grid lines that lie over [lo, hi] (between all lines when under three do)."""
+def _mean_step(lines: Floats, lo: int, hi: int) -> float:
+    """落在 [lo, hi] 上的格线之间的平均距离（不到三条时用全部格线）。"""
     inside = lines[(lines >= lo - 1) & (lines <= hi + 1)]
     return float(np.diff(inside if len(inside) >= 3 else lines).mean())
 
 
-def _walk_cells(a: np.ndarray, background: np.ndarray, profile_x: np.ndarray, profile_y: np.ndarray,
-                period_x: float, period_y: float, box: tuple[int, int, int, int]) -> dict | None:
+def _walk_cells(a: NDArray[Any], background: Mask, profile_x: Floats, profile_y: Floats,
+                period_x: float, period_y: float, box: tuple[int, int, int, int]) -> dict[str, Any] | None:
     x0, x1, y0, y1 = box
     lines_x, snapped_x = grid_lines(profile_x, period_x, x0, x1)
     lines_y, snapped_y = grid_lines(profile_y, period_y, y0, y1)
@@ -470,10 +501,10 @@ def _walk_cells(a: np.ndarray, background: np.ndarray, profile_x: np.ndarray, pr
             "period": [period_x, period_y], "cell": [_mean_step(lx, x0, x1), _mean_step(ly, y0, y1)]}
 
 
-def _lattice_cells(a: np.ndarray, background: np.ndarray, period_x: float, period_y: float,
-                   box: tuple[int, int, int, int]) -> dict:
-    """One regular lattice that bends: the number of cells is fixed by the lattice, only where it sits is
-    measured locally (tiles of TILE cells), so a grid that drifts by a few px adds no cell."""
+def _lattice_cells(a: NDArray[Any], background: Mask, period_x: float, period_y: float,
+                   box: tuple[int, int, int, int]) -> dict[str, Any]:
+    """一张会弯的规则格子：格子数由格子本身定，只有它落在哪里按局部（每块 TILE 格）量，所以漂移几个像素的
+    格子不会多出格子。"""
     height, width = a.shape[:2]
     x0, x1, y0, y1 = box
     change_x = np.abs(a[:, 1:] - a[:, :-1]).max(axis=2)
@@ -487,8 +518,10 @@ def _lattice_cells(a: np.ndarray, background: np.ndarray, period_x: float, perio
     cols, rows = int((x1 - origin_x) / per_x) + 3, int((y1 - origin_y) / per_y) + 3
     step = max(1, TILE // 2)
     windows, bands = max(1, (cols - TILE) // step + 2), max(1, (rows - TILE) // step + 2)
-    band_rows = [(int(round(origin_y + b * step * per_y)), int(round(origin_y + (b * step + TILE) * per_y))) for b in range(bands)]
-    band_cols = [(int(round(origin_x + w * step * per_x)), int(round(origin_x + (w * step + TILE) * per_x))) for w in range(windows)]
+    band_rows = [(round(origin_y + b * step * per_y), round(origin_y + (b * step + TILE) * per_y))
+                 for b in range(bands)]
+    band_cols = [(round(origin_x + w * step * per_x), round(origin_x + (w * step + TILE) * per_x))
+                 for w in range(windows)]
     profiles_x = [_smooth(change_x[max(0, r0):max(1, min(height, r1))].sum(axis=0)) for r0, r1 in band_rows]
     profiles_y = [_smooth(change_y[:, max(0, c0):max(1, min(width, c1))].sum(axis=1)) for c0, c1 in band_cols]
     field_x = _shift_field(profiles_x, origin_x, per_x, bands, windows, step)
@@ -496,7 +529,7 @@ def _lattice_cells(a: np.ndarray, background: np.ndarray, period_x: float, perio
     cell_rows, cell_cols = np.arange(rows) + 0.5, np.arange(cols) + 0.5
     centres_b, centres_w = np.arange(bands) * step + TILE / 2.0, np.arange(windows) * step + TILE / 2.0
 
-    def spread(field: np.ndarray) -> np.ndarray:
+    def spread(field: Floats) -> Floats:
         along = np.array([np.interp(cell_cols, centres_w, field[b]) for b in range(field.shape[0])])
         return np.array([np.interp(cell_rows, centres_b, along[:, i]) for i in range(len(cell_cols))]).T
 
@@ -507,24 +540,24 @@ def _lattice_cells(a: np.ndarray, background: np.ndarray, period_x: float, perio
             "cell": [per_x, per_y]}
 
 
-def snap_picture(rgb: np.ndarray, *, colors: int = 32, gap: float = MERGE_GAP, key: Any = None,
-                 key_distance: float = KEY_DISTANCE, period: float | None = None, method: str = "auto") -> dict:
-    """A generated pixel-art picture on a flat key colour -> the 1x sprite.
+def snap_picture(rgb: NDArray[Any], *, colors: int = 32, gap: float = MERGE_GAP, key: Any = None,
+                 key_distance: float = KEY_DISTANCE, period: float | None = None,
+                 method: str = "auto") -> dict[str, Any]:
+    """把平涂底色上的一张模型画的像素画图变成 1 倍精灵。
 
-    Two grids: ``walk`` (lines that follow the picture's own peaks one period at a time: right for big uneven
-    cells) and ``lattice`` (one regular lattice that bends: right for cells under WALK_MIN px, where following
-    every peak adds cells). ``method`` "auto" takes the lattice when the finest period is under WALK_MIN px,
-    else the walk. (Purity, the share of a cell's pixels that have the cell's colour, is reported but is not
-    the judge: a grid with too many lines is purer.)
+    两种格子：``walk``（格线一次一个周期地跟着图自己的峰走：适合大而不匀的格子）和 ``lattice``（一张会弯的
+    规则格子：适合小于 WALK_MIN 像素的格子，那时跟着每个峰走会多出格子）。``method`` 为 "auto" 时，最细的
+    周期小于 WALK_MIN 像素就用 lattice，否则用 walk。（纯度，即格子里和这格颜色相同的像素比例，只报告、
+    不作为评判：格线多了反而更纯。）
 
-    The cell the search starts from is ``find_cells``' (the FFT of the figure's edge profiles, then the comb), or,
-    when its peak is weak (under FFT_SURE), the finest strong autocorrelation period as before.
+    起始格宽取 ``find_cells`` 的结果（人物边缘轮廓的 FFT，再用梳子）；它的峰太弱（低于 FFT_SURE）时，照旧
+    取最细的强自相关周期。
 
-    Returns {"sprite": RGBA uint8 cropped to the figure, "method", "period": [px, py] (what the search for the
-    grid started from), "cell": [px, py] (the mean size of the grid's cells over the figure, as measured: an image
-    model's blocks are often not square), "purity": {method: mean}, "snapped", "finder": "fft", "autocorrelation"
-    or "given", "fft": find_cells' answer (None with ``period``), "key": [r, g, b], "palette": uint8 (n, 3)}.
-    Raises ValueError when the picture has no figure or no grid."""
+    返回 ``{"sprite": 裁到人物的 RGBA uint8, "method", "period": [px, py]（找格子时的起点）, "cell": [px, py]
+    （量出来的人物上格子的平均大小：图片模型的方块常常不是正方的）, "purity": {方法: 平均值}, "snapped",
+    "finder": "fft"、"autocorrelation" 或 "given", "fft": find_cells 的结果（给了 ``period`` 时是 None）,
+    "key": [r, g, b], "palette": uint8 (n, 3)}``。图上没有人物或找不到格子时抛 ValueError。
+    """
     if method not in ("auto", "walk", "lattice"):
         raise ValueError("method must be auto, walk or lattice")
     a = np.asarray(rgb, np.float32)[..., :3]
@@ -566,36 +599,37 @@ def snap_picture(rgb: np.ndarray, *, colors: int = 32, gap: float = MERGE_GAP, k
     purity = {method: float(grid["purity"][grid["alpha"] > 0].mean())}
     opaque = grid["alpha"] > 0
     palette, index = merge_palette(grid["colour"][opaque], colors, gap)
-    sprite = np.zeros(opaque.shape + (4,), dtype=np.uint8)
+    sprite = np.zeros((*opaque.shape, 4), dtype=np.uint8)
     sprite[opaque, :3] = palette[index]
     sprite[opaque, 3] = 255
     sprite = crop_to_figure(sprite)
     return {"sprite": sprite, "method": chosen, "period": [round(float(v), 3) for v in grid["period"]],
             "cell": [round(float(v), 3) for v in grid["cell"]],
             "purity": {name: round(v, 4) for name, v in purity.items()}, "snapped": grid["snapped"],
-            "finder": finder, "fft": found, "key": [int(round(v)) for v in key], "palette": palette_of(sprite)}
+            "finder": finder, "fft": found, "key": [round(v) for v in key], "palette": palette_of(sprite)}
 
 
 # --------------------------------------------------------------------------- small fixes of a sprite or frame
 
-def edge_mask(opaque: np.ndarray) -> np.ndarray:
-    """Opaque cells that touch the outside (4 neighbours) or the canvas border."""
+def edge_mask(opaque: Mask) -> Mask:
+    """碰到外面（四邻）或画布边缘的不透明格子。"""
     padded = np.pad(opaque, 1, constant_values=False)
     inner = padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:]
     return opaque & ~inner
 
 
-def outline_colour(rgba: np.ndarray) -> tuple[int, int, int] | None:
-    """The colour most cells on the silhouette's edge have: the outline colour of a sprite with a closed outline."""
+def outline_colour(rgba: RGBA) -> tuple[int, int, int] | None:
+    """轮廓边上最多格子用的颜色：描边闭合的精灵的描边色。精灵是空的时是 None。"""
     edge = edge_mask(rgba[..., 3] > 0)
     if not edge.any():
         return None
     colours, counts = np.unique(rgba[edge][:, :3], axis=0, return_counts=True)
-    return tuple(int(v) for v in colours[int(counts.argmax())])
+    r, g, b = (int(v) for v in colours[int(counts.argmax())])
+    return r, g, b
 
 
-def close_outline(rgba: np.ndarray, line: Sequence[int]) -> int:
-    """Every coloured cell that touches the outside becomes the line colour (in place). Returns how many."""
+def close_outline(rgba: RGBA, line: Sequence[int]) -> int:
+    """碰到外面的有色格子都改成描边色（原地修改）。返回改了多少格。"""
     opaque = rgba[..., 3] > 0
     is_line = opaque & (rgba[..., 0] == line[0]) & (rgba[..., 1] == line[1]) & (rgba[..., 2] == line[2])
     hit = edge_mask(opaque) & ~is_line
@@ -603,9 +637,8 @@ def close_outline(rgba: np.ndarray, line: Sequence[int]) -> int:
     return int(hit.sum())
 
 
-def _key_share(cell: np.ndarray, neighbour: np.ndarray, key: np.ndarray) -> float | None:
-    """The key colour's share in ``cell`` when it is a blend of ``neighbour`` and the key (a third or more of key),
-    else None."""
+def _key_share(cell: Floats, neighbour: Floats, key: Floats) -> float | None:
+    """``cell`` 是 ``neighbour`` 和底色的混合（底色占三分之一以上）时，底色所占的比例；否则 None。"""
     span = key - neighbour
     length = float((span ** 2).sum())
     if length < 1.0:
@@ -615,17 +648,20 @@ def _key_share(cell: np.ndarray, neighbour: np.ndarray, key: np.ndarray) -> floa
     return t if 0.3 <= t <= 1.05 and residual < 28.0 else None
 
 
-def _mixed_with_key(cell: np.ndarray, neighbour: np.ndarray, key: np.ndarray) -> bool:
-    """Is ``cell`` a blend of ``neighbour`` and the key colour (a third or more of key)?"""
+def _mixed_with_key(cell: Floats, neighbour: Floats, key: Floats) -> bool:
+    """``cell`` 是不是 ``neighbour`` 和底色的混合（底色占三分之一以上）？"""
     return _key_share(cell, neighbour, key) is not None
 
 
-def drop_key_mixed(rgba: np.ndarray, key: Sequence[float], line: Sequence[int] | None = None) -> dict:
-    """Edge cells that are a blend of the key colour and the figure (in place), again and again until the edge
-    has none: a cell that would leave an inside cell bare takes its darkest opaque neighbour, the others go.
-    With ``line`` (the outline's colour) an edge cell that is the line's colour blended with at most three
-    quarters of key is an outline cell that the ground half covers: it takes the line's colour and stays."""
-    key = np.asarray(key, np.float64)
+def drop_key_mixed(rgba: RGBA, key: Sequence[float] | NDArray[Any],
+                   line: Sequence[int] | None = None) -> dict[str, int]:
+    """反复处理边上那些底色和人物混出来的格子（原地修改），直到边上没有为止。
+
+    去掉后会让内部格子露出来的格子取它最暗的不透明邻居的颜色，其余的去掉。给了 ``line``（描边色）时，边上
+    是描边色混了不超过四分之三底色的格子，是被底色盖住一半的描边格：取描边色并保留。返回
+    ``{"removed", "darkened"}``。
+    """
+    key_rgb = np.asarray(key, np.float64)
     height, width = rgba.shape[:2]
     removed = darkened = 0
     ink = None if line is None else np.asarray(line, np.float64)[:3]
@@ -633,17 +669,18 @@ def drop_key_mixed(rgba: np.ndarray, key: Sequence[float], line: Sequence[int] |
         opaque = rgba[..., 3] > 0
         edge = edge_mask(opaque)
         todo = []
-        for y, x in zip(*np.nonzero(edge)):
+        for y, x in zip(*np.nonzero(edge), strict=True):
             cell = rgba[y, x, :3].astype(np.float64)
             if ink is not None:
-                share = _key_share(cell, ink, key)
+                share = _key_share(cell, ink, key_rgb)
                 if share is not None and share <= 0.75:
                     rgba[y, x, :3] = np.round(ink)
                     darkened += 1
                     continue
-            near = [(y + dy, x + dx) for dy, dx in NEAR4 if 0 <= y + dy < height and 0 <= x + dx < width and opaque[y + dy, x + dx]]
+            near = [(y + dy, x + dx) for dy, dx in NEAR4
+                    if 0 <= y + dy < height and 0 <= x + dx < width and opaque[y + dy, x + dx]]
             inner = [q for q in near if not edge[q]]
-            if any(_mixed_with_key(cell, rgba[q][:3].astype(np.float64), key) for q in (inner or near)):
+            if any(_mixed_with_key(cell, rgba[q][:3].astype(np.float64), key_rgb) for q in (inner or near)):
                 todo.append((y, x, near, inner))
         if not todo:
             break
@@ -658,8 +695,8 @@ def drop_key_mixed(rgba: np.ndarray, key: Sequence[float], line: Sequence[int] |
     return {"removed": removed, "darkened": darkened}
 
 
-def components(opaque: np.ndarray) -> list[list[tuple[int, int]]]:
-    """The 8-connected groups of opaque cells."""
+def components(opaque: Mask) -> list[list[tuple[int, int]]]:
+    """不透明格子的 8 连通分组，每组是 ``(y, x)`` 的列表。"""
     height, width = opaque.shape
     seen = np.zeros_like(opaque)
     out = []
@@ -680,8 +717,8 @@ def components(opaque: np.ndarray) -> list[list[tuple[int, int]]]:
     return out
 
 
-def remove_islands(rgba: np.ndarray, smallest: int = 8) -> int:
-    """Groups of fewer than ``smallest`` cells that are not the figure go (in place). Returns the cells removed."""
+def remove_islands(rgba: RGBA, smallest: int = 8) -> int:
+    """不是人物本身、又少于 ``smallest`` 格的小块去掉（原地修改）。返回去掉的格数。"""
     groups = components(rgba[..., 3] > 0)
     if not groups:
         return 0
@@ -695,8 +732,8 @@ def remove_islands(rgba: np.ndarray, smallest: int = 8) -> int:
     return removed
 
 
-def fill_single_holes(rgba: np.ndarray) -> int:
-    """A transparent cell with four opaque neighbours takes their most common colour (in place)."""
+def fill_single_holes(rgba: RGBA) -> int:
+    """四邻都不透明的透明格子取四邻里最多的颜色（原地修改）。返回补了多少格。"""
     opaque = rgba[..., 3] > 0
     height, width = opaque.shape
     filled = 0
@@ -709,14 +746,19 @@ def fill_single_holes(rgba: np.ndarray) -> int:
     return filled
 
 
-def crop_to_figure(rgba: np.ndarray) -> np.ndarray:
+def crop_to_figure(rgba: RGBA) -> RGBA:
+    """裁到不透明内容的外框。"""
     rows, cols = np.where(rgba[..., 3] > 0)
     return rgba[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
 
 
-def enlarge(rgba: np.ndarray, scale: int, background: Sequence[int], margin: int = 0, size: int | None = None) -> np.ndarray:
-    """A 1x sprite as an RGB picture on one exact grid: every sprite pixel a ``scale`` px square (nearest) on a
-    flat background, with ``margin`` cells around it, or centred on a ``size`` px square at a whole cell."""
+def enlarge(rgba: RGBA, scale: int, background: Sequence[int] | NDArray[Any], margin: int = 0,
+            size: int | None = None) -> RGBA:
+    """把 1 倍精灵画成一张精确格子上的 RGB 图。
+
+    每个精灵像素是 ``scale`` 像素见方的方块（最近邻），放在纯色背景上，四周留 ``margin`` 格；或者放在
+    ``size`` 像素见方的画布中间、对齐到整格。放不下时抛 ValueError。
+    """
     scale = int(scale)
     height, width = rgba.shape[:2]
     if size is None:
@@ -736,31 +778,33 @@ def enlarge(rgba: np.ndarray, scale: int, background: Sequence[int], margin: int
     return canvas
 
 
-def feet_point(rgba: np.ndarray) -> tuple[int, int]:
-    """The feet point of a standing sprite: the middle of its lowest three rows, on its last row."""
+def feet_point(rgba: RGBA) -> tuple[int, int]:
+    """站立精灵的脚点：最下面三行的中点，落在最后一行上。"""
     opaque = rgba[..., 3] > 0
     rows = np.where(opaque.any(axis=1))[0]
     last = int(rows.max())
     cols = np.where(opaque[max(0, last - 2):last + 1].any(axis=0))[0]
-    return int(round((int(cols.min()) + int(cols.max())) / 2.0)), last
+    return round((int(cols.min()) + int(cols.max())) / 2.0), last
 
 
 # --------------------------------------------------------------------------- video frames on a known lattice
 
-def _cells(frame: np.ndarray, x0: int, y0: int, width: int, height: int, scale: int) -> np.ndarray:
+def _cells(frame: NDArray[np.float32], x0: int, y0: int, width: int, height: int,
+           scale: int) -> NDArray[np.float32]:
     quarter = max(1, scale // 4)
     inner = slice(quarter, scale - quarter)
     block = frame[y0:y0 + height * scale, x0:x0 + width * scale]
     return block.reshape(height, scale, width, scale, 3)[:, inner][:, :, :, inner]
 
 
-def lattice_shift(frame: np.ndarray, x0: int, y0: int, width: int, height: int, scale: int, key: Any,
+def lattice_shift(frame: NDArray[Any], x0: int, y0: int, width: int, height: int, scale: int, key: Any,
                   key_distance: float = VIDEO_KEY_DISTANCE) -> tuple[int, int]:
-    """The shift (sx, sy) at which the cells of ``frame`` are flattest, within half a cell each way (more than
-    -scale/2, at most scale/2 px): a lattice that lies 1 px before (x0, y0) is -1, not scale - 1, at which every
-    cell would be read one cell further on. The inner part of a cell stays flat a few px off the true lattice, so
-    among the shifts that are as flat as the flattest the one nearest to (0, 0) is taken. A caller that reads at
-    (x0 + sx, y0 + sy) needs room for a shift backwards (pixel_motion.py pads the frame by one cell)."""
+    """格子在半格以内（每个方向大于 -scale/2、至多 scale/2 像素）挪多少，``frame`` 的格子最平：返回 ``(sx, sy)``。
+
+    比 (x0, y0) 早 1 像素的格子是 -1，而不是 scale - 1（那样每格都会读到下一格）。格子内部在偏离真格子几个
+    像素时仍然是平的，所以在和最平的一样平的偏移里取离 (0, 0) 最近的。在 (x0 + sx, y0 + sy) 读的调用方要给
+    向后的偏移留出空间（pixel_motion.py 给帧四周补一格）。
+    """
     frame = np.asarray(frame, np.float32)[..., :3]
     key = np.asarray(key, np.float32)
     found = []
@@ -775,10 +819,11 @@ def lattice_shift(frame: np.ndarray, x0: int, y0: int, width: int, height: int, 
     low = min(f[0] for f in found)
     best = min((f for f in found if f[0] <= low + 0.5),
                key=lambda f: (max(min(f[1], scale - f[1]), min(f[2], scale - f[2])), f[0]))
-    return tuple(int(s - scale if 2 * s > scale else s) for s in best[1:])
+    shift_x, shift_y = (int(s - scale if 2 * s > scale else s) for s in best[1:])
+    return shift_x, shift_y
 
 
-def _unmix(cells: Any, key: Any, palette: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _unmix(cells: Any, key: Any, palette: Any) -> tuple[NDArray[np.intp], Floats, Floats]:
     r = np.asarray(cells, np.float64).reshape(-1, 1, 3)
     p = np.asarray(palette, np.float64).reshape(1, -1, 3)
     d = np.asarray(key, np.float64).reshape(1, 1, 3) - p
@@ -789,22 +834,24 @@ def _unmix(cells: Any, key: Any, palette: Any) -> tuple[np.ndarray, np.ndarray, 
     return best, share[rows, best], left[rows, best]
 
 
-def unmix_edge(cells: Any, key: Any, palette: Any) -> tuple[np.ndarray, np.ndarray]:
-    """Edge cells of a video frame, explained as a colour of the palette mixed with the key colour. For each
-    cell colour (n, 3): the palette index and the key's share (0 .. 1) of the cheapest explanation, where the
-    cost is the RGB distance left over plus UNMIX_PENALTY for a full share of key, so a colour that is in the
-    palette stays itself and a half-covered outline cell is the outline's colour again, not the palette's
-    nearest purple."""
+def unmix_edge(cells: Any, key: Any, palette: Any) -> tuple[NDArray[np.intp], Floats]:
+    """把视频帧边上的格子解释成调色板颜色混上底色。
+
+    对每个格子颜色 ``(n, 3)``：代价最小的解释所用的调色板序号和底色比例（0 .. 1）。代价是剩下的 RGB 距离，
+    加上满比例底色时的 UNMIX_PENALTY，所以调色板里有的颜色还是它自己，被盖住一半的描边格又是描边色，
+    而不是调色板里最近的紫色。
+    """
     best, share, _ = _unmix(cells, key, palette)
     return best, share
 
 
-def drop_key_tinted(rgba: np.ndarray, key: Any, rare: int = 3) -> int:
-    """What is left of the key colour on a sprite's edge (in place): a rare colour that only cells on the
-    silhouette's edge have, and that is another colour of the sprite with a clear share of the key colour.
-    Such a cell takes that other colour, or goes when it is more key than colour. Returns the cells changed.
-    Without this the sprite's palette holds a key-tinted colour, and every frame of its clips locks its edge to
-    it. (A design with colours of the key's own hue needs another key colour, here as everywhere.)"""
+def drop_key_tinted(rgba: RGBA, key: Any, rare: int = 3) -> int:
+    """精灵边上残留的底色（原地修改）。
+
+    只有轮廓边上的格子才有、又是精灵另一种颜色明显混了底色的少见颜色：这样的格子取那种颜色，底色多过颜色时
+    去掉。返回改了多少格。不处理的话，精灵调色板里会有一种带底色的颜色，它的每段视频的每一帧边缘都会被锁到
+    这个颜色上。（设计里有和底色同色相的颜色时，要换一种底色，这里和别处都一样。）
+    """
     opaque = rgba[..., 3] > 0
     if not opaque.any():
         return 0
@@ -831,15 +878,16 @@ def drop_key_tinted(rgba: np.ndarray, key: Any, rare: int = 3) -> int:
     return changed
 
 
-def snap_frame(frame: np.ndarray, x0: int, y0: int, width: int, height: int, scale: int, key: Any,
-               palette: np.ndarray, key_distance: float = VIDEO_KEY_DISTANCE, key_mixed: bool = True) -> tuple[np.ndarray, dict]:
-    """One video frame on the lattice whose corner is (x0, y0): ``width`` x ``height`` cells of ``scale`` px.
-    Every cell gives the median of its inner part; a cell that is mostly key colour is transparent; every colour
-    goes to the nearest colour of ``palette`` (OKLab). With ``key_mixed`` the cells on the silhouette's edge are
-    unmixed first (unmix_edge): compression blends the key into the edge of a moving figure, and the palette
-    alone would turn those cells into a fringe of its most key-like colours; an edge cell that is more key than
-    figure goes, and the cells it bares are unmixed in turn. Returns the RGBA frame and {"cells", "notFlat",
-    "keyMixed": edge cells that went or lost a clear share of key}."""
+def snap_frame(frame: NDArray[Any], x0: int, y0: int, width: int, height: int, scale: int, key: Any,
+               palette: NDArray[Any], key_distance: float = VIDEO_KEY_DISTANCE,
+               key_mixed: bool = True) -> tuple[RGBA, dict[str, int]]:
+    """在左上角为 (x0, y0) 的格子上读一帧视频：``width`` x ``height`` 格，每格 ``scale`` 像素。
+
+    每格取内部的中位数；大部分是底色的格子透明；每种颜色换成 ``palette`` 里最近的颜色（OKLab）。``key_mixed``
+    时先把轮廓边上的格子拆开（unmix_edge）：压缩会把底色混进运动人物的边缘，只靠调色板会把这些格子变成一圈
+    最像底色的颜色；底色多过人物的边格去掉，露出来的格子再拆。返回 RGBA 帧和 ``{"cells", "notFlat",
+    "keyMixed": 去掉的或明显去掉了底色的边格数}``。
+    """
     frame = np.asarray(frame, np.float32)[..., :3]
     key = np.asarray(key, np.float32)
     c = _cells(frame, x0, y0, width, height, scale)
@@ -871,35 +919,38 @@ def snap_frame(frame: np.ndarray, x0: int, y0: int, width: int, height: int, sca
     return out, report
 
 
-def frame_distance(a: np.ndarray, b: np.ndarray) -> int:
-    """How many cells of two frames differ."""
+def frame_distance(a: NDArray[Any], b: NDArray[Any]) -> int:
+    """两帧有多少格不同。"""
     return int((a != b).any(axis=2).sum())
 
 
-def moving_span(frames: Sequence[np.ndarray], share: float = 0.25) -> tuple[int, int]:
-    """The still frame before the motion and the still frame after it: between them the figure really moves from
-    one frame to the next. (Not "differs from the first frame": a figure that comes to rest one cell beside
-    where it started would count as moving to the clip's end.) A step counts when it changes more than ``share``
-    of what the clip's third largest step changes, so that one or two glitches do not set the measure."""
+def moving_span(frames: Sequence[NDArray[Any]], share: float = 0.25) -> tuple[int, int]:
+    """动作前的那个静止帧和动作后的那个静止帧：两者之间人物逐帧真的在动。
+
+    （不是"和第一帧不同"：人物停在离起点一格的地方，就会一直算到片尾。）一步改变的格数超过这段视频第三大的
+    一步的 ``share`` 倍才算在动，这样一两个毛刺定不了标准。
+    """
     steps = [frame_distance(frames[i], frames[i + 1]) for i in range(len(frames) - 1)]
     top = sorted(steps)[-3] if len(steps) >= 3 else max(steps, default=0)
     busy = [i for i, step in enumerate(steps) if step > share * top] if top else []
     return (busy[0], busy[-1] + 1) if busy else (0, len(frames) - 1)
 
 
-def find_cycle(frames: Sequence[np.ndarray], shortest: int = 10, longest: int = 46) -> dict:
-    """The loop of a clip, from its frames: the period is the lag at which frames are most alike on average, the
-    start is the frame that is most like the frame one period later. Returns {"period", "start", "closure",
-    "scores"} (frame indices are 0-based); "period" is 0 when the clip is too short."""
+def find_cycle(frames: Sequence[NDArray[Any]], shortest: int = 10, longest: int = 46) -> dict[str, Any]:
+    """从帧本身找出视频的循环。
+
+    周期是平均来说帧最相像的那个滞后，起点是和一个周期后的帧最像的那一帧。返回 ``{"period", "start",
+    "closure", "scores"}``（帧号从 0 数）；视频太短时 "period" 是 0。
+    """
     first, last = moving_span(frames)
-    scores = {}
+    scores: dict[int, float] = {}
     for lag in range(shortest, longest + 1):
         pairs = [frame_distance(frames[i], frames[i + lag]) for i in range(first, last - lag)]
         if len(pairs) >= min(lag, 12):
             scores[lag] = float(np.mean(pairs))
     if not scores:
         return {"period": 0, "start": first, "closure": 0, "scores": {}}
-    period = min(scores, key=scores.get)
+    period = min(scores, key=lambda lag: scores[lag])
     starts = [(frame_distance(frames[i], frames[i + period]), i) for i in range(first + 2, last - period - 1)]
     closure, start = min(starts) if starts else (frame_distance(frames[first], frames[first + period]), first)
     return {"period": int(period), "start": int(start), "closure": int(closure),
@@ -907,13 +958,16 @@ def find_cycle(frames: Sequence[np.ndarray], shortest: int = 10, longest: int = 
 
 
 def pick_cycle(start: int, period: int, count: int) -> list[int]:
-    """``count`` frames of one cycle, evenly spaced."""
-    return [start + int(round(j * period / count)) for j in range(count)]
+    """一个循环里均匀分布的 ``count`` 帧。"""
+    return [start + round(j * period / count) for j in range(count)]
 
 
-def pick_motion(frames: Sequence[np.ndarray], count: int, first: int | None = None, last: int | None = None) -> list[int]:
-    """``count`` frames of one action between ``first`` and ``last`` (default: the moving span, which starts and
-    ends on a still frame), at equal steps of how much has moved: a fast part gets more frames than a hold."""
+def pick_motion(frames: Sequence[NDArray[Any]], count: int, first: int | None = None,
+                last: int | None = None) -> list[int]:
+    """``first`` 到 ``last`` 之间一个动作的 ``count`` 帧，按动了多少等距挑：快的部分比停顿分到更多帧。
+
+    默认范围是动作区间（以静止帧开头和结尾）。
+    """
     lo, hi = moving_span(frames)
     first = lo if first is None else first
     last = hi if last is None else last
@@ -923,8 +977,9 @@ def pick_motion(frames: Sequence[np.ndarray], count: int, first: int | None = No
     travelled = np.concatenate([[0.0], np.cumsum(steps)])
     targets = np.linspace(0.0, travelled[-1], count)
     picked = [first + int(np.abs(travelled - t).argmin()) for t in targets]
-    out = []
-    for i in picked:                                  # no frame twice: move a repeat to the next free frame
+    out: list[int] = []
+    for pick in picked:                               # no frame twice: move a repeat to the next free frame
+        i = pick
         while i in out and i < last:
             i += 1
         if i not in out:
@@ -932,15 +987,14 @@ def pick_motion(frames: Sequence[np.ndarray], count: int, first: int | None = No
     return sorted(out)
 
 
-def head_lock(frame: np.ndarray, sprite: np.ndarray, head: np.ndarray, at: Sequence[int], *,
-              line: Sequence[int] | None = None, share: float = LOCK_SHARE, reach: int = 10) -> dict:
-    """Put the sprite's own head where the frame has its head (in place).
+def head_lock(frame: RGBA, sprite: RGBA, head: Mask, at: Sequence[int], *,
+              line: Sequence[int] | None = None, share: float = LOCK_SHARE, reach: int = 10) -> dict[str, Any]:
+    """把精灵自己的头放到帧里头所在的地方（原地修改）。
 
-    ``head`` is a bool mask on the sprite; ``at`` is the sprite's (x, y) on the frame's canvas. The whole-pixel
-    offset within ``reach`` at which most head cells are already equal is found; when at least ``share`` of them
-    are, the frame's own head around that place goes (cells in the head's colours, then line cells left with no
-    coloured cell beside them; a blade raised over the head stays) and the sprite's head is pasted.
-    Returns {"offset": [dx, dy], "share", "locked"}."""
+    ``head`` 是精灵上的布尔掩码；``at`` 是精灵在帧画布上的 (x, y)。在 ``reach`` 以内找头部格子已经相同最多的
+    整像素偏移；至少 ``share`` 的格子相同时，去掉帧自己在那里的头（头部颜色的格子，再去掉旁边已经没有有色格子
+    的描边格；举过头顶的刀留着），贴上精灵的头。返回 ``{"offset": [dx, dy], "share", "locked"}``。
+    """
     hy, hx = np.nonzero(head)
     height, width = frame.shape[:2]
     best = (-1, 0, 0)
@@ -983,44 +1037,50 @@ def head_lock(frame: np.ndarray, sprite: np.ndarray, head: np.ndarray, at: Seque
 LINE_DARK = 48.0          # a cell at most this light, or 24 above the line colour, is a cell of the dark outline
 EQUAL = 60.0              # channel differences (summed) under which a picture's cell is the cell of the sprite it shows
 NEAR_KEY = 1.8            # an edge cell nearer to the key colour than this many KEY_DISTANCEs is key left on the edge
-LEG_SHARE = 0.16          # a column this tall (a share of the sprite's height) above the ground is a leg, not a blade's tip
+LEG_SHARE = 0.16          # a column this tall (a share of the sprite's height) above the ground is a leg,
+                          # not a blade's tip
 FEW_COLOURS = 16          # a palette of at most this many colours ...
 FEW_HUE = 3.0             # ... counts hue this much more than lightness when it is brought down (fewer_colours)
-FLAT_RANGE = 36.0         # the range of a cell's colours (max - min of every channel, summed) under which the cell is flat
-SPILL = 20.0              # an edge cell whose key channels lead the others by more than this carries key (the package's gate)
+FLAT_RANGE = 36.0         # the range of a cell's colours (max - min of every channel, summed) under which
+                          # the cell is flat
+SPILL = 20.0              # an edge cell whose key channels lead the others by more than this carries key
+                          # (the package's gate)
 SPILL_BALANCE = 0.5       # ... for a key of two channels, only where min/max of those two is at least this
 CLEAR = 0.2               # OKLab distance from which two colours are clearly apart (what a doubled row shows)
 _LIGHT = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
 
-def lightness(rgb: Any) -> np.ndarray:
-    """The luma (0..255) of colours or of a sprite's cells."""
-    return np.asarray(rgb, np.float32)[..., :3] @ _LIGHT
+def lightness(rgb: Any) -> NDArray[np.float32]:
+    """颜色或精灵各格的亮度（luma，0..255）。"""
+    luma: NDArray[np.float32] = np.asarray(rgb, np.float32)[..., :3] @ _LIGHT
+    return luma
 
 
-def fewer_colours(colours: Any, count: int, rounds: int = 30, hue: float = 1.0, common: bool = False) -> np.ndarray:
-    """Colours (n, 3) brought down to at most ``count``: k-means in OKLab from a farthest-point start, so every
-    hue keeps a centre and the result is the same on every run; a centre takes the median RGB of its colours.
-    (Merging the closest pair again and again runs dark navy, brown and black together: that is ``merge_palette``,
-    which is right for the few flat tones of a small sprite and wrong for a softly shaded one.) ``hue`` weighs
-    the two colour axes against lightness: above 1, the steps of a grey ramp merge before a pale skin tone is
-    lost among them, which a palette of a dozen colours needs. With ``common`` a centre takes the most common
-    colour of its group instead of the median: a few flat colours stay colours the picture had (the median of
-    each channel on its own can be a colour no cell has)."""
+def fewer_colours(colours: Any, count: int, rounds: int = 30, hue: float = 1.0, common: bool = False) -> RGBA:
+    """把颜色 ``(n, 3)`` 减到至多 ``count`` 种。
+
+    在 OKLab 里做 k-means，起点是最远点采样，所以每种色相都有一个中心、每次结果一样；每个中心取它那组颜色
+    RGB 的中位数。（一次次合并最近的一对会把深海军蓝、棕和黑并到一起：那是 ``merge_palette``，适合小精灵的
+    几种平涂色，不适合柔和着色的。）``hue`` 是两个色度轴相对亮度的权重：大于 1 时，灰阶的台阶会先合并，而
+    淡肤色不会被淹没在里面，十几色的调色板需要这样。``common`` 时中心取那组里最常见的颜色而不是中位数：
+    几种平涂色仍是图里原有的颜色（每个通道各自取中位数可能得到一个没有格子用的颜色）。``count`` 或 ``rounds``
+    小于 1 时抛 ValueError。
+    """
     colours = np.asarray(colours, np.uint8).reshape(-1, 3)
     if count < 1:
         raise ValueError("count is at least 1")
     lab = np.asarray(to_oklab(colours.astype(np.float32)), np.float64) * np.array([1.0, hue, hue])
     uniq = np.unique(np.round(lab, 4), axis=0)
     if len(uniq) <= count:
-        return colours.copy()
-    centres = [uniq[0]]
-    dist = ((uniq - centres[0]) ** 2).sum(axis=1)
+        same: RGBA = colours.copy()
+        return same
+    seeds = [uniq[0]]
+    dist = ((uniq - seeds[0]) ** 2).sum(axis=1)
     for _ in range(count - 1):
-        centres.append(uniq[int(dist.argmax())])
-        dist = np.minimum(dist, ((uniq - centres[-1]) ** 2).sum(axis=1))
-    centres = np.array(centres, np.float64)
-    near = None
+        seeds.append(uniq[int(dist.argmax())])
+        dist = np.minimum(dist, ((uniq - seeds[-1]) ** 2).sum(axis=1))
+    centres = np.array(seeds, np.float64)
+    near: NDArray[np.intp] | None = None
     for _ in range(rounds):
         now = ((lab[:, None, :] - centres[None, :, :]) ** 2).sum(axis=2).argmin(axis=1)
         if near is not None and (now == near).all():
@@ -1029,7 +1089,9 @@ def fewer_colours(colours: Any, count: int, rounds: int = 30, hue: float = 1.0, 
         for k in range(count):
             if (near == k).any():
                 centres[k] = lab[near == k].mean(axis=0)
-    out = colours.copy()
+    if near is None:
+        raise ValueError("rounds is at least 1")
+    out: RGBA = colours.copy()
     for k in range(count):
         if (near == k).any():
             if common:
@@ -1040,11 +1102,10 @@ def fewer_colours(colours: Any, count: int, rounds: int = 30, hue: float = 1.0, 
     return out
 
 
-def _shows(cells: np.ndarray) -> np.ndarray:
-    """Per cell, what one more row of it would show: the growth of the run of equal cells it lies in (1/n for a run
-    of n rows) times how clearly that run stands out from what lies above it and below it (0..1: the smaller of
-    the two OKLab distances over CLEAR; the outside counts as 1). A one-row line on another colour is 1 a cell;
-    a cell of a long run, or of a soft step of shading, is nearly 0."""
+def _shows(cells: RGBA) -> Floats:
+    """每格多一行会显出多少：它所在的同色竖条变长多少（n 行的条是 1/n），乘上这条和上下的区分有多明显
+    （0..1：上下两个 OKLab 距离里小的那个除以 CLEAR；外面算 1）。另一种颜色上的一行线每格是 1；长条里的一格，
+    或柔和着色的一级台阶里的一格，几乎是 0。"""
     height, width = cells.shape[:2]
     lab = to_oklab(cells[..., :3])
     out = np.zeros((height, width), dtype=np.float64)
@@ -1066,12 +1127,12 @@ def _shows(cells: np.ndarray) -> np.ndarray:
     return out
 
 
-def _doubled(cells: np.ndarray, row: int, line: Sequence[int] | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Row ``row`` as the two rows it becomes when it is doubled, and per column which run grows by it (0: the
-    cell's own, 1: the run below, -1: the run above). Both rows are the row itself, except where that would make
-    the outline two cells thick: a cell of the ``line`` colour that touches the outside above, and whose copy
-    underneath would touch it nowhere, gives that copy the colour of the cell below; and the same the other way
-    round. So the figure's inside grows, not its outline."""
+def _doubled(cells: RGBA, row: int, line: Sequence[int] | None) -> tuple[RGBA, RGBA, NDArray[np.int64]]:
+    """第 ``row`` 行加倍后变成的两行，以及每列是哪段在变长（0：这格自己的，1：下面那段，-1：上面那段）。
+
+    两行都是这一行本身，除非那样会让描边变成两格粗：``line`` 色的格子上面挨着外面、它下面的副本又哪儿都不挨着
+    外面时，副本取下面那格的颜色；反过来也一样。这样长的是人物的内部，不是描边。
+    """
     height, width = cells.shape[:2]
     upper, lower = cells[row].copy(), cells[row].copy()
     grown = np.zeros(width, dtype=np.int64)
@@ -1086,8 +1147,9 @@ def _doubled(cells: np.ndarray, row: int, line: Sequence[int] | None) -> tuple[n
     padded = np.pad(opaque, 1, constant_values=False)
     inked = opaque & (here[:, :3] == ink).all(axis=1) & padded[:-2] & padded[2:]        # ... with a cell on both sides
 
-    def inside(cells_: np.ndarray) -> np.ndarray:
-        return (cells_[:, 3] > 0) & ~(cells_[:, :3] == ink).all(axis=1)
+    def inside(cells_: RGBA) -> Mask:
+        filled: Mask = (cells_[:, 3] > 0) & ~(cells_[:, :3] == ink).all(axis=1)
+        return filled
 
     take_below = inked & (above[:, 3] == 0) & inside(below)
     take_above = inked & (below[:, 3] == 0) & inside(above)
@@ -1097,10 +1159,11 @@ def _doubled(cells: np.ndarray, row: int, line: Sequence[int] | None) -> tuple[n
     return upper, lower, grown
 
 
-def doubling_cost(rgba: np.ndarray, line: Sequence[int] | None = None) -> np.ndarray:
-    """Per row, how much doubling that row would show: the sum over its cells of what one more row of the run that
-    grows there shows (``_shows``; with ``line``, the outline does not grow, see ``_doubled``). A row across an
-    eye, a belt or a thin blade is dear, a row across flat colour and upright outline is cheap."""
+def doubling_cost(rgba: RGBA, line: Sequence[int] | None = None) -> Floats:
+    """每一行加倍会显出多少：这一行各格上、在那里变长的那段多一行显出的量（``_shows``）之和。
+
+    给了 ``line`` 时描边不长，见 ``_doubled``。横穿眼睛、腰带或细刀的行代价高，横穿平涂色和竖直描边的行便宜。
+    """
     cells = np.asarray(rgba, np.uint8)
     height, width = cells.shape[:2]
     shows = _shows(cells)
@@ -1109,11 +1172,12 @@ def doubling_cost(rgba: np.ndarray, line: Sequence[int] | None = None) -> np.nda
                      for row in range(height)], dtype=np.float64)
 
 
-def add_rows(rgba: np.ndarray, count: int, line: Sequence[int] | None = None) -> tuple[np.ndarray, list[int]]:
-    """A sprite made ``count`` rows taller without redrawing it: the figure is cut into ``count`` stretches of equal
-    height and in each the row that shows least when doubled (``doubling_cost``) is doubled, so the figure grows
-    evenly, its one-row lines stay one row and, with ``line`` (the colour of its outline), its outline stays one
-    cell thick. Returns the sprite and the rows of the input that were doubled."""
+def add_rows(rgba: RGBA, count: int, line: Sequence[int] | None = None) -> tuple[RGBA, list[int]]:
+    """不重画地把精灵加高 ``count`` 行。
+
+    把人物切成 ``count`` 段等高的部分，每段里把加倍后最不显眼的一行（``doubling_cost``）加倍，所以人物均匀地
+    变高，一行宽的线仍是一行，给了 ``line``（描边色）时描边仍是一格粗。返回精灵和输入里被加倍的行号。
+    """
     cells = np.asarray(rgba, np.uint8)
     height = cells.shape[0]
     count = int(min(max(0, count), height))
@@ -1123,12 +1187,12 @@ def add_rows(rgba: np.ndarray, count: int, line: Sequence[int] | None = None) ->
     edges = np.linspace(0, height, count + 1)
     picks = []
     for k in range(count):
-        lo = int(round(edges[k]))
-        hi = max(lo + 1, int(round(edges[k + 1])))
+        lo = round(edges[k])
+        hi = max(lo + 1, round(edges[k + 1]))
         part = cost[lo:hi]
         cheapest = np.where(part <= part.min() + 1e-9)[0]
         picks.append(lo + int(cheapest[len(cheapest) // 2]))
-    rows = []
+    rows: list[RGBA] = []
     for row in range(height):
         if row in picks:
             rows.extend(_doubled(cells, row, line)[:2])
@@ -1137,26 +1201,26 @@ def add_rows(rgba: np.ndarray, count: int, line: Sequence[int] | None = None) ->
     return np.ascontiguousarray(np.stack(rows)), picks
 
 
-def add_columns(rgba: np.ndarray, count: int, line: Sequence[int] | None = None) -> tuple[np.ndarray, list[int]]:
-    """``add_rows`` for the other axis: the sprite made ``count`` columns wider."""
+def add_columns(rgba: RGBA, count: int, line: Sequence[int] | None = None) -> tuple[RGBA, list[int]]:
+    """另一个轴上的 ``add_rows``：把精灵加宽 ``count`` 列。"""
     wider, picks = add_rows(np.swapaxes(np.asarray(rgba, np.uint8), 0, 1), count, line)
     return np.ascontiguousarray(np.swapaxes(wider, 0, 1)), picks
 
 
-def feet_runs(rgba: np.ndarray) -> tuple[list[tuple[int, int]], int]:
-    """The runs of cells (first column, last column) that are a standing figure's feet, and the feet's row. A
-    weapon or a staff held to one side can reach the ground too. The feet's row is the lowest row that is at least
-    six cells wide; of the runs of cells in it and in the row above, a foot is a run that carries a column at
-    least LEG_SHARE of the sprite's height tall (a blade's tip is low) and is at least three cells wide and at
-    least 0.6 of the widest such run (a staff is thin; the far leg of a turned figure is a little narrower than
-    the near one). When no run is a foot by that rule, the widest run is taken."""
+def feet_runs(rgba: RGBA) -> tuple[list[tuple[int, int]], int]:
+    """站立人物的脚所在的连续格段（起始列，结束列），以及脚所在的行。
+
+    拿在一侧的武器或法杖也可能碰到地面。脚所在的行是至少六格宽的最低一行；在它和它上一行的格段里，脚是这样的
+    格段：有一列至少有精灵高度的 LEG_SHARE 那么高（刀尖很低），至少三格宽，并且至少是这类格段里最宽那段的
+    0.6（法杖很细；转过身的人物远侧的腿比近侧的略窄）。没有格段符合时取最宽的那段。
+    """
     opaque = rgba[..., 3] > 0
     wide = np.where(opaque.sum(axis=1) >= 6)[0]
     if not len(wide):
         x, y = feet_point(rgba)
         return [(int(x), int(x))], int(y)
     base = int(wide.max())
-    need = max(8, int(round(LEG_SHARE * opaque.shape[0])))
+    need = max(8, round(LEG_SHARE * opaque.shape[0]))
     band = opaque[max(0, base - 1):base + 1].any(axis=0)
 
     def tall(x: int) -> int:
@@ -1167,8 +1231,9 @@ def feet_runs(rgba: np.ndarray) -> tuple[list[tuple[int, int]], int]:
             y -= 1
         return count
 
-    runs, start = [], None
-    for x, on in enumerate(list(band) + [False]):
+    runs: list[tuple[int, int]] = []
+    start = None
+    for x, on in enumerate([*list(band), False]):
         if on and start is None:
             start = x
         elif not on and start is not None:
@@ -1182,16 +1247,17 @@ def feet_runs(rgba: np.ndarray) -> tuple[list[tuple[int, int]], int]:
     return feet, base
 
 
-def boots(rgba: np.ndarray) -> tuple[float, int]:
-    """The middle of a standing figure's feet (a column, possibly a half) and their lowest row: the point a figure
-    stands on, which a weapon held to one side does not move (see ``feet_runs``)."""
+def boots(rgba: RGBA) -> tuple[float, int]:
+    """站立人物双脚的中点（列号，可能是半格）和最低行：人物站的点，拿在一侧的武器不会挪动它（见 ``feet_runs``）。"""
     runs, base = feet_runs(rgba)
     return (runs[0][0] + runs[-1][1]) / 2.0, base
 
 
-def drop_key_near(rgba: np.ndarray, key: Any, times: float = NEAR_KEY, passes: int = 3) -> int:
-    """Edge cells that are still nearly the key colour go (in place), ring after ring: a cell on the silhouette's
-    edge can be more key than figure and yet not have counted as background. Returns how many went."""
+def drop_key_near(rgba: RGBA, key: Any, times: float = NEAR_KEY, passes: int = 3) -> int:
+    """一圈一圈去掉边上仍然接近底色的格子（原地修改）。
+
+    轮廓边上的格子可能底色多过人物，却没被算成背景。返回去掉了多少格。
+    """
     key = np.asarray(key, np.float32)
     dropped = 0
     for _ in range(passes):
@@ -1205,34 +1271,39 @@ def drop_key_near(rgba: np.ndarray, key: Any, times: float = NEAR_KEY, passes: i
     return dropped
 
 
-def key_lead(rgb: Any, key: Any) -> np.ndarray:
-    """How far a colour's key channels lead its other channels: min(the key's channels) - max(the others), the
-    measure of the package's residue gate (forge_matte.matte_qa). For a key of two channels (magenta) only where
-    those two are balanced: a crimson leads green by as much and is no spill."""
+def key_lead(rgb: Any, key: Any) -> NDArray[np.float32]:
+    """颜色里底色的那几个通道比其他通道高出多少：min(底色的通道) - max(其他通道)。
+
+    这是成品包残留检查（forge_matte.matte_qa）用的量。底色有两个通道时（品红）只在那两个通道平衡处算：
+    深红比绿色高出同样多，但它不是溢色。
+    """
     key = np.asarray(key, np.float32)[:3]
     high = key > 127.5
     colours = np.asarray(rgb, np.float32)[..., :3]
     if high.all() or not high.any():
         return np.zeros(colours.shape[:-1], dtype=np.float32)
-    lead = colours[..., high].min(axis=-1) - colours[..., ~high].max(axis=-1)
+    lead: NDArray[np.float32] = colours[..., high].min(axis=-1) - colours[..., ~high].max(axis=-1)
     if int(high.sum()) == 2:
         two = colours[..., high]
         lead = np.where(two.min(axis=-1) / np.maximum(two.max(axis=-1), 1.0) >= SPILL_BALANCE, lead, 0.0)
     return lead
 
 
-def drop_key_spill(rgba: np.ndarray, key: Any, passes: int = 3) -> dict:
-    """Edge cells that carry key colour by the package gate's measure (``key_lead`` above SPILL), in place. Each is
-    explained as a colour the figure has elsewhere plus a share of key (``unmix_edge``): a cell that is more key
-    than figure goes, the others take that colour. A look with a dark outline hides a tinted edge; a look
-    without one shows it, and one percent of such cells fails the package."""
+def drop_key_spill(rgba: RGBA, key: Any, passes: int = 3) -> dict[str, int]:
+    """处理按成品包检查的量（``key_lead`` 超过 SPILL）带着底色的边格（原地修改）。
+
+    每格解释成人物别处有的颜色加一部分底色（``unmix_edge``）：底色多过人物的去掉，其余取那种颜色。有深色描边
+    的画风能遮住染色的边，没有描边的会露出来，这样的格子有百分之一成品包就不合格。返回
+    ``{"removed", "recoloured"}``。
+    """
     removed = recoloured = 0
     for _ in range(passes):
         opaque = rgba[..., 3] > 0
         spill = opaque & edge_mask(opaque) & (key_lead(rgba, key) > SPILL)
         if not spill.any():
             break
-        palette = np.unique(rgba[opaque & ~spill][:, :3], axis=0) if (opaque & ~spill).any() else np.zeros((0, 3), np.uint8)
+        palette = (np.unique(rgba[opaque & ~spill][:, :3], axis=0) if (opaque & ~spill).any()
+                   else np.zeros((0, 3), np.uint8))
         clean = palette[key_lead(palette, key) <= SPILL] if len(palette) else palette
         cells = np.argwhere(spill)
         if not len(clean):
@@ -1248,13 +1319,15 @@ def drop_key_spill(rgba: np.ndarray, key: Any, passes: int = 3) -> dict:
     return {"removed": removed, "recoloured": recoloured}
 
 
-def drop_key_holes(rgba: np.ndarray, key: Any, times: float = NEAR_KEY, most: int = 3) -> int:
-    """Cells inside the figure that are still nearly the key colour go (in place): a gap in the figure a cell or two
-    wide (the inside of a ring, the space between a crystal and its setting) is read as key mixed with its
-    neighbours and is no edge cell. Only groups of at most ``most`` such cells go: a larger patch near the key
-    colour is the figure's own colour, and the key was badly chosen. Returns how many went."""
+def drop_key_holes(rgba: RGBA, key: Any, times: float = NEAR_KEY, most: int = 3) -> int:
+    """去掉人物内部仍然接近底色的格子（原地修改）。
+
+    人物里一两格宽的空隙（环的内圈、宝石和镶座之间）读出来是底色混上邻居，它不是边格。只去掉至多 ``most``
+    格的小组：更大片接近底色的是人物自己的颜色，那是底色选得不好。返回去掉了多少格。
+    """
     key = np.asarray(key, np.float32)
-    near = (rgba[..., 3] > 0) & (np.sqrt(((rgba[..., :3].astype(np.float32) - key) ** 2).sum(axis=2)) < times * KEY_DISTANCE)
+    near = (rgba[..., 3] > 0) & (np.sqrt(((rgba[..., :3].astype(np.float32) - key) ** 2).sum(axis=2))
+                                 < times * KEY_DISTANCE)
     dropped = 0
     for group in components(near):
         if len(group) <= most:
@@ -1264,13 +1337,13 @@ def drop_key_holes(rgba: np.ndarray, key: Any, times: float = NEAR_KEY, most: in
     return dropped
 
 
-def ink_key_mixed(rgba: np.ndarray, key: Any, line: Sequence[int], most: int = 3) -> int:
-    """Cells anywhere in the figure that are the outline's colour blended with an eighth to three quarters of key
-    take the outline's colour (in place): a narrow gap between two parts (hair and a staff beside it) is painted
-    as such a blend and is no edge cell. Left in, one such cell is a colour of the sprite's palette, and every
-    edge cell of a video frame that compression tints with key is then read as that colour. Only groups of at
-    most ``most`` such cells: a larger patch on that line of colours (a purple cloak on a magenta ground) is the
-    figure's own colour. Returns how many were inked."""
+def ink_key_mixed(rgba: RGBA, key: Any, line: Sequence[int], most: int = 3) -> int:
+    """人物里任何地方是描边色混了八分之一到四分之三底色的格子，改成描边色（原地修改）。
+
+    两部分之间的窄缝（头发和旁边的法杖）会画成这样的混合，它不是边格。留着的话，这一格就成了精灵调色板里的
+    一种颜色，视频帧里每个被压缩染上底色的边格都会读成它。只处理至多 ``most`` 格的小组：这条颜色线上更大的
+    一片（品红底上的紫色斗篷）是人物自己的颜色。返回改了多少格。
+    """
     key = np.asarray(key, np.float64)
     ink = np.asarray(line, np.float64)[:3]
     span = key - ink
@@ -1290,14 +1363,14 @@ def ink_key_mixed(rgba: np.ndarray, key: Any, line: Sequence[int], most: int = 3
     return inked
 
 
-def _sides(opaque: np.ndarray) -> np.ndarray:
-    """How many of a cell's four neighbours are opaque."""
+def _sides(opaque: Mask) -> NDArray[np.int32]:
+    """每格的四个邻居里有几个不透明。"""
     p = np.pad(opaque, 1, constant_values=False)
     return p[:-2, 1:-1].astype(np.int32) + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:]
 
 
-def _beside(mask: np.ndarray) -> np.ndarray:
-    """The cells that have a cell of ``mask`` as one of their four neighbours."""
+def _beside(mask: Mask) -> Mask:
+    """四邻里有 ``mask`` 格子的格子。"""
     out = np.zeros_like(mask)
     out[1:, :] |= mask[:-1, :]
     out[:-1, :] |= mask[1:, :]
@@ -1306,15 +1379,19 @@ def _beside(mask: np.ndarray) -> np.ndarray:
     return out
 
 
-def rule_outline(rgba: np.ndarray, line: Sequence[int] | None = None, only: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
-    """A sprite's outline made one closed line by rule. A dark cell that hangs on the figure by one side or none
-    is a speck and goes; where a lit cell lies bare on the edge, the line is drawn OUTSIDE it (the figure loses
-    nothing); every dark cell on the edge takes the one line colour (``line``, else the sprite's most common edge
-    colour). ``only`` (a mask of the sprite's cells) limits the rule to those cells and what grows from them: the
-    rest of the sprite is left exactly as it is. Returns the new sprite, cropped to the figure, and {"line",
-    "specks", "bareCells", "lineCellsAdded", "closed", "offset": where the input's cell (0, 0) lies in the result}."""
+def rule_outline(rgba: RGBA, line: Sequence[int] | None = None,
+                 only: NDArray[Any] | None = None) -> tuple[RGBA, dict[str, Any]]:
+    """按规则把精灵的描边做成一条闭合的线。
+
+    只靠一边或者不靠任何边挂在人物上的深色格子是碎点，去掉；亮的格子裸露在边上时，在它外面画线（人物什么都
+    不丢）；边上的每个深色格子都取同一种描边色（``line``，不给时取精灵边上最常见的颜色）。``only``（精灵格子的
+    掩码）把规则限制在这些格子和由它们长出来的格子上，精灵的其余部分完全不动。返回裁到人物的新精灵和
+    ``{"line", "specks", "bareCells", "lineCellsAdded", "closed", "offset": 输入的 (0, 0) 格在结果里的位置}``。
+    精灵是空的时抛 ValueError。
+    """
     out = np.pad(np.asarray(rgba, np.uint8), ((1, 1), (1, 1), (0, 0)))
-    where = np.ones(out.shape[:2], dtype=bool) if only is None else np.pad(np.asarray(only, bool), 1, constant_values=False)
+    where = (np.ones(out.shape[:2], dtype=bool) if only is None
+             else np.pad(np.asarray(only, bool), 1, constant_values=False))
     colour = line if line is not None else outline_colour(rgba)
     if colour is None:
         raise ValueError("the sprite is empty")
@@ -1343,12 +1420,14 @@ def rule_outline(rgba: np.ndarray, line: Sequence[int] | None = None, only: np.n
         raise ValueError("the sprite is empty")
     x0, y0 = int(xs.min()), int(ys.min())
     sprite = np.ascontiguousarray(out[y0:int(ys.max()) + 1, x0:int(xs.max()) + 1])
-    return sprite, {"line": [int(round(float(v))) for v in line_rgb], "specks": specks, "bareCells": int(bare.sum()),
-                    "lineCellsAdded": int(grow.sum()), "closed": bool(closed), "offset": [1 - x0, 1 - y0]}
+    return sprite, {"line": [round(float(v)) for v in line_rgb], "specks": specks,
+                    "bareCells": int(bare.sum()), "lineCellsAdded": int(grow.sum()), "closed": bool(closed),
+                    "offset": [1 - x0, 1 - y0]}
 
 
-def _middles(rgb: np.ndarray, cell: float, ox: float, oy: float, cols: int, rows: int) -> np.ndarray:
-    """The colour at the middle of every cell of a lattice (the mean of nine points there): fast, for a search."""
+def _middles(rgb: NDArray[np.float32], cell: float, ox: float, oy: float, cols: int,
+             rows: int) -> NDArray[np.float32]:
+    """格子每格中间的颜色（那里九个点的平均）：快，供搜索用。"""
     xs = np.clip((ox + (np.arange(cols) + 0.5) * cell).astype(np.int64), 2, rgb.shape[1] - 3)
     ys = np.clip((oy + (np.arange(rows) + 0.5) * cell).astype(np.int64), 2, rgb.shape[0] - 3)
     out = np.zeros((rows, cols, 3), dtype=np.float32)
@@ -1358,17 +1437,26 @@ def _middles(rgb: np.ndarray, cell: float, ox: float, oy: float, cols: int, rows
     return out / 9.0
 
 
-def fit_lattice(rgb: np.ndarray, ruler: np.ndarray, cell: float, at: Sequence[int] = (0, 0), *, spread: float = 1.0,
-                reach: float = 36.0) -> dict:
-    """Where a known 1x sprite (``ruler``) lies in a picture that shows it enlarged. The picture is expected to
-    have cells of about ``cell`` px, with the ruler's cell (0, 0) at cell ``at`` of a lattice that starts at the
-    picture's corner (the picture an image model returns for "reproduce the attached image" is such a picture,
-    a little moved and a little resized). First the place is searched (within ``reach`` px) at which most of the
-    ruler's cells come out equal at their middles. Then the cell size (within ``spread`` px) and the place are
-    searched again by a strict count: a cell is equal when every one of nine points spread over its inner half is
-    equal, so a lattice that drifts across the sprite loses cells. A cell is flat, so several sizes and places
-    are as good as the best one: the middle of each such stretch is taken, which is where the cells really lie.
-    Returns {"cell", "offset": [x, y] (px of the lattice's corner), "equal", "cells", "share"} by the strict count."""
+def _stretch_middle(value: Callable[[int], int], count: int, slack: int, half: float) -> float:
+    """0 附近、``value`` 保持在 ``count - slack`` 以上的那段整像素的中点，两边各至多走到 ``half``。"""
+    lo = hi = 0
+    while lo > -half and value(lo - 1) >= count - slack:
+        lo -= 1
+    while hi < half and value(hi + 1) >= count - slack:
+        hi += 1
+    return (lo + hi) / 2.0
+
+
+def fit_lattice(rgb: NDArray[Any], ruler: RGBA, cell: float, at: Sequence[int] = (0, 0), *, spread: float = 1.0,
+                reach: float = 36.0) -> dict[str, Any]:
+    """一个已知的 1 倍精灵（``ruler``）在一张把它放大了的图里的位置。
+
+    图的格子预计约 ``cell`` 像素，标尺的 (0, 0) 格在从图左上角起的格子的第 ``at`` 格（图片模型对"照原样画出
+    附图"给的图就是这样，略有挪动和缩放）。先在 ``reach`` 像素以内找标尺格子中点相同最多的位置；再按严格计数
+    在 ``spread`` 像素以内重新找格宽和位置：一格的内半部分里散开的九个点全都相同才算相同，所以横穿精灵漂移
+    的格子会丢格。一格是平的，好几个格宽和位置和最好的一样好：取每段这样的区间的中点，那才是格子真正所在。
+    返回按严格计数的 ``{"cell", "offset": [x, y]（格子左上角的像素位置）, "equal", "cells", "share"}``。
+    """
     a = np.asarray(rgb, np.float32)[..., :3]
     ruler = np.asarray(ruler, np.uint8)
     rows, cols = ruler.shape[:2]
@@ -1402,7 +1490,7 @@ def fit_lattice(rgb: np.ndarray, ruler: np.ndarray, cell: float, at: Sequence[in
     _, c0, x0, y0 = best
     mid_x, mid_y = at[0] + cols / 2.0, at[1] + rows / 2.0          # the ruler's middle in cells: it stays put when the
     px, py = x0 + mid_x * c0, y0 + mid_y * c0                      # cell size changes
-    slack = max(1, int(round(0.005 * total)))
+    slack = max(1, round(0.005 * total))
     sizes = [float(c) for c in np.arange(cell - spread, cell + spread + 1e-6, 0.05)]
     found = []
     for c in sizes:
@@ -1419,28 +1507,18 @@ def fit_lattice(rgb: np.ndarray, ruler: np.ndarray, cell: float, at: Sequence[in
     near = min(range(len(sizes)), key=lambda i: abs(sizes[i] - c1))
     x1, y1 = px + found[near][2] - mid_x * c1, py + found[near][3] - mid_y * c1
     count = strict(c1, x1, y1)
-
-    def middle(value) -> float:
-        """The middle of the stretch of whole px around 0 at which ``value`` stays within ``slack`` of the count."""
-        lo = hi = 0
-        while lo > -cell and value(lo - 1) >= count - slack:
-            lo -= 1
-        while hi < cell and value(hi + 1) >= count - slack:
-            hi += 1
-        return (lo + hi) / 2.0
-
-    x1 += middle(lambda d: strict(c1, x1 + d, y1))
-    y1 += middle(lambda d: strict(c1, x1, y1 + d))
+    x1 += _stretch_middle(lambda d: strict(c1, x1 + d, y1), count, slack, cell)
+    y1 += _stretch_middle(lambda d: strict(c1, x1, y1 + d), count, slack, cell)
     count = strict(c1, x1, y1)
     return {"cell": round(c1, 3), "offset": [round(x1, 2), round(y1, 2)], "equal": int(count), "cells": total,
             "share": round(count / float(max(1, total)), 4)}
 
 
-def _flat_cells(a: np.ndarray, cell: float, ox: float, oy: float, cols: int, rows: int, points: int = 5,
-                inner: float = 0.25) -> np.ndarray:
-    """Which cells of a lattice are flat: the colours at 25 points spread over a cell's inner half lie within
-    FLAT_RANGE of each other (the range of every channel, summed)."""
-    low = high = None
+def _flat_cells(a: NDArray[np.float32], cell: float, ox: float, oy: float, cols: int, rows: int, points: int = 5,
+                inner: float = 0.25) -> Mask:
+    """格子里哪些格是平的：一格内半部分里散开的 25 个点的颜色彼此在 FLAT_RANGE 以内（各通道的极差之和）。"""
+    low: NDArray[np.float32] | None = None
+    high: NDArray[np.float32] | None = None
     for fy in np.linspace(inner, 1.0 - inner, points):
         ys = np.clip(oy + (np.arange(rows) + fy) * cell, 0, a.shape[0] - 1).astype(np.int64)
         for fx in np.linspace(inner, 1.0 - inner, points):
@@ -1448,15 +1526,19 @@ def _flat_cells(a: np.ndarray, cell: float, ox: float, oy: float, cols: int, row
             got = a[np.ix_(ys, xs)]
             low = got if low is None else np.minimum(low, got)
             high = got if high is None else np.maximum(high, got)
-    return (high - low).sum(axis=2) < FLAT_RANGE
+    assert low is not None and high is not None          # points >= 1: at least one sample
+    flat: Mask = (high - low).sum(axis=2) < FLAT_RANGE
+    return flat
 
 
-def lattice_phase(rgb: np.ndarray, cell: float, offset: Sequence[float], box: Sequence[int]) -> dict:
-    """The shift of a lattice (whole px, within half a cell each way) at which the cells of ``box`` (first column,
-    first row, end column, end row, in cells of the lattice at ``offset``) are flattest. A second figure that an
-    image model draws beside the first has cells of the same size, but its cells need not lie on the first
-    figure's lattice: half a cell off, every cell read there would be a mix of two. Of shifts that are as good the
-    middle one is taken. Returns {"shift": [dx, dy], "flat", "flatUnshifted", "cells"}."""
+def lattice_phase(rgb: NDArray[Any], cell: float, offset: Sequence[float], box: Sequence[int]) -> dict[str, Any]:
+    """格子挪多少（整像素，每个方向半格以内），``box`` 里的格子最平。
+
+    ``box`` 是（起始列、起始行、结束列、结束行，单位是左上角在 ``offset`` 的格子的格）。图片模型在第一个人物
+    旁边画的第二个人物格子大小一样，但不一定落在第一个人物的格子上：差半格时，读出来的每格都是两格的混合。
+    一样好的偏移里取中间那个。返回 ``{"shift": [dx, dy], "flat", "flatUnshifted", "cells"}``。``box`` 里一格都
+    没有时抛 ValueError。
+    """
     a = np.asarray(rgb, np.float32)[..., :3]
     col0, row0, col1, row1 = (int(v) for v in box)
     cols, rows = col1 - col0, row1 - row0
@@ -1467,44 +1549,38 @@ def lattice_phase(rgb: np.ndarray, cell: float, offset: Sequence[float], box: Se
         return int(_flat_cells(a, cell, offset[0] + dx + col0 * cell, offset[1] + dy + row0 * cell, cols, rows).sum())
 
     half = int(cell // 2)
-    score, _, dx, dy = max((flat(x, y), -abs(x) - abs(y), x, y) for y in range(-half, half + 1) for x in range(-half, half + 1))
-    slack = max(1, int(round(0.005 * score)))
-
-    def middle(value) -> float:
-        lo = hi = 0
-        while lo > -half and value(lo - 1) >= score - slack:
-            lo -= 1
-        while hi < half and value(hi + 1) >= score - slack:
-            hi += 1
-        return (lo + hi) / 2.0
-
-    dx = dx + middle(lambda d: flat(dx + d, dy))
-    dy = dy + middle(lambda d: flat(dx, dy + d))
+    score, _, best_x, best_y = max((flat(x, y), -abs(x) - abs(y), x, y)
+                                   for y in range(-half, half + 1) for x in range(-half, half + 1))
+    slack = max(1, round(0.005 * score))
+    dx = best_x + _stretch_middle(lambda d: flat(best_x + d, best_y), score, slack, half)
+    dy = best_y + _stretch_middle(lambda d: flat(dx, best_y + d), score, slack, half)
     return {"shift": [float(dx), float(dy)], "flat": flat(dx, dy), "flatUnshifted": flat(0, 0), "cells": cols * rows}
 
 
-def read_lattice(rgb: np.ndarray, cell: float, offset: Sequence[float], cols: int, rows: int, inner: float = 0.2) -> np.ndarray:
-    """Every cell of a lattice as one colour: the median of its inner part (float32, rows x cols x 3). A cell that
-    lies outside the picture is black."""
+def read_lattice(rgb: NDArray[Any], cell: float, offset: Sequence[float], cols: int, rows: int,
+                 inner: float = 0.2) -> NDArray[np.float32]:
+    """把格子的每格读成一种颜色：内部的中位数（float32，rows x cols x 3）。落在图外的格子是黑色。"""
     a = np.asarray(rgb, np.float32)[..., :3]
     out = np.zeros((rows, cols, 3), dtype=np.float32)
     m = inner * cell
     for j in range(rows):
-        y0, y1 = int(round(offset[1] + j * cell + m)), int(round(offset[1] + (j + 1) * cell - m))
+        y0, y1 = round(offset[1] + j * cell + m), round(offset[1] + (j + 1) * cell - m)
         if y1 <= 0 or y0 >= a.shape[0]:
             continue
         for i in range(cols):
-            x0, x1 = int(round(offset[0] + i * cell + m)), int(round(offset[0] + (i + 1) * cell - m))
+            x0, x1 = round(offset[0] + i * cell + m), round(offset[0] + (i + 1) * cell - m)
             part = a[max(0, y0):max(1, y1), max(0, x0):max(1, x1)]
             if part.size:
                 out[j, i] = np.median(part.reshape(-1, 3), axis=0)
     return out
 
 
-def to_palette(colours: Any, palette: Any, near: float = 0.05, extra: int = 8) -> tuple[np.ndarray, int]:
-    """Colours taken to a sprite's palette where one of its colours is near (OKLab distance under ``near``); the
-    others are new colours of their own, brought down to at most ``extra`` (with ``extra`` 0 they too take the
-    palette's nearest colour: no new colour). Returns the colours and how many new ones there are."""
+def to_palette(colours: Any, palette: Any, near: float = 0.05, extra: int = 8) -> tuple[RGBA, int]:
+    """把颜色换成精灵调色板里的颜色：离调色板某色的 OKLab 距离小于 ``near`` 的换成那个颜色。
+
+    其余的是新颜色，减到至多 ``extra`` 种（``extra`` 为 0 时它们也取调色板最近的颜色：不加新颜色）。
+    返回颜色和新颜色的种数。
+    """
     colours = np.asarray(colours, np.uint8).reshape(-1, 3)
     palette = np.asarray(palette, np.uint8).reshape(-1, 3)
     if not len(colours):
@@ -1522,5 +1598,5 @@ def to_palette(colours: Any, palette: Any, near: float = 0.05, extra: int = 8) -
             out[~close] = palette[index[~close]]
         else:
             out[~close] = fewer_colours(colours[~close], extra)
-            new = int(len(np.unique(out[~close], axis=0)))
+            new = len(np.unique(out[~close], axis=0))
     return out, new
