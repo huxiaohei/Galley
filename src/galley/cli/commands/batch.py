@@ -1,4 +1,4 @@
-"""galley batch：清单 → 候选 → 质检 → 挑选 → 定稿。"""
+"""galley batch：清单 → 候选 → 质检 → 挑选 → 定稿。清单写 kind: anim 时是动画的批量（batch/anim_graph.py）。"""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -17,9 +17,16 @@ if TYPE_CHECKING:
 
 
 # ---------------------------------------------------------------- batch
-def _batch_graph() -> ModuleType:
-    from galley.batch import image_graph as graph  # 延迟导入：langgraph 只在批量命令里用到
-    return graph
+def _batch_graph(*, manifest: Path | None = None, batch_dir: Path | None = None) -> ModuleType:
+    """出图的批量还是动画的批量：清单或批次目录里写了 kind: anim 的是动画。"""
+    from galley.batch import (
+        anim_graph,  # 延迟导入：langgraph 只在批量命令里用到
+        image_graph,
+    )
+    if (manifest is not None and anim_graph.is_anim_manifest(manifest)) or (
+            batch_dir is not None and anim_graph.is_anim_batch(batch_dir)):
+        return anim_graph
+    return image_graph
 
 
 _STAGE_TEXT = {"awaiting_selection": "等待挑选", "awaiting_budget": "预算超限，已暂停",
@@ -67,14 +74,14 @@ def batch_start(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """开始一个批次：逐项生成候选并自动质检/重跑，然后暂停等待挑选。"""
-    _batch_call(as_json, None, lambda: _batch_graph().start_batch(manifest, out))
+    _batch_call(as_json, None, lambda: _batch_graph(manifest=manifest).start_batch(manifest, out))
 
 
 @batch_app.command("status")
 def batch_status(batch_dir: Path = typer.Argument(..., help="批次目录"),
                  as_json: bool = typer.Option(False, "--json")) -> None:
     """查看批次阶段、各项状态、候选编号与费用。"""
-    _batch_call(as_json, batch_dir, lambda: _batch_graph().get_status(batch_dir))
+    _batch_call(as_json, batch_dir, lambda: _batch_graph(batch_dir=batch_dir).get_status(batch_dir))
 
 
 def _parse_item_picks(specs: list[str]) -> dict[str, list[int]]:
@@ -104,7 +111,7 @@ def batch_select(
         pick = _parse_item_picks(items)
         if pick:
             value["pick"] = pick
-        result: BatchStatus = _batch_graph().resume_batch(batch_dir, value)
+        result: BatchStatus = _batch_graph(batch_dir=batch_dir).resume_batch(batch_dir, value)
         return result
 
     _batch_call(as_json, batch_dir, run)
@@ -118,7 +125,7 @@ def batch_rerun(
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """把指定项重置为待生成（尝试次数清零）后继续运行；旧图移到 archive/。"""
-    _batch_call(as_json, batch_dir, lambda: _batch_graph().rerun_batch(batch_dir, item_ids, brief))
+    _batch_call(as_json, batch_dir, lambda: _batch_graph(batch_dir=batch_dir).rerun_batch(batch_dir, item_ids, brief))
 
 
 @batch_app.command("resume")
@@ -129,6 +136,6 @@ def batch_resume(
 ) -> None:
     """从断点继续（进程被杀后），或在预算暂停时用 --budget 提高预算后继续。"""
     value = {"budget": budget} if budget is not None else None
-    _batch_call(as_json, batch_dir, lambda: _batch_graph().resume_batch(batch_dir, value))
+    _batch_call(as_json, batch_dir, lambda: _batch_graph(batch_dir=batch_dir).resume_batch(batch_dir, value))
 
 

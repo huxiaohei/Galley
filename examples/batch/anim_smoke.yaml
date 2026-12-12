@@ -1,0 +1,16 @@
+# 动画的批量：一个角色的几个动作一次做完。写了 kind: anim，galley batch 就按动画来跑。
+#   galley batch start examples/batch/anim_smoke.yaml
+#   galley batch status <批次目录>
+#   galley batch select <批次目录> --item idle=1 --item attack=2   # 每个动作接受一段视频，然后导出
+kind: anim
+batch_id: guanhai_set
+briefs: ../anim/briefs.yaml              # 动作清单（角色、定稿图、每个动作的描述）
+items: [idle, attack]                     # 只做这几个；不写就做清单里的全部动作
+style_card: ../image/style_cards/sanguo_chibi.yaml
+takes: 1                                  # 每轮拍几段（wan2.7-i2v 一段 6 秒约 0.85 美元）
+max_retakes: 2                            # 初检没过时最多再拍几轮（每轮按没过的项加修正语句）
+retake_on_qc: false                       # 看图质检挑出的问题是否也自动重拍；准确率没验证够，默认只列出来给人看
+qc: true                                  # 看图质检（每个动作约 1 美分）
+formats: [png, webm]
+godot: true                               # 接受后把所有动作合成一份 Godot SpriteFrames
+budget: 5                                 # 美元；超过后暂停，galley batch resume --budget 提高
