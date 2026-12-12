@@ -71,3 +71,31 @@ class SoundProvider(Protocol):
     name: str
 
     def sound(self, req: SoundRequest, *, model: str) -> SoundResult: ...
+
+
+class VideoRequest(BaseModel):
+    """图生视频：首帧（必有）、尾帧（可选，要求视频结尾回到这张图）、提示词、时长。"""
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    prompt: str
+    first_frame: Image.Image
+    last_frame: Image.Image | None = None
+    duration: float  # 秒，按它计价
+    resolution: str = "720p"
+    seed: int | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class VideoResult(BaseModel):
+    data: bytes
+    format: str = "mp4"
+    seconds: float
+    last_frame_used: bool  # 请求里带了尾帧；模型不支持尾帧时为 False，交给初检的"结束姿势"兜底
+    cost: float | None = None  # 上游报的实际费用（有就记账用它，没有按单价估）
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class VideoProvider(Protocol):
+    """图生视频的厂商。视频接口多是"提交任务 → 轮询 → 下载"，和出图的同步接口分开。"""
+    name: str
+
+    def image_to_video(self, req: VideoRequest, *, model: str) -> VideoResult: ...

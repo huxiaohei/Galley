@@ -50,7 +50,7 @@ def chat_cost(settings: Settings, profile: str, calls: int = 1) -> float:
 
 
 def sound_cost(settings: Settings, profile: str, seconds: float) -> float:
-    return max((p.sound_cost(seconds) for p in _price(settings, profile)), default=0.0)
+    return max((p.seconds_cost(seconds) for p in _price(settings, profile)), default=0.0)
 
 
 def _fix_job(node: dict[str, Any]) -> dict[str, Any] | None:

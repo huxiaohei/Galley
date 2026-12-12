@@ -21,6 +21,10 @@ providers:
     # 写进音效的 .json 和定稿给出的 CREDITS 那一行。2026-12-10 查到的情况：aihubmix 的条款说输出的权利
     # 以上游厂商的条款为准；ElevenLabs 的条款只说"套餐允许商用时才能商用"，没有提经第三方转发的情形。
     # 所以这里如实写"未核实"，核实后再改。
+    # 图生视频的模型（动画用）：走中转站的统一视频接口（POST https://aihubmix.com/ai/v1/videos，提交任务 → 轮询 → 下载），
+    # 同一个地址、同一把密钥。中转站的 /v1/models 列表不全，视频模型要到官网的模型页查；这里声明了就放行。支持通配符。
+    # 2026-12-12 实测 wan2.7-i2v 可用（首帧、尾帧都认 data: URL）；其余是官网列出、没有实测的。
+    video_models: ["wan2.7-i2v", "veo-3.1-*", "doubao-seedance-*"]
     license:
       name: 经 aihubmix 中转调用 ElevenLabs 音效模型，商用授权未核实
       url: https://aihubmix.com/legal/terms
@@ -69,6 +73,10 @@ profiles:
   # prompt_influence 0–1：越大越贴提示词，越小越放开。
   sound:
     - {provider: aihubmix, model: eleven_text_to_sound_v3, params: {output_format: mp3_44100_128, prompt_influence: 0.6}}
+  # 图生视频（动画）。各模型认的参数不一样：wan2.7-i2v 时长 2–15 秒、resolution 720p/1080p，支持尾帧；
+  # veo-3.1 时长只能 4/6/8 秒、用 aspect_ratio 不用 resolution（写 resolution: null 去掉）。
+  video:
+    - {provider: aihubmix, model: wan2.7-i2v, params: {resolution: 720p}}
 
 # 估算价格（美元），键为 "provider:model"。只是按配置估算，请以服务商账单为准。
 # 若上游响应带 usage，token 数也会记入账本（配置了 per_1k_* 才会计入费用）。
@@ -91,6 +99,10 @@ pricing:
   "aihubmix:eleven_text_to_sound_v3":
     per_second: 0.0022
     second_step: 1
+  # 视频按秒计价。2026-12-12 实测 wan2.7-i2v 720p 一段 5 秒，接口报的费用是 0.705 美元（约 0.141/秒）。
+  # 接口完成时会报实际费用（usage.cost），账本优先记它；这里的单价只用来事先估算。
+  "aihubmix:wan2.7-i2v":
+    per_second: 0.141
   # 直连 ElevenLabs 时：约 0.12 美元/分钟，不取整
   # "elevenlabs:eleven_text_to_sound_v3":
   #   per_second: 0.002

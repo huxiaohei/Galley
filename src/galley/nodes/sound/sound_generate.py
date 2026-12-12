@@ -26,7 +26,7 @@ from galley.sound.candidates import requested_seconds
 
 def sound_model_input() -> tuple[list[str], dict[str, Any]]:
     s = settings_or_none()
-    choices = model_choices(s, sound=True) if s else []
+    choices = model_choices(s, kind="sound") if s else []
     if "sound" not in choices:
         choices.insert(0, "sound")
     return (choices, {"default": "sound", "tooltip": (
@@ -84,7 +84,7 @@ class GalleySoundGenerate:
         out.update(kind="sound", prompt=prompt, tag=tag, provider=target.provider, model=target.model, via=via,
                    params={**target.params, "duration_seconds": seconds}, duration=round(float(duration), 3),
                    requested_s=seconds, billed_s=pricing.billed_seconds(seconds) if pricing else None,
-                   cost=round(pricing.sound_cost(seconds), 6) if pricing else None,
+                   cost=round(pricing.seconds_cost(seconds), 6) if pricing else None,
                    generated_at=datetime.now(UTC).isoformat(),
                    license=provider_cfg.license if provider_cfg else None)
         out.pop("negative", None)

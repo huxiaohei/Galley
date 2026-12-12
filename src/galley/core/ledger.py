@@ -17,7 +17,7 @@ class LedgerEntry(BaseModel):
     tag: str
     provider: str
     model: str
-    kind: Literal["chat", "generate", "edit", "sound"]
+    kind: Literal["chat", "generate", "edit", "sound", "video"]
     images: int = 0
     seconds: float = 0
     input_tokens: int = 0
@@ -45,7 +45,7 @@ class Ledger:
             images * p.per_image
             + input_tokens / 1000 * p.per_1k_input_tokens
             + output_tokens / 1000 * p.per_1k_output_tokens
-            + p.sound_cost(seconds)
+            + p.seconds_cost(seconds)
         )
 
     def record(
@@ -54,15 +54,20 @@ class Ledger:
         tag: str,
         provider: str,
         model: str,
-        kind: Literal["chat", "generate", "edit", "sound"],
+        kind: Literal["chat", "generate", "edit", "sound", "video"],
         images: int = 0,
         seconds: float = 0.0,
         input_tokens: int = 0,
         output_tokens: int = 0,
         ok: bool,
         error: str | None = None,
+        cost: float | None = None,
     ) -> LedgerEntry:
-        cost = self._cost(provider, model, images, input_tokens, output_tokens, seconds) if ok else 0.0
+        """cost 是上游自己报的实际费用（中转站的视频接口会给）；有它时不按单价估。"""
+        if not ok:
+            cost = 0.0
+        elif cost is None:
+            cost = self._cost(provider, model, images, input_tokens, output_tokens, seconds)
         entry = LedgerEntry(
             ts=datetime.now(UTC), tag=tag, provider=provider, model=model,
             kind=kind, images=images, seconds=seconds, input_tokens=input_tokens,

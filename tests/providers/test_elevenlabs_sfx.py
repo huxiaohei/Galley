@@ -75,7 +75,7 @@ def test_registry_and_choices(tmp_path: pathlib.Path, monkeypatch: pytest.Monkey
     with pytest.raises(InputError):
         get_provider(s, "el")
     assert model_choices(s) == ["text", "oa:t"]
-    assert model_choices(s, sound=True) == ["sound", "el:s"]
+    assert model_choices(s, kind="sound") == ["sound", "el:s"]
 
 
 def _relay(tmp_path: pathlib.Path) -> Settings:
@@ -99,7 +99,7 @@ def test_relay_shares_address_and_key(tmp_path: pathlib.Path, monkeypatch: pytes
     # 中转站认哪个头没有文档：两个都带
     assert headers["xi-api-key"] == "k" and headers["Authorization"] == "Bearer k"
     assert model_choices(s) == ["text", "hub:t", "hub:extra"]
-    assert model_choices(s, sound=True) == ["sound", "hub:eleven_text_to_sound_v3", "hub:eleven_text_to_sound_v2"]
+    assert model_choices(s, kind="sound") == ["sound", "hub:eleven_text_to_sound_v3", "hub:eleven_text_to_sound_v2"]
 
 
 def test_direct_sends_only_xi_api_key(prov: ElevenLabsSFXProvider, mocked: rsps.RequestsMock) -> None:

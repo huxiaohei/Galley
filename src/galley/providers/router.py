@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Literal
 
-from galley.core.config import Settings, Target, is_sound_model
+from galley.core.config import Settings, Target, is_sound_model, is_video_model
 from galley.core.errors import GalleyError, InputError, UpstreamError
 from galley.core.ledger import Ledger
 from galley.providers.base import (
@@ -16,18 +16,23 @@ from galley.providers.base import (
     SoundProvider,
     SoundRequest,
     SoundResult,
+    VideoProvider,
+    VideoRequest,
+    VideoResult,
 )
-from galley.providers.registry import get_provider, get_sound_provider
+from galley.providers.registry import get_provider, get_sound_provider, get_video_provider
 
 
 class Router:
     def __init__(self, settings: Settings, ledger: Ledger,
                  provider_factory: Callable[[Settings, str], Provider] = get_provider,
-                 sound_factory: Callable[[Settings, str], SoundProvider] = get_sound_provider) -> None:
+                 sound_factory: Callable[[Settings, str], SoundProvider] = get_sound_provider,
+                 video_factory: Callable[[Settings, str], VideoProvider] = get_video_provider) -> None:
         self.settings = settings
         self.ledger = ledger
         self._factory = provider_factory
         self._sound_factory = sound_factory
+        self._video_factory = video_factory
 
     @classmethod
     def from_settings(cls, s: Settings) -> Router:
@@ -50,7 +55,7 @@ class Router:
         return targets
 
     # ---- 通用执行 ----
-    def _run(self, profile: str, kind: Literal["chat", "generate", "edit", "sound"], tag: str,
+    def _run(self, profile: str, kind: Literal["chat", "generate", "edit", "sound", "video"], tag: str,
              call: Callable[[Any, Target], Any],
              tally: Callable[[Any], dict[str, Any]]) -> tuple[Any, Target]:
         attempts: list[dict[str, Any]] = []
@@ -58,7 +63,8 @@ class Router:
         for target in self.resolve(profile):
             label = f"{target.provider}:{target.model}"
             try:
-                factory = self._sound_factory if kind == "sound" else self._factory
+                factory: Callable[[Settings, str], Any] = {
+                    "sound": self._sound_factory, "video": self._video_factory}.get(kind, self._factory)
                 result = call(factory(self.settings, target.provider), target)
             except GalleyError as e:
                 self.ledger.record(tag=tag, provider=target.provider, model=target.model,
@@ -127,3 +133,14 @@ class Router:
             return p.sound(merged, model=t.model)
 
         return self._run(profile, "sound", tag, call, lambda r: {"seconds": r.seconds})
+
+    def video(self, profile: str, req: VideoRequest, *, tag: str) -> tuple[VideoResult, Target]:
+        def call(p: VideoProvider, t: Target) -> VideoResult:
+            if t.provider in self.settings.providers and not is_video_model(self.settings, t.provider, t.model):
+                raise InputError("not_video_model", (
+                    f"{t.provider}:{t.model} 不是图生视频的模型：请把它写进 providers.{t.provider}.video_models，"
+                    "或换一个视频模型"))
+            merged = req.model_copy(update={"params": {**t.params, **req.params}})
+            return p.image_to_video(merged, model=t.model)
+
+        return self._run(profile, "video", tag, call, lambda r: {"seconds": r.seconds, "cost": r.cost})

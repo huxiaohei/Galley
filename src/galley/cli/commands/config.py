@@ -8,7 +8,7 @@ import typer
 from galley.cli import common
 from galley.cli._apps import config_app
 from galley.core.catalog import probe_models
-from galley.core.config import is_sound_model, is_sound_provider, load_settings
+from galley.core.config import is_sound_model, is_sound_provider, is_video_model, load_settings
 from galley.core.errors import GalleyError, InputError
 from galley.sound import dsp
 
@@ -44,7 +44,8 @@ def config_check(as_json: bool = typer.Option(False, "--json", help="stdout 输�
             if kind == "ok":
                 used = sorted({t.model for ts in settings.profiles.values() for t in ts if t.provider == name})
                 sounds = [m for m in used if is_sound_model(settings, name, m)]
-                wanted = [m for m in used if m not in sounds]
+                videos = [m for m in used if is_video_model(settings, name, m)]
+                wanted = [m for m in used if m not in sounds and m not in videos]
                 declared = [m for m in wanted if m not in upstream_models and m in cfg.unlisted_models]
                 missing = [m for m in wanted if m not in upstream_models and m not in cfg.unlisted_models]
                 if missing:
@@ -57,6 +58,10 @@ def config_check(as_json: bool = typer.Option(False, "--json", help="stdout 输�
                         # 音效模型不在 /models 里，接口也没有不花钱的探测办法：照实说是按声明放行的
                         note += (f"；音效模型 {', '.join(sounds)} 按 sound_models 声明放行，"
                                  "音效接口通不通没查，要出一条才知道")
+                    if videos:
+                        # 中转站的模型列表不全，视频接口也没有不花钱的探测办法
+                        note += (f"；视频模型 {', '.join(videos)} 按 video_models 声明放行，"
+                                 "视频接口通不通没查，要生成一段才知道")
                     add(label, True, f"{base_url}/models 可访问（{msg}），配置的 {len(wanted)} 个模型都可用{note}")
             elif kind == "bad_response":
                 add(label, False, f"{base_url}/models {msg}",
