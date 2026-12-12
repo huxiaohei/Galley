@@ -8,8 +8,8 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-from game_art.errors import InputError
-from game_art.paths import resolve_repo_path
+from galley.errors import InputError
+from galley.paths import resolve_repo_path
 
 _ID = re.compile(r"^[A-Za-z0-9_\-一-鿿][A-Za-z0-9_.\-一-鿿]*$")
 

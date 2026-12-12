@@ -1,4 +1,4 @@
-"""音效在命令行里的用法：ga run --item / regen / fix / qc / final / compare。ComfyUI 用替身，不联网、不花钱。"""
+"""音效在命令行里的用法：galley run --item / regen / fix / qc / final / compare。ComfyUI 用替身，不联网、不花钱。"""
 import json
 from pathlib import Path
 from typing import Any, ClassVar
@@ -6,10 +6,10 @@ from typing import Any, ClassVar
 import pytest
 from typer.testing import CliRunner
 
-from game_art import audio, sound
-from game_art.audio import ProcessParams, QCLimits
-from game_art.cli import app as cli
-from game_art.paths import REPO_ROOT
+from galley import audio, sound
+from galley.audio import ProcessParams, QCLimits
+from galley.cli import app as cli
+from galley.paths import REPO_ROOT
 from tests.conftest import write_cfg
 from tests.test_audio import hit
 

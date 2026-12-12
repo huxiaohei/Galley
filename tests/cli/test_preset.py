@@ -1,4 +1,4 @@
-"""ga run --preset / fix / regen / qc / final：命令行逐张出图和修图。ComfyUI 用替身，不联网、不花钱。"""
+"""galley run --preset / fix / regen / qc / final：命令行逐张出图和修图。ComfyUI 用替身，不联网、不花钱。"""
 import json
 from pathlib import Path
 from typing import Any, ClassVar
@@ -6,8 +6,8 @@ from typing import Any, ClassVar
 import pytest
 from typer.testing import CliRunner
 
-from game_art.cli import app as cli
-from game_art.paths import REPO_ROOT
+from galley.cli import app as cli
+from galley.paths import REPO_ROOT
 from tests.conftest import write_cfg
 
 runner = CliRunner()
@@ -173,7 +173,7 @@ def test_fix_refuses(project: Path, args: list[str], code: str) -> None:
     r = runner.invoke(cli.app, ["fix", str(project / "imgs" / "archer_lv1_00001.png"), *args, "--json"])
     assert r.exit_code == 3 and json.loads(r.stdout)["error"]["code"] == code
     if code == "layout_issue":
-        assert "ga regen" in r.stderr
+        assert "galley regen" in r.stderr
     assert all(c.submitted == {} for c in FakeComfy.instances[1:])  # 没有提交
 
 

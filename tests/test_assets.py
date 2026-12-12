@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from game_art import assets
-from game_art.errors import InputError
+from galley import assets
+from galley.errors import InputError
 
 RECORD = {"brief": "箭楼", "qc": {"score": 6.0, "passed": False, "issues": ["a", "b", "c", "d", "e"], "details": [
     {"text": "支脚外撇", "level": "must", "kind": "layout"},
@@ -40,14 +40,14 @@ def test_issues_numbered_in_record_order() -> None:
 
 def test_pick_issues_rules() -> None:
     assert [i["n"] for i in assets.pick_issues(RECORD, [4, 2, 4], details_only=True)] == [4, 2]
-    with pytest.raises(InputError, match=r"构图类.*ga regen") as e:
+    with pytest.raises(InputError, match=r"构图类.*galley regen") as e:
         assets.pick_issues(RECORD, [1, 2], details_only=True)
     assert e.value.code == "layout_issue"
     with pytest.raises(InputError, match="最多修 3 条"):
         assets.pick_issues(RECORD, [2, 3, 4, 5], details_only=True)
     with pytest.raises(InputError, match="没有第 9 条"):
         assets.pick_issues(RECORD, [9], details_only=False)
-    with pytest.raises(InputError, match="ga qc"):
+    with pytest.raises(InputError, match="galley qc"):
         assets.pick_issues({}, [1], details_only=False)
     assert len(assets.pick_issues(RECORD, [1, 2, 3, 4], details_only=False)) == 4  # 重新生成不限
     assert assets.pick_issues({}, [], details_only=True) == []

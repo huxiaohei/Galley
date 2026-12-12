@@ -2,9 +2,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from game_art.cli.preset import prune_to
-from game_art.config import Settings
-from game_art.estimate import estimate_cost, unpriced
+from galley.cli.preset import prune_to
+from galley.config import Settings
+from galley.estimate import estimate_cost, unpriced
 
 SETTINGS = Settings.model_validate({
     "comfy_root": "/tmp/comfy", "config_dir": "/tmp/cfg",
@@ -39,7 +39,7 @@ def test_fix_and_qc_modes_skip_upstream() -> None:
     wf["qc"]["inputs"]["fix"] = json.dumps({"file": "/x.png", "notes": ["a"]})
     # 「查看提示词」节点还在时扩写会跑一次；出图不跑
     assert estimate_cost(wf, SETTINGS) == round(TXT + VIS + 0.05 + VIS, 4)
-    wf = prune_to(wf, "save")  # ga fix 提交前会去掉它们：写指令 + 改图 + 质检
+    wf = prune_to(wf, "save")  # galley fix 提交前会去掉它们：写指令 + 改图 + 质检
     assert estimate_cost(wf, SETTINGS) == round(VIS + 0.05 + VIS, 4)
     wf["qc"]["inputs"]["edit_model"] = "p:manual"
     assert estimate_cost(wf, SETTINGS) == round(VIS + 0.2 + VIS, 4)

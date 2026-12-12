@@ -1,5 +1,5 @@
 # 序列帧的描述清单示例：一张图里排好几帧，切开逐帧播。配合 workflows/sprite_sheet.json 使用：
-#   ga run workflows/sprite_sheet.json --item hit_arrow
+#   galley run workflows/sprite_sheet.json --item hit_arrow
 #
 # 序列帧的项比普通的项多这几个字段：
 #   cols、rows   排几列几行。支持 2×2、3×2、4×2、2×3（列×行），画布会按排法自动选

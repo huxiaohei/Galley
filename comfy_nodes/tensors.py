@@ -20,7 +20,7 @@ import numpy.typing as npt
 import torch
 from PIL import Image
 
-from game_art.errors import InputError
+from galley.errors import InputError
 
 
 def pil_to_tensors(images: list[Image.Image]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -76,7 +76,7 @@ def tensors_to_pils(image: torch.Tensor, mask: torch.Tensor | None = None) -> li
 
 # ---------------------------------------------------------------- AUDIO
 # ComfyUI 的 AUDIO 是 {"waveform": torch.float32 [B, 声道, 样本数], "sample_rate": int}。
-# 核心库（game_art.audio）用 numpy 一维数组（单声道），两边在这里互转。
+# 核心库（galley.audio）用 numpy 一维数组（单声道），两边在这里互转。
 def audio_to_np(audio: dict[str, Any]) -> tuple[npt.NDArray[np.float32], int]:
     """AUDIO → （单声道的 numpy 数组，采样率）。多声道取平均，多条只取第一条。"""
     try:

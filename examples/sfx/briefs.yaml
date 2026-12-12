@@ -1,6 +1,6 @@
 # 音效的描述清单示例：《三国守御录》第一批最缺的四条打击音（出手、命中）。
 # 用法：在编辑器里打开 sound_effect 工作流，点「提示词扩写」节点的 item 选一条，描述和时长会自动填好，再点运行。
-# 命令行：ga run --preset <项目里另存的 sfx.json> --item hit_1
+# 命令行：galley run --preset <项目里另存的 sfx.json> --item hit_1
 # 每条写 id、brief（中文描述，写听感和用在哪）、duration（秒，0.1–4）。每条都一样的要求写在 prefix。
 asset_type: sound_effect
 prefix: 塔防游戏里一秒会响很多次的短音效，要短、不刺耳、很多个叠在一起也不糊。一触发就响，开头没有空当。

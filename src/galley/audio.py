@@ -1,7 +1,7 @@
 """短音效的本机处理：解码、去静音、截短、淡入淡出、响度对齐、测量、画波形频谱图、读写 wav。
 
 声音一律用 float32 的一维数组表示：单声道、采样率 SR、取值 -1..1。只依赖 numpy、Pillow 和标准库；
-mp3 交给外部的 ffmpeg 解码。ComfyUI 节点和命令行（ga fix / qc）用的是这里同一组函数。
+mp3 交给外部的 ffmpeg 解码。ComfyUI 节点和命令行（galley fix / qc）用的是这里同一组函数。
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ FFMPEG_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 
 # ---------------------------------------------------------------- 参数
 class ProcessParams(BaseModel):
-    """本机处理的参数。节点上的控件、命令行的 ga fix、.json 记录里的 process.params 都是这一组。"""
+    """本机处理的参数。节点上的控件、命令行的 galley fix、.json 记录里的 process.params 都是这一组。"""
     model_config = ConfigDict(extra="ignore")
     silence_db: float = -50     # 头尾低于这个电平的算静音，去掉
     fade_in_ms: float = 2

@@ -6,7 +6,7 @@ from typing import Any
 import torch
 from PIL import Image
 
-from game_art.steps import analyze_reference
+from galley.steps import analyze_reference
 
 from .. import common
 from ..common import (

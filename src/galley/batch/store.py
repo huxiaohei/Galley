@@ -5,7 +5,7 @@
   state.sqlite                    LangGraph checkpoint
   items/<item_id>/<attempt>/      该次生成下载的 *.png 与 sidecar *.json
   items/<item_id>/<attempt>.prompt 已提交到 ComfyUI 的 prompt_id（崩溃后续等，不重复提交）
-  .lock                           批次锁（防止两个 ga batch 进程同时推进）
+  .lock                           批次锁（防止两个 galley batch 进程同时推进）
   sheets/selection.png            挑选用拼图
   final/<item_id>.png|_<k>.png    定稿图 + 同名 .json
   manifest.json                   最终清单
@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from game_art.errors import InputError
+from galley.errors import InputError
 
 from .manifest import Manifest
 
@@ -107,7 +107,7 @@ class BatchStore:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as e:
-                raise InputError("batch_locked", f"批次正被另一个 ga batch 进程使用：{self.root}；请等它结束后再试",
+                raise InputError("batch_locked", f"批次正被另一个 galley batch 进程使用：{self.root}；请等它结束后再试",
                                  {"batch_dir": str(self.root)}) from e
             try:
                 yield

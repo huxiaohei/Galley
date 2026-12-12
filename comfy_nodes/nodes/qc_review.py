@@ -23,10 +23,10 @@ from typing import Any, NamedTuple
 import torch
 from PIL import Image
 
-from game_art import imaging
-from game_art.errors import GAError, InputError, UpstreamError
-from game_art.providers.base import ImageRequest
-from game_art.steps import (
+from galley import imaging
+from galley.errors import GAError, InputError, UpstreamError
+from galley.providers.base import ImageRequest
+from galley.steps import (
     DEFAULT_QC_STANDARD,
     DEFAULT_QC_THRESHOLD,
     QC_STANDARDS,
@@ -36,7 +36,7 @@ from game_art.steps import (
     fix_instruction,
     qc_score,
 )
-from game_art.style import StyleCard
+from galley.style import StyleCard
 
 from .. import common
 from ..common import (
@@ -87,7 +87,7 @@ def _store(pils: list[Image.Image], meta: dict[str, Any]) -> list[dict[str, Any]
 
 
 def _saved_asset(name: str) -> Path | None:
-    """命令行（ga fix / ga qc）传来的是一张已保存资产的完整路径：必须是 .png，旁边有同名 .json 记录。
+    """命令行（galley fix / galley qc）传来的是一张已保存资产的完整路径：必须是 .png，旁边有同名 .json 记录。
     不是完整路径时返回 None（编辑器传的是临时目录里的名字）。"""
     p = Path(name)
     if not p.is_absolute():
@@ -118,7 +118,7 @@ class FixJob(NamedTuple):
     notes: list[str]  # 修改意见
     only_qc: bool  # 只补一次质检
     resize: bool = False  # 只在本机调整主体大小
-    issues: tuple[int, ...] = ()  # 命令行 ga fix 选的是原图质检结果里的第几条问题，只用来记进记录
+    issues: tuple[int, ...] = ()  # 命令行 galley fix 选的是原图质检结果里的第几条问题，只用来记进记录
 
 
 def parse_fix(fix: str) -> FixJob | None:

@@ -6,8 +6,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from game_art import audio, sound
-from game_art.errors import InputError
+from galley import audio, sound
+from galley.errors import InputError
 
 from ..common import CATEGORY, META_IN, ga_errors
 from ..tensors import audio_to_np

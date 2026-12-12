@@ -1,4 +1,4 @@
-"""项目预设工作流（编辑器格式）在命令行里的用法：ga run --preset / ga fix / ga regen / ga qc。
+"""项目预设工作流（编辑器格式）在命令行里的用法：galley run --preset / galley fix / galley regen / galley qc。
 
 预设是在编辑器里搭好、存在游戏项目里的工作流，风格卡、参考图、描述清单、保存位置都在里面。
 命令行把它转成 API 格式，再按命令改几处输入，效果对应编辑器里「质检结果」面板上的按钮：
@@ -12,7 +12,7 @@
 | qc        | 质检这张             | qc.fix = {"file": 图的完整路径, "qc": true} |
 
 音效的预设（sound_effect 生成的）节点叫 expand / gen / proc / save：run --item 另外把清单的时长填进 gen.duration；
-regen 同样经由 ComfyUI 重出。音效的 fix / qc / final 不经过 ComfyUI，在本机直接算（见 game_art.sound）。
+regen 同样经由 ComfyUI 重出。音效的 fix / qc / final 不经过 ComfyUI，在本机直接算（见 galley.sound）。
 
 fix / regen 的结果存到候选图所在的文件夹，名字沿用候选图去掉编号的部分，编号由「保存资产」接着往下排。
 """
@@ -23,13 +23,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from game_art import assets, sprite
-from game_art.briefs import load_briefs
-from game_art.comfy.editor import from_editor_graph, is_editor_graph
-from game_art.comfy.workflow import load_workflow, resolve_repo_values
-from game_art.errors import InputError
-from game_art.paths import resolve_repo_path
-from game_art.steps import feedback_lines
+from galley import assets, sprite
+from galley.briefs import load_briefs
+from galley.comfy.editor import from_editor_graph, is_editor_graph
+from galley.comfy.workflow import load_workflow, resolve_repo_values
+from galley.errors import InputError
+from galley.paths import resolve_repo_path
+from galley.steps import feedback_lines
 
 EXPAND, QC, SAVE = "expand", "qc", "save"
 SHEET, GEN, PROC = "sheet", "gen", "proc"

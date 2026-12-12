@@ -7,12 +7,12 @@ import pytest
 import responses as rsps
 from PIL import Image
 
-from game_art.config import ProviderConfig
-from game_art.errors import InputError, UpstreamError
-from game_art.imaging import to_png_bytes
-from game_art.providers import gemini_image
-from game_art.providers.base import ImageRequest
-from game_art.providers.openai_compat import OpenAICompatProvider
+from galley.config import ProviderConfig
+from galley.errors import InputError, UpstreamError
+from galley.imaging import to_png_bytes
+from galley.providers import gemini_image
+from galley.providers.base import ImageRequest
+from galley.providers.openai_compat import OpenAICompatProvider
 
 BASE = "https://api.example.test/v1"
 URL = "https://api.example.test/gemini/v1beta/models/gemini-x-image:generateContent"

@@ -7,8 +7,8 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from game_art.errors import InputError
-from game_art.imaging import (
+from galley.errors import InputError
+from galley.imaging import (
     clean_faint_alpha,
     contact_sheet,
     fit_canvas,
@@ -105,7 +105,7 @@ def test_rembg_hint_uses_comfy_root_from_settings(tmp_path: Path, monkeypatch: p
     cfg = tmp_path / "c.yaml"
     cfg.write_text(yaml.safe_dump({"comfy_root": str(tmp_path / "MyComfy")}))
     monkeypatch.setenv("GAME_ART_CONFIG", str(cfg))
-    from game_art.imaging import _rembg_hint
+    from galley.imaging import _rembg_hint
     h = _rembg_hint()
     assert f"{tmp_path / 'MyComfy'}/.venv/bin/python3 -m pip install rembg" in h
     assert "uv sync --extra rembg" in h
@@ -113,7 +113,7 @@ def test_rembg_hint_uses_comfy_root_from_settings(tmp_path: Path, monkeypatch: p
 
 def test_rembg_hint_falls_back_when_config_broken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GAME_ART_CONFIG", str(tmp_path / "missing.yaml"))
-    from game_art.imaging import _rembg_hint
+    from galley.imaging import _rembg_hint
     assert "Documents/ComfyUI/.venv/bin/python3 -m pip install rembg" in _rembg_hint()
 
 

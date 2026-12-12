@@ -7,9 +7,9 @@ import requests
 import responses
 from typer.testing import CliRunner
 
-from game_art.cli import app as cli
-from game_art.errors import ExecutionError, TimeoutError_
-from game_art.paths import REPO_ROOT
+from galley.cli import app as cli
+from galley.errors import ExecutionError, TimeoutError_
+from galley.paths import REPO_ROOT
 from tests.conftest import write_cfg
 
 runner = CliRunner()
@@ -137,10 +137,10 @@ def test_run_default_out_uses_date_and_tag(
 
 def test_run_timeout_exit_5_mentions_prompt_id(stub_comfy: type[StubComfy], tmp_wf: Path) -> None:
     stub_comfy.wait_exc = TimeoutError_("comfy_wait_timeout", "等待超时：pid123",
-                                        {"prompt_id": "pid123", "resume": "ga comfy wait pid123"})
+                                        {"prompt_id": "pid123", "resume": "galley comfy wait pid123"})
     r = runner.invoke(cli.app, ["run", str(tmp_wf), "--json"])
     assert r.exit_code == 5
-    assert "pid123" in r.stderr and "ga comfy wait pid123" in r.stderr
+    assert "pid123" in r.stderr and "galley comfy wait pid123" in r.stderr
     d = json.loads(r.stdout)
     assert d["ok"] is False and d["error"]["details"]["prompt_id"] == "pid123"
 
@@ -153,7 +153,7 @@ def test_run_execution_error_exit_6(stub_comfy: type[StubComfy], tmp_wf: Path) -
 def test_run_interrupt_exit_130(stub_comfy: type[StubComfy], tmp_wf: Path) -> None:
     stub_comfy.wait_exc = KeyboardInterrupt()
     r = runner.invoke(cli.app, ["run", str(tmp_wf)])
-    assert r.exit_code == 130 and "ga comfy wait pid123" in r.stderr
+    assert r.exit_code == 130 and "galley comfy wait pid123" in r.stderr
 
 
 def test_json_error_shape(tmp_path: Path) -> None:
@@ -398,7 +398,7 @@ def test_config_check_nodes_missing_and_auth_rejected(cfg: Path, monkeypatch: py
     responses.get(f"{CB}/api/object_info", json={"Other": {}})
     r = runner.invoke(cli.app, ["config", "check"])
     assert r.exit_code == 3
-    assert "ga comfy install" in r.stdout and "密钥被拒绝" in r.stdout
+    assert "galley comfy install" in r.stdout and "密钥被拒绝" in r.stdout
 
 
 # ---- 折入修复
@@ -442,7 +442,7 @@ def _sprite(path: Path, top: int, bottom: int) -> None:
 def test_fit_adjusts_only_out_of_range_and_backs_up(tmp_path: Path) -> None:
     from PIL import Image
 
-    from game_art import imaging
+    from galley import imaging
     _sprite(tmp_path / "small.png", 60, 140)   # 占 40%：要放大
     _sprite(tmp_path / "ok.png", 30, 170)      # 占 70%：不动
     Image.new("RGB", (20, 20), "red").save(tmp_path / "icon.png")  # 没有透明底：不动

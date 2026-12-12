@@ -1,6 +1,6 @@
 """把 API 格式工作流转换成 ComfyUI 编辑器（图）格式。
 
-编辑器侧边栏只能打开图格式（含 nodes/links）；API 格式是给 `ga run` 用的。
+编辑器侧边栏只能打开图格式（含 nodes/links）；API 格式是给 `galley run` 用的。
 转换依据 ComfyUI 的 /api/object_info：哪些输入是控件、控件顺序、输出类型。
 """
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from game_art.errors import InputError
+from galley.errors import InputError
 
 WIDGET_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
 SEED_NAMES = {"seed", "noise_seed"}
@@ -70,7 +70,7 @@ def to_editor_graph(wf: dict[str, Any], object_info: dict[str, Any], name: str) 
     if unknown:
         raise InputError(
             "unknown_node_class",
-            f"ComfyUI 不认识这些节点：{', '.join(unknown)}。请先运行 ga comfy install 并重启 ComfyUI。",
+            f"ComfyUI 不认识这些节点：{', '.join(unknown)}。请先运行 galley comfy install 并重启 ComfyUI。",
             {"classes": unknown},
         )
     for nid, node in wf.items():
@@ -180,7 +180,7 @@ def _widget_values(node: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]
 
 
 def from_editor_graph(graph: dict[str, Any], object_info: dict[str, Any]) -> dict[str, Any]:
-    """编辑器里保存的工作流（图格式）→ ga run 用的 API 格式，结果和在编辑器里点运行时发给后台的一致。
+    """编辑器里保存的工作流（图格式）→ galley run 用的 API 格式，结果和在编辑器里点运行时发给后台的一致。
 
     节点 id 优先用 properties.ga_id（由 to_editor_graph 写入的可读名，如 expand、gen），没有时用编号。
     说明框会被去掉、转接点（Reroute）会被连通；静音的节点去掉，连到它的输入一并去掉；
@@ -232,7 +232,7 @@ def from_editor_graph(graph: dict[str, Any], object_info: dict[str, Any]) -> dic
         info = object_info.get(typ)
         if info is None:
             raise InputError("unknown_node_class",
-                             f"ComfyUI 不认识节点「{title}」（{typ}）。请先运行 ga comfy install 并重启 ComfyUI。",
+                             f"ComfyUI 不认识节点「{title}」（{typ}）。请先运行 galley comfy install 并重启 ComfyUI。",
                              {"classes": [typ]})
         inputs = _widget_values(node, info)
         for slot in node.get("inputs") or []:

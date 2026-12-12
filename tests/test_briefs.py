@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from game_art.briefs import load_briefs, parse_briefs
-from game_art.errors import InputError
+from galley.briefs import load_briefs, parse_briefs
+from galley.errors import InputError
 
 ROOT = Path(__file__).resolve().parent.parent
 

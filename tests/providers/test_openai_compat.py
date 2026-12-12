@@ -8,12 +8,12 @@ import pytest
 import responses as rsps
 from PIL import Image
 
-from game_art.config import ProviderConfig, Settings
-from game_art.errors import InputError, UpstreamError
-from game_art.imaging import to_png_bytes
-from game_art.providers.base import ImageRequest, Message
-from game_art.providers.openai_compat import OpenAICompatProvider
-from game_art.providers.registry import get_provider
+from galley.config import ProviderConfig, Settings
+from galley.errors import InputError, UpstreamError
+from galley.imaging import to_png_bytes
+from galley.providers.base import ImageRequest, Message
+from galley.providers.openai_compat import OpenAICompatProvider
+from galley.providers.registry import get_provider
 
 BASE = "https://api.example.test/v1"
 
@@ -210,7 +210,7 @@ def test_decompression_bomb_is_not_an_image(
 
     def boom(_: bytes) -> NoReturn:
         raise Image.DecompressionBombError("too big")
-    monkeypatch.setattr("game_art.providers.openai_compat.from_bytes", boom)
+    monkeypatch.setattr("galley.providers.openai_compat.from_bytes", boom)
     with pytest.raises(UpstreamError) as e:
         prov.generate(ImageRequest(prompt="p"), model="m")
     assert e.value.code == "not_an_image"

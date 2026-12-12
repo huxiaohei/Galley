@@ -5,11 +5,11 @@ from collections.abc import Iterator
 import pytest
 import responses as rsps
 
-from game_art.config import ProviderConfig, Settings, Target, model_choices
-from game_art.errors import InputError, UpstreamError
-from game_art.providers.base import SoundRequest
-from game_art.providers.elevenlabs_sfx import ElevenLabsSFXProvider
-from game_art.providers.registry import get_provider, get_sound_provider
+from galley.config import ProviderConfig, Settings, Target, model_choices
+from galley.errors import InputError, UpstreamError
+from galley.providers.base import SoundRequest
+from galley.providers.elevenlabs_sfx import ElevenLabsSFXProvider
+from galley.providers.registry import get_provider, get_sound_provider
 
 BASE = "https://api.el.test/v1"
 
@@ -109,8 +109,8 @@ def test_direct_sends_only_xi_api_key(prov: ElevenLabsSFXProvider, mocked: rsps.
 
 
 def test_router_refuses_non_sound_model_on_relay(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from game_art.ledger import Ledger
-    from game_art.providers.router import Router
+    from galley.ledger import Ledger
+    from galley.providers.router import Router
 
     s = _relay(tmp_path)
     monkeypatch.setenv("HUB_KEY", "k")

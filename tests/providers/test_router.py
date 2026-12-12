@@ -5,11 +5,11 @@ from typing import Any, cast
 import pytest
 from PIL import Image
 
-from game_art.config import Pricing, Settings, Target
-from game_art.errors import InputError, UpstreamError
-from game_art.ledger import Ledger
-from game_art.providers.base import ChatResult, ImageRequest, ImageResult, Message, SoundRequest, SoundResult
-from game_art.providers.router import Router
+from galley.config import Pricing, Settings, Target
+from galley.errors import InputError, UpstreamError
+from galley.ledger import Ledger
+from galley.providers.base import ChatResult, ImageRequest, ImageResult, Message, SoundRequest, SoundResult
+from galley.providers.router import Router
 
 
 class Fake:

@@ -4,9 +4,9 @@ from typing import Any
 import pytest
 import yaml
 
-from game_art.batch.manifest import load_manifest
-from game_art.errors import InputError
-from game_art.paths import REPO_ROOT
+from galley.batch.manifest import load_manifest
+from galley.errors import InputError
+from galley.paths import REPO_ROOT
 
 
 def _write(tmp_path: Path, **kw: Any) -> Path:

@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from game_art import sprite
-from game_art.errors import InputError
+from galley import sprite
+from galley.errors import InputError
 
 RED = (200, 30, 30, 255)
 

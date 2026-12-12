@@ -14,12 +14,12 @@ from typing import Any, cast
 import torch
 from PIL import Image
 
-from game_art import imaging
-from game_art.config import Settings, Target, find_config_path, load_settings
-from game_art.errors import GAError, InputError, UpstreamError
-from game_art.models import all_model_choices
-from game_art.providers.base import ChatResult, ImageResult, Message
-from game_art.providers.router import Router
+from galley import imaging
+from galley.config import Settings, Target, find_config_path, load_settings
+from galley.errors import GAError, InputError, UpstreamError
+from galley.models import all_model_choices
+from galley.providers.base import ChatResult, ImageResult, Message
+from galley.providers.router import Router
 
 from .tensors import tensors_to_pils
 

@@ -25,7 +25,7 @@ class ProviderConfig(BaseModel):
     api_key_env: str | None = None
     # 额外出现在节点"模型"下拉里的模型名（profiles 里用到的模型会自动出现，不必重复写）
     models: list[str] = Field(default_factory=list)
-    # /models 不列出、但接口实际可用的模型（如部分厂商的出图模型）；ga config check 对它们放行
+    # /models 不列出、但接口实际可用的模型（如部分厂商的出图模型）；galley config check 对它们放行
     unlisted_models: list[str] = Field(default_factory=list)
     # 走 Gemini 原生出图接口的模型名（支持通配符，如 "gemini-*"）。这些模型不认 OpenAI 的图片接口
     gemini_image_models: list[str] = Field(default_factory=list)

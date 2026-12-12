@@ -10,10 +10,10 @@ import pytest
 from comfy_nodes import common, nodes, routes
 from comfy_nodes.nodes.save_asset import finalize_asset
 from comfy_nodes.tensors import audio_to_np, np_to_audio
-from game_art import audio
-from game_art.audio import SR
-from game_art.config import Pricing, ProviderConfig, Settings, Target
-from game_art.providers.base import SoundRequest, SoundResult
+from galley import audio
+from galley.audio import SR
+from galley.config import Pricing, ProviderConfig, Settings, Target
+from galley.providers.base import SoundRequest, SoundResult
 from tests.test_audio import hit
 
 

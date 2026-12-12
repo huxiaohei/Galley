@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from game_art.errors import InputError
-from game_art.paths import resolve_repo_path
+from galley.errors import InputError
+from galley.paths import resolve_repo_path
 
 UPLOAD_PREFIX = "@upload{"
 

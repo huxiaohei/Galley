@@ -1,4 +1,7 @@
-"""序列帧在命令行里的用法：ga run --item（序列帧的项）/ ga slice / ga final。ComfyUI 用替身，不联网、不花钱。"""
+"""序列帧在命令行里的用法：galley run --item（序列帧的项）/ galley slice / galley final。
+
+ComfyUI 用替身，不联网、不花钱。
+"""
 import json
 from pathlib import Path
 from typing import Any, ClassVar
@@ -7,9 +10,9 @@ import pytest
 from PIL import Image
 from typer.testing import CliRunner
 
-from game_art import sprite
-from game_art.cli import app as cli
-from game_art.paths import REPO_ROOT
+from galley import sprite
+from galley.cli import app as cli
+from galley.paths import REPO_ROOT
 from tests.conftest import write_cfg
 from tests.test_sprite import WALK, make_sheet
 

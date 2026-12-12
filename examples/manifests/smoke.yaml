@@ -1,5 +1,5 @@
 # 冒烟批次：《三国守御录》的 3 张标准风格图，每项 2 张候选，预算 2.0。
-# 运行：ga batch start examples/manifests/smoke.yaml
+# 运行：galley batch start examples/manifests/smoke.yaml
 batch_id: smoke
 workflow: ../../workflows/text_to_asset.json
 style_card: ../style_cards/sanguo_chibi.yaml

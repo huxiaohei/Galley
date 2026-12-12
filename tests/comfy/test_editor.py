@@ -2,8 +2,8 @@ from typing import Any
 
 import pytest
 
-from game_art.comfy.editor import from_editor_graph, to_editor_graph
-from game_art.errors import InputError
+from galley.comfy.editor import from_editor_graph, to_editor_graph
+from galley.errors import InputError
 
 INFO: dict[str, Any] = {
     "Load": {

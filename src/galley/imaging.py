@@ -8,7 +8,7 @@ from typing import Literal, cast
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-from game_art.errors import InputError
+from galley.errors import InputError
 
 
 def to_png_bytes(img: Image.Image) -> bytes:

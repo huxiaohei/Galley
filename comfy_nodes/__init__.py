@@ -1,9 +1,9 @@
-"""Galley ComfyUI 节点包：把 game_art 核心库暴露到编辑器里。"""
+"""Galley ComfyUI 节点包：把 galley 核心库暴露到编辑器里。"""
 import importlib.util
 import sys
 from pathlib import Path
 
-if importlib.util.find_spec("game_art") is None:
+if importlib.util.find_spec("galley") is None:
     _src = str(Path(__file__).resolve().parent.parent / "src")
     if _src not in sys.path:
         sys.path.insert(0, _src)

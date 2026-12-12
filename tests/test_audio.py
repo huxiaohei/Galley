@@ -4,9 +4,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from game_art import audio
-from game_art.audio import SR, ProcessParams
-from game_art.errors import InputError
+from galley import audio
+from galley.audio import SR, ProcessParams
+from galley.errors import InputError
 
 
 def hit(lead_s: float = 0.005, body_s: float = 0.6, amp: float = 0.5, seed: int = 0) -> audio.Audio:

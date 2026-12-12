@@ -12,11 +12,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from game_art.assets import read_record
-from game_art.briefs import load_briefs, parse_briefs
-from game_art.errors import GAError, InputError
-from game_art.paths import resolve_repo_path
-from game_art.style import load_style_card
+from galley.assets import read_record
+from galley.briefs import load_briefs, parse_briefs
+from galley.errors import GAError, InputError
+from galley.paths import resolve_repo_path
+from galley.style import load_style_card
 
 from .nodes.save_asset import copy_asset, finalize_asset
 

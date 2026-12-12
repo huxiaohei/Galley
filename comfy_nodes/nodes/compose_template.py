@@ -8,9 +8,9 @@ from typing import Any
 import torch
 from PIL import Image
 
-from game_art.compose import compose, load_layout
-from game_art.errors import InputError
-from game_art.paths import resolve_repo_path
+from galley.compose import compose, load_layout
+from galley.errors import InputError
+from galley.paths import resolve_repo_path
 
 from ..common import CATEGORY, ga_errors
 from ..tensors import pil_to_tensors, tensors_to_pils

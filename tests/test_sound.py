@@ -4,10 +4,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from game_art import audio, sound
-from game_art.audio import SR, ProcessParams, QCLimits
-from game_art.briefs import parse_briefs
-from game_art.errors import InputError
+from galley import audio, sound
+from galley.audio import SR, ProcessParams, QCLimits
+from galley.briefs import parse_briefs
+from galley.errors import InputError
 from tests.test_audio import hit
 
 

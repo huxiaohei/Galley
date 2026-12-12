@@ -5,11 +5,11 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from game_art import audio
-from game_art.briefs import MAX_DURATION, MIN_DURATION
-from game_art.config import model_choices
-from game_art.providers.base import SoundRequest
-from game_art.sound import requested_seconds
+from galley import audio
+from galley.briefs import MAX_DURATION, MIN_DURATION
+from galley.config import model_choices
+from galley.providers.base import SoundRequest
+from galley.sound import requested_seconds
 
 from .. import common
 from ..common import (

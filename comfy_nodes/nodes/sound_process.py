@@ -5,10 +5,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from game_art import assets, sound
-from game_art import audio as audio_lib  # run() 的参数叫 audio（ComfyUI 按输入名传参），模块换个名字
-from game_art.audio import ProcessParams, QCLimits
-from game_art.errors import InputError
+from galley import assets, sound
+from galley import audio as audio_lib  # run() 的参数叫 audio（ComfyUI 按输入名传参），模块换个名字
+from galley.audio import ProcessParams, QCLimits
+from galley.errors import InputError
 
 from ..common import CATEGORY, META_OUT, ga_errors
 from ..tensors import audio_to_np, np_to_audio

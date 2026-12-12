@@ -17,23 +17,23 @@ from typing import TYPE_CHECKING, Any
 import typer
 from PIL import Image
 
-from game_art import assets, audio, imaging, sound, sprite
-from game_art.cli import preset
-from game_art.comfy.client import ComfyClient
-from game_art.comfy.editor import to_editor_graph
-from game_art.comfy.workflow import apply_sets, find_uploads, load_workflow
-from game_art.config import is_sound_model, is_sound_provider, load_settings
-from game_art.errors import BudgetExceeded, GAError, InputError
-from game_art.estimate import estimate_cost, unpriced
-from game_art.ledger import Ledger
-from game_art.models import probe_models
-from game_art.paths import REPO_ROOT
-from game_art.steps import feedback_lines
+from galley import assets, audio, imaging, sound, sprite
+from galley.cli import preset
+from galley.comfy.client import ComfyClient
+from galley.comfy.editor import to_editor_graph
+from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
+from galley.config import is_sound_model, is_sound_provider, load_settings
+from galley.errors import BudgetExceeded, GAError, InputError
+from galley.estimate import estimate_cost, unpriced
+from galley.ledger import Ledger
+from galley.models import probe_models
+from galley.paths import REPO_ROOT
+from galley.steps import feedback_lines
 
 if TYPE_CHECKING:
-    from game_art.batch.graph import BatchStatus
+    from galley.batch.graph import BatchStatus
 
-app = typer.Typer(help="game_art 命令行：配置检查、ComfyUI 节点安装、单次工作流运行、批量生成。",
+app = typer.Typer(help="Galley 命令行：配置检查、ComfyUI 节点安装、单次工作流运行、批量生成。",
                   no_args_is_help=True, add_completion=False, pretty_exceptions_enable=False)
 config_app = typer.Typer(help="配置相关命令", no_args_is_help=True)
 comfy_app = typer.Typer(help="ComfyUI 相关命令", no_args_is_help=True)
@@ -186,7 +186,8 @@ def config_check(as_json: bool = typer.Option(False, "--json", help="stdout 输�
                 if loaded:
                     add("GA 节点", True, f"ComfyUI 已加载 {GA_NODE_MARKER}")
                 else:
-                    add("GA 节点", False, f"ComfyUI 未加载 {GA_NODE_MARKER}", "运行 ga comfy install 后重启 ComfyUI")
+                    add("GA 节点", False, f"ComfyUI 未加载 {GA_NODE_MARKER}",
+                        "运行 galley comfy install 后重启 ComfyUI")
         ok = all(c["ok"] for c in checks)
         code = 0 if ok else (3 if any(not c["ok"] and c["kind"] == "local" for c in checks) else 4)
         if as_json:
@@ -376,7 +377,7 @@ def _submit(client: ComfyClient, wf: dict[str, Any], timeout: float) -> tuple[st
     try:
         return prompt_id, client.wait(prompt_id, timeout)
     except KeyboardInterrupt:
-        _err(f"中断；任务仍在 ComfyUI 中运行，可用 ga comfy wait {prompt_id} 继续")
+        _err(f"中断；任务仍在 ComfyUI 中运行，可用 galley comfy wait {prompt_id} 继续")
         raise
 
 
@@ -595,7 +596,7 @@ def run(
 
 # ---------------------------------------------------------------- fix / regen / qc / final（逐张出图和修图）
 PRESET_OPT = typer.Option(None, "--preset", help=(
-    "预设工作流；不写时用这张图记录里的 preset（ga run --preset 出的图都有）"))
+    "预设工作流；不写时用这张图记录里的 preset（galley run --preset 出的图都有）"))
 ISSUE_OPT = typer.Option([], "--issue", help=(
     "选这张图质检结果里的第几条问题（就是 .json 里 qc.details 的顺序，从 1 数），可重复"))
 NOTE_OPT = typer.Option([], "--note", help="我的补充：质检没看出来、但想改的地方，可重复")
@@ -928,7 +929,7 @@ def fit(
 
 # ---------------------------------------------------------------- batch
 def _batch_graph() -> ModuleType:
-    from game_art.batch import graph  # 延迟导入：langgraph 只在批量命令里用到
+    from galley.batch import graph  # 延迟导入：langgraph 只在批量命令里用到
     return graph
 
 
@@ -943,7 +944,7 @@ def _batch_call(as_json: bool, batch_dir: Path | None, fn: Callable[[], BatchSta
             st = fn()
         except KeyboardInterrupt:
             if batch_dir is not None:
-                _err(f"可用 ga batch resume {batch_dir} 从断点继续")
+                _err(f"可用 galley batch resume {batch_dir} 从断点继续")
             raise
         if as_json:
             _emit_json({"ok": True, **st.model_dump()})

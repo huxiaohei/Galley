@@ -11,8 +11,8 @@ from typing import Any
 import torch
 from PIL import Image
 
-from game_art import imaging
-from game_art.refs import fingerprint, load_ref_images, parse_ref_paths
+from galley import imaging
+from galley.refs import fingerprint, load_ref_images, parse_ref_paths
 
 from ..common import CATEGORY, ga_errors
 from ..tensors import pil_to_tensors, tensors_to_pils

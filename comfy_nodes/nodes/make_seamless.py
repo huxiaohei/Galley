@@ -5,7 +5,7 @@ from typing import Any
 
 import torch
 
-from game_art import imaging
+from galley import imaging
 
 from ..common import CATEGORY, ga_errors
 from ..tensors import pil_to_tensors, tensors_to_pils

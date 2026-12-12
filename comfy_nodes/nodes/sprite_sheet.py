@@ -12,7 +12,7 @@ from typing import Any
 
 import torch
 
-from game_art import sprite
+from galley import sprite
 
 from ..common import CATEGORY, META_IN, META_OUT, ga_errors
 from ..tensors import tensors_to_pils

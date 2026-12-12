@@ -5,7 +5,7 @@
 - anchor = bottom：把主体外框的底边中点放到帧底部的固定位置（站在地上的单位）。
 所有帧输出成同样大小，取能装下最大那一帧的尺寸，四周留一点边。对齐只平移、不缩放，不会带出亮边。
 
-这个模块被「序列帧」「保存资产」节点和命令行的 ga slice / ga final 共用。
+这个模块被「序列帧」「保存资产」节点和命令行的 galley slice / galley final 共用。
 """
 from __future__ import annotations
 

@@ -54,7 +54,7 @@ class CommonIssue(BaseModel):
 
 
 def _template(name: str) -> Template:
-    text = resources.files("game_art").joinpath("prompts", name).read_text(encoding="utf-8")
+    text = resources.files("galley").joinpath("prompts", name).read_text(encoding="utf-8")
     return Template(text)
 
 

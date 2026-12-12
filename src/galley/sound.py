@@ -6,7 +6,7 @@
     hit_1_00001.json          记录：描述、提示词、模型、参数、处理了什么、质检结果、估算费用、授权
     hit_1_00001.preview.png   波形加频谱的图，给听不了声音的人看
 
-「保存音效」节点和命令行（ga fix / qc / final）用的都是这里的函数。
+「保存音效」节点和命令行（galley fix / qc / final）用的都是这里的函数。
 """
 from __future__ import annotations
 

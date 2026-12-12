@@ -4,10 +4,10 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from game_art.config import Target
-from game_art.errors import InputError, UpstreamError
-from game_art.providers.base import ChatResult, Message
-from game_art.steps import (
+from galley.config import Target
+from galley.errors import InputError, UpstreamError
+from galley.providers.base import ChatResult, Message
+from galley.steps import (
     analyze_reference,
     common_issues,
     expand_prompt,
@@ -15,7 +15,7 @@ from game_art.steps import (
     fix_instruction,
     qc_score,
 )
-from game_art.style import StyleCard, load_style_card
+from galley.style import StyleCard, load_style_card
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -172,7 +172,7 @@ def test_style_card_from_edit_text_only() -> None:
 
 
 def test_asset_type_description_reaches_the_model() -> None:
-    from game_art.steps import ASSET_TYPES, describe_asset_type
+    from galley.steps import ASSET_TYPES, describe_asset_type
 
     assert describe_asset_type("prop").startswith("prop（道具")
     assert describe_asset_type("自定义类型") == "自定义类型"

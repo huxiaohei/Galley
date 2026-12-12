@@ -16,7 +16,7 @@ providers:
     # 尺寸会换算成最接近的宽高比（1536x1024 → 3:2）；不支持透明背景和遮罩局部重绘。
     gemini_image_models: ["gemini-*"]
     # 出音效的模型：走 ElevenLabs 的原生音效接口（POST <接口地址>/sound-generation），用的是上面同一个地址、
-    # 同一把密钥，不用另开账号。这些模型不在 /v1/models 的列表里，ga config check 按这里的声明放行。支持通配符。
+    # 同一把密钥，不用另开账号。这些模型不在 /v1/models 的列表里，galley config check 按这里的声明放行。支持通配符。
     sound_models: ["eleven_text_to_sound_*"]
     # 写进音效的 .json 和定稿给出的 CREDITS 那一行。2026-12-10 查到的情况：aihubmix 的条款说输出的权利
     # 以上游厂商的条款为准；ElevenLabs 的条款只说"套餐允许商用时才能商用"，没有提经第三方转发的情形。

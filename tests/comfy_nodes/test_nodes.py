@@ -11,11 +11,11 @@ from PIL import Image
 
 from comfy_nodes import common, nodes
 from comfy_nodes.tensors import pil_to_tensors, tensors_to_pils
-from game_art import imaging
-from game_art.config import Pricing, Target
-from game_art.errors import InputError, UpstreamError
-from game_art.providers.base import ChatResult, ImageRequest, ImageResult, Message
-from game_art.style import StyleCard
+from galley import imaging
+from galley.config import Pricing, Target
+from galley.errors import InputError, UpstreamError
+from galley.providers.base import ChatResult, ImageRequest, ImageResult, Message
+from galley.style import StyleCard
 from tests.conftest import write_cfg
 
 ALL = {"GAStyleCard", "GAReferenceImages", "GAPromptExpand", "GAReferenceAnalyze", "GACloudGenerate", "GACloudEdit",
@@ -485,7 +485,10 @@ def test_qc_review_fix_edits_stored_image(monkeypatch: pytest.MonkeyPatch, temp_
 
 def test_qc_review_fix_and_qc_saved_asset(monkeypatch: pytest.MonkeyPatch, temp_dir: pathlib.Path,
                                           tmp_path: pathlib.Path) -> None:
-    """命令行（ga fix / ga qc）传的是已保存候选图的完整路径：从那里取图和记录，新图的记录里写明修自哪一张、哪几条。"""
+    """命令行（galley fix / galley qc）传的是已保存候选图的完整路径。
+
+从那里取图和记录，新图的记录里写明修自哪一张、哪几条。
+"""
     png = tmp_path / "imgs" / "archer_lv1_00001.png"
     png.parent.mkdir()
     Image.new("RGBA", (8, 8), (200, 100, 50, 255)).save(png)
@@ -1121,7 +1124,7 @@ def test_size_is_a_dropdown_from_config(tmp_path: pathlib.Path, monkeypatch: pyt
 def test_model_dropdown_includes_upstream_models(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import responses
 
-    from game_art import models
+    from galley import models
 
     models._MEM.clear()
     monkeypatch.setenv("GAME_ART_CONFIG", str(write_cfg(tmp_path, data_dir=str(tmp_path / "data"))))

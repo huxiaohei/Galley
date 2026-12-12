@@ -6,7 +6,7 @@ from typing import Any
 import torch
 from PIL import Image
 
-from game_art.providers.base import ImageRequest
+from galley.providers.base import ImageRequest
 
 from .. import common
 from ..common import (

@@ -7,8 +7,8 @@ import torch
 
 from comfy_nodes import nodes
 from comfy_nodes.nodes import NODE_CLASS_MAPPINGS
-from game_art.comfy.workflow import apply_sets, load_workflow
-from game_art.paths import REPO_ROOT, resolve_repo_path
+from galley.comfy.workflow import apply_sets, load_workflow
+from galley.paths import REPO_ROOT, resolve_repo_path
 
 WF_DIR = REPO_ROOT / "workflows"
 NAMES = ["text_to_asset", "text_to_asset_qc", "ref_to_asset", "style_samples", "compose_template",

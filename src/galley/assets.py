@@ -1,4 +1,4 @@
-"""已保存的资产：PNG 和旁边同名的 .json 记录。命令行（ga fix / regen / qc / final）和「保存资产」节点共用。"""
+"""已保存的资产：PNG 和旁边同名的 .json 记录。命令行（galley fix / regen / qc / final）和「保存资产」节点共用。"""
 from __future__ import annotations
 
 import json
@@ -95,7 +95,7 @@ def pick_issues(record: dict[str, Any], numbers: list[int], *, details_only: boo
         return []
     issues = issues_of(record)
     if not issues:
-        raise InputError("no_qc", "这张图的记录里没有质检问题：先用 ga qc 质检一次，或者只用 --note 写要改什么")
+        raise InputError("no_qc", "这张图的记录里没有质检问题：先用 galley qc 质检一次，或者只用 --note 写要改什么")
     by_n = {i["n"]: i for i in issues}
     picked: list[dict[str, Any]] = []
     for n in dict.fromkeys(numbers):
@@ -107,7 +107,7 @@ def pick_issues(record: dict[str, Any], numbers: list[int], *, details_only: boo
         layout = [i["n"] for i in picked if i["kind"] == "layout"]
         if layout:
             raise InputError("layout_issue", (
-                f"第 {'、'.join(map(str, layout))} 条是构图类问题，在原图上改不好，请用 ga regen 整张重出"),
+                f"第 {'、'.join(map(str, layout))} 条是构图类问题，在原图上改不好，请用 galley regen 整张重出"),
                 {"issues": layout})
         if len(picked) > MAX_FIX_ISSUES:
             raise InputError("too_many_issues", (

@@ -5,8 +5,8 @@ import pytest
 import requests
 import responses
 
-from game_art import models
-from game_art.config import Settings, load_settings
+from galley import models
+from galley.config import Settings, load_settings
 from tests.conftest import write_cfg
 
 URL = "https://example.test/v1/models"

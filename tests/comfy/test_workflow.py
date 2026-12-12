@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from game_art.comfy.workflow import apply_sets, find_uploads, load_workflow
-from game_art.errors import InputError
+from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
+from galley.errors import InputError
 
 
 def test_apply_sets_number_and_string() -> None:

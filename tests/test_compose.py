@@ -4,8 +4,8 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from game_art.compose import Layout, compose, load_layout
-from game_art.errors import InputError
+from galley.compose import Layout, compose, load_layout
+from galley.errors import InputError
 
 ROOT = Path(__file__).resolve().parents[1]
 # 示例字体不随仓库分发（见 examples/fonts/README.md）；没下载时跳过依赖它的测试

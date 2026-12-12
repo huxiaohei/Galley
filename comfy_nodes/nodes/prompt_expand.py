@@ -5,11 +5,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from game_art.briefs import load_briefs
-from game_art.errors import InputError
-from game_art.paths import resolve_repo_path
-from game_art.steps import ASSET_TYPES, expand_key, expand_prompt, feedback_lines
-from game_art.style import StyleCard
+from galley.briefs import load_briefs
+from galley.errors import InputError
+from galley.paths import resolve_repo_path
+from galley.steps import ASSET_TYPES, expand_key, expand_prompt, feedback_lines
+from galley.style import StyleCard
 
 from .. import common
 from ..common import CATEGORY, META_OUT, STYLE_IN, TAG_IN, Recorder, always_changed, ga_errors, model_input, resolve_tag

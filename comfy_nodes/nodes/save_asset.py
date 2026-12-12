@@ -17,10 +17,10 @@ from typing import Any
 
 import torch
 
-from game_art import sound, sprite
-from game_art.assets import copy_with_record, read_record
-from game_art.errors import InputError
-from game_art.imaging import clean_faint_alpha
+from galley import sound, sprite
+from galley.assets import copy_with_record, read_record
+from galley.errors import InputError
+from galley.imaging import clean_faint_alpha
 
 from ..common import CATEGORY, META_IN, ga_errors
 from ..tensors import tensors_to_pils
@@ -88,7 +88,7 @@ def _stem(name: str) -> str:
     return (name[:-4] or "asset") if name.lower().endswith((".png", ".wav")) else name
 
 
-_copy_to = copy_with_record  # 和命令行 ga final 共用，在核心库 assets.py 里
+_copy_to = copy_with_record  # 和命令行 galley final 共用，在核心库 assets.py 里
 
 
 def copy_asset(src: str, dest_dir: str, name: str) -> Path:

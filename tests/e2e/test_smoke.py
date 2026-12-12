@@ -1,7 +1,7 @@
 """端到端冒烟：真实配置 + 运行中的 ComfyUI + 真实云端密钥，会产生费用（预期合计 < 2 美元）。
 
 默认跳过。运行：  GA_E2E=1 uv run pytest -m e2e tests/e2e -s
-前置：~/.game_art/config.yaml 与 .env 已就绪，已执行 ga comfy install 并重启 ComfyUI，ga config check 全部通过。
+前置：~/.game_art/config.yaml 与 .env 已就绪，已执行 galley comfy install 并重启 ComfyUI，galley config check 全部通过。
 可选环境变量：GA_E2E_REF_IMAGE=<参考图路径>（缺省则用测试里生成的纯色图）。
 
 通过 CLI 子进程驱动（--json），因此测的是用户真正会用的入口。
@@ -32,7 +32,7 @@ REAL_HOME = os.path.expanduser("~")  # 模块导入时取值，早于 conftest �
 def ga(*args: str, ok: tuple[int, ...] = (0,), timeout: float = 1800) -> dict[str, Any]:
     """运行 `ga <args> --json`，断言退出码，返回 stdout 里的单个 JSON 对象。"""
     env = {**os.environ, "HOME": REAL_HOME}  # GAME_ART_CONFIG 若已设置则沿用
-    cp = subprocess.run([sys.executable, "-m", "game_art.cli.app", *args, "--json"], check=False, cwd=REPO, env=env,
+    cp = subprocess.run([sys.executable, "-m", "galley.cli.app", *args, "--json"], check=False, cwd=REPO, env=env,
                         capture_output=True, text=True, timeout=timeout)
     assert cp.returncode in ok, (
         f"ga {' '.join(args)} 退出码 {cp.returncode}\nstdout:\n{cp.stdout}\nstderr:\n{cp.stderr}")

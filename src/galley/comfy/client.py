@@ -9,7 +9,7 @@ from typing import Any
 
 import requests
 
-from game_art.errors import ExecutionError, InputError, TimeoutError_, UpstreamError
+from galley.errors import ExecutionError, InputError, TimeoutError_, UpstreamError
 
 
 class ComfyClient:
@@ -135,7 +135,7 @@ class ComfyClient:
                 raise TimeoutError_(
                     "comfy_wait_timeout",
                     f"等待超时，任务仍在 ComfyUI 中运行（未取消）：{prompt_id}",
-                    {"prompt_id": prompt_id, "resume": f"ga comfy wait {prompt_id}"},
+                    {"prompt_id": prompt_id, "resume": f"galley comfy wait {prompt_id}"},
                 )
             self._sleep(min(poll, remaining))
 

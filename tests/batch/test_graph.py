@@ -8,15 +8,15 @@ import yaml
 from PIL import Image
 from typer.testing import CliRunner
 
-from game_art.batch import graph as G
-from game_art.batch.store import BatchStore
-from game_art.cli import app as cli
-from game_art.config import Pricing, Settings
-from game_art.errors import ExecutionError, GAError, InputError, TimeoutError_, UpstreamError
-from game_art.ledger import Ledger
-from game_art.paths import REPO_ROOT
-from game_art.steps import QCResult
-from game_art.style import StyleCard
+from galley.batch import graph as G
+from galley.batch.store import BatchStore
+from galley.cli import app as cli
+from galley.config import Pricing, Settings
+from galley.errors import ExecutionError, GAError, InputError, TimeoutError_, UpstreamError
+from galley.ledger import Ledger
+from galley.paths import REPO_ROOT
+from galley.steps import QCResult
+from galley.style import StyleCard
 
 JSON = dict[str, Any]
 
@@ -144,7 +144,7 @@ def test_happy_path_pauses_at_selection(fake_env: Env) -> None:
     assert [(n.item_id, n.label) for n in st.numbers[:2]] == [("i1", "i1#1"), ("i1", "i1#2")]
     assert all(i.status == "generated" and i.candidates == 2 for i in st.items)
     assert st.cost == pytest.approx(0.12)
-    assert "ga batch select" in (st.next_command or "")
+    assert "galley batch select" in (st.next_command or "")
     wf = fake_env.client.workflows[0]
     assert wf["expand"]["inputs"]["brief"] == "描述1" and wf["gen"]["inputs"]["n"] == 2
     assert wf["save"]["inputs"]["subfolder"] == "ga/b1/i1/1"
@@ -340,7 +340,7 @@ def test_cli_select_numbers(cli_env: Env) -> None:
     r = runner.invoke(cli.app, ["batch", "start", str(m), "--out", str(cli_env.out), "--json"])
     assert r.exit_code == 0, r.output
     d = json.loads(r.stdout)
-    assert d["stage"] == "awaiting_selection" and "ga batch select" in d["next_command"]
+    assert d["stage"] == "awaiting_selection" and "galley batch select" in d["next_command"]
     r = runner.invoke(cli.app, ["batch", "select", str(cli_env.dir), "1", "99", "--json"])
     assert r.exit_code == 3 and json.loads(r.stdout)["ok"] is False
     r = runner.invoke(cli.app, ["batch", "select", str(cli_env.dir), "1", "3", "--item", "i3=5,6", "--json"])
@@ -372,7 +372,7 @@ def test_cli_rerun_and_bad_item_arg(cli_env: Env) -> None:
 
 
 def test_comfy_unreachable_aborts_run_resumable(fake_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    from game_art.errors import UpstreamError
+    from galley.errors import UpstreamError
     orig, state = fake_env.client.submit, {"down": True}
 
     def down(wf: JSON) -> str:
@@ -499,7 +499,7 @@ def test_wait_timeout_or_comfy_5xx_halts_run_resumable(
     monkeypatch.setattr(fake_env.client, "wait", flaky)
     with pytest.raises(GAError) as ei:
         fake_env.start()
-    assert ei.value.details["resume"] == f"ga batch resume {fake_env.dir}"
+    assert ei.value.details["resume"] == f"galley batch resume {fake_env.dir}"
     st = G.get_status(fake_env.dir, deps=fake_env.deps)
     assert st.stage == "interrupted" and _items(st)["i2"].status == "pending" and _items(st)["i2"].attempts == 0
     st = fake_env.resume()
@@ -509,7 +509,7 @@ def test_wait_timeout_or_comfy_5xx_halts_run_resumable(
 
 
 def test_comfy_4xx_still_fails_only_that_item(fake_env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
-    from game_art.errors import UpstreamError
+    from galley.errors import UpstreamError
     orig = fake_env.client.wait
 
     def bad(pid: str, timeout: float) -> JSON:
@@ -566,7 +566,7 @@ def test_start_without_expand_ok_when_items_set_prompt(fake_env: Env) -> None:
 
 
 def test_candidates_applied_to_edit_node(tmp_path: Path) -> None:
-    from game_art.batch.manifest import Item, Manifest
+    from galley.batch.manifest import Item, Manifest
     m = Manifest(batch_id="b", workflow=REPO_ROOT / "workflows" / "ref_to_asset.json", candidates=3,
                  items=[Item(id="x", brief="灯笼")], max_retries=None, budget=None)
     wf = G.build_workflow(m, "x", "灯笼", 1)

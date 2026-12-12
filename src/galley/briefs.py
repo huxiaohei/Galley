@@ -9,7 +9,7 @@
         brief: 关羽，绿袍金甲……
         asset_type: character    # 可选：这一项单独指定
 
-只认 items / prefix / asset_type，其余字段忽略，所以批量清单（ga batch 用的 manifest）也能直接读。
+只认 items / prefix / asset_type，其余字段忽略，所以批量清单（galley batch 用的 manifest）也能直接读。
 
 序列帧（一张图里排多帧）的项多写几个字段，固定的那段"画面平均分成几格……"由程序拼：
 

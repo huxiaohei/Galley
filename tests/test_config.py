@@ -4,8 +4,8 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from game_art.config import Target, load_settings
-from game_art.errors import BudgetExceeded, ExecutionError, InputError, TimeoutError_, UpstreamError
+from galley.config import Target, load_settings
+from galley.errors import BudgetExceeded, ExecutionError, InputError, TimeoutError_, UpstreamError
 from tests.conftest import REPO, write_cfg
 
 
@@ -142,7 +142,7 @@ def test_provider_without_any_base_url_is_invalid(tmp_path: Path) -> None:
 
 
 def test_model_choices_lists_profiles_then_targets(tmp_path: Path) -> None:
-    from game_art.config import model_choices
+    from galley.config import model_choices
 
     p = tmp_path / "config.yaml"
     p.write_text(

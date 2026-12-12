@@ -22,15 +22,15 @@ from langgraph.types import Command, StateSnapshot, interrupt
 from PIL import Image
 from pydantic import BaseModel
 
-from game_art.comfy.client import ComfyClient
-from game_art.comfy.workflow import apply_sets, find_uploads, load_workflow
-from game_art.config import Settings, load_settings
-from game_art.errors import BudgetExceeded, ExecutionError, GAError, InputError
-from game_art.imaging import contact_sheet
-from game_art.ledger import Ledger
-from game_art.providers.router import Router
-from game_art.steps import QCResult, qc_score
-from game_art.style import load_style_card
+from galley.comfy.client import ComfyClient
+from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
+from galley.config import Settings, load_settings
+from galley.errors import BudgetExceeded, ExecutionError, GAError, InputError
+from galley.imaging import contact_sheet
+from galley.ledger import Ledger
+from galley.providers.router import Router
+from galley.steps import QCResult, qc_score
+from galley.style import load_style_card
 
 from .manifest import Manifest, load_manifest
 from .store import BatchStore
@@ -249,8 +249,8 @@ def build_graph(m: Manifest, store: BatchStore, deps: Deps) -> StateGraph[BatchS
                     budget = await_budget(budget)
                 pngs = run_comfy(item_id, it["brief"], k, prompt_id)
             except GAError as e:
-                if _halts_run(e):  # 不是单项的问题：中止本次运行，ga batch resume 续跑（会续等已提交的任务）
-                    e.details["resume"] = f"ga batch resume {store.root}"
+                if _halts_run(e):  # 不是单项的问题：中止本次运行，galley batch resume 续跑（会续等已提交的任务）
+                    e.details["resume"] = f"galley batch resume {store.root}"
                     raise
                 it.update({"attempts": k_round, "candidates": [], "status": "failed", "error": e.message})
                 return {"items": {**state["items"], item_id: it}, "current": None, "budget": budget}
@@ -395,7 +395,7 @@ def resolve_selection(state: BatchState, value: Any) -> dict[str, list[int]]:
         elif iid not in items:
             problems.append(f"项 {iid} 不存在")
         elif items[iid]["status"] != "generated":
-            problems.append(f"项 {iid} 状态为 {items[iid]['status']}，不能选（可用 ga batch rerun 重跑）")
+            problems.append(f"项 {iid} 状态为 {items[iid]['status']}，不能选（可用 galley batch rerun 重跑）")
         else:
             for n in ns:
                 add(n, iid)
@@ -452,10 +452,10 @@ def _status(store: BatchStore, m: Manifest, app: App, cfg: RunnableConfig, deps:
             c = v["items"][iid]["candidates"][j - 1]
             numbers.append(NumberEntry(number=n, item_id=iid, label=f"{iid}#{n}", path=c["path"],
                                        score=(c["qc"] or {}).get("score"), passed=(c["qc"] or {}).get("passed")))
-    next_cmd = {"awaiting_selection": f"ga batch select {d} <编号...>（或 --item <项>=<编号,...>；"
-                                      f"不满意用 ga batch rerun {d} <项...>）",
-                "awaiting_budget": f"ga batch resume {d} --budget <新预算>",
-                "interrupted": f"ga batch resume {d}", "finished": None}[stage]
+    next_cmd = {"awaiting_selection": f"galley batch select {d} <编号...>（或 --item <项>=<编号,...>；"
+                                      f"不满意用 galley batch rerun {d} <项...>）",
+                "awaiting_budget": f"galley batch resume {d} --budget <新预算>",
+                "interrupted": f"galley batch resume {d}", "finished": None}[stage]
     return BatchStatus(
         batch_id=m.batch_id, batch_dir=str(d), stage=stage, waiting=_waiting(snap), sheet_path=v["sheet_path"],
         cost=deps.ledger.spent(prefix), budget=v["budget"], items=items, numbers=numbers, next_command=next_cmd,
@@ -475,7 +475,7 @@ def start_batch(manifest_path: Path, out_root: Path, *, deps: Deps | None = None
         "current": None, "budget": m.budget, "numbers": [], "selection": None, "sheet_path": None}
     with store.lock():
         if store.spec_path.exists() or store.state_db.exists():
-            raise InputError("batch_exists", f"批次目录已存在：{store.root}；继续请用 ga batch resume / status")
+            raise InputError("batch_exists", f"批次目录已存在：{store.root}；继续请用 galley batch resume / status")
         store.save_spec(m)
         with _opened(store.root, deps, lock=False) as (store, m, app, cfg):
             app.invoke(init, cfg)

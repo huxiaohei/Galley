@@ -8,8 +8,8 @@ import pytest
 import requests
 import responses
 
-from game_art.comfy.client import ComfyClient
-from game_art.errors import ExecutionError, InputError, TimeoutError_, UpstreamError
+from galley.comfy.client import ComfyClient
+from galley.errors import ExecutionError, InputError, TimeoutError_, UpstreamError
 
 BASE = "http://comfy.test:8188"
 
