@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 import torch
 
-from galley.comfy.workflow import apply_sets, load_workflow
+from galley.comfyapi.workflow import apply_sets, load_workflow
 from galley.core.paths import REPO_ROOT, resolve_repo_path
 from galley.nodes import NODE_CLASS_MAPPINGS
 from galley.nodes import registry as nodes

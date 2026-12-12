@@ -13,12 +13,12 @@ from galley.cli._apps import batch_app
 from galley.core.errors import InputError
 
 if TYPE_CHECKING:
-    from galley.batch.graph import BatchStatus
+    from galley.batch.image_graph import BatchStatus
 
 
 # ---------------------------------------------------------------- batch
 def _batch_graph() -> ModuleType:
-    from galley.batch import graph  # 延迟导入：langgraph 只在批量命令里用到
+    from galley.batch import image_graph as graph  # 延迟导入：langgraph 只在批量命令里用到
     return graph
 
 

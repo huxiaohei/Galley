@@ -23,8 +23,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from galley.comfy.editor import from_editor_graph, is_editor_graph
-from galley.comfy.workflow import load_workflow, resolve_repo_values
+from galley.comfyapi.editor import from_editor_graph, is_editor_graph
+from galley.comfyapi.workflow import load_workflow, resolve_repo_values
 from galley.core import records
 from galley.core.errors import InputError
 from galley.core.paths import resolve_repo_path

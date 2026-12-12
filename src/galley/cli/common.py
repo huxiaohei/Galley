@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any
 import typer
 
 from galley.cli import preset
-from galley.comfy import client as comfy_client
-from galley.comfy.workflow import apply_sets, find_uploads
+from galley.comfyapi import client as comfy_client
+from galley.comfyapi.workflow import apply_sets, find_uploads
 from galley.core import records
 from galley.core.config import load_settings
 from galley.core.errors import BudgetExceeded, GalleyError, InputError

@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from galley.comfy.editor import from_editor_graph, to_editor_graph
+from galley.comfyapi.editor import from_editor_graph, to_editor_graph
 from galley.core.errors import InputError
 
 INFO: dict[str, Any] = {

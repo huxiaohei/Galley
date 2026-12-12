@@ -7,7 +7,7 @@ import typer
 
 from galley.cli import common, preset
 from galley.cli._apps import app
-from galley.comfy.workflow import load_workflow
+from galley.comfyapi.workflow import load_workflow
 from galley.core.config import load_settings
 
 

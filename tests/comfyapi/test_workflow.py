@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
+from galley.comfyapi.workflow import apply_sets, find_uploads, load_workflow
 from galley.core.errors import InputError
 
 

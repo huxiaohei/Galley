@@ -24,8 +24,8 @@ from pydantic import BaseModel
 
 from galley.batch.manifest import Manifest, load_manifest
 from galley.batch.store import BatchStore
-from galley.comfy.client import ComfyClient
-from galley.comfy.workflow import apply_sets, find_uploads, load_workflow
+from galley.comfyapi.client import ComfyClient
+from galley.comfyapi.workflow import apply_sets, find_uploads, load_workflow
 from galley.core.config import Settings, load_settings
 from galley.core.errors import BudgetExceeded, ExecutionError, GalleyError, InputError
 from galley.core.ledger import Ledger

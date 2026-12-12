@@ -9,8 +9,8 @@ import typer
 
 from galley.cli import common
 from galley.cli._apps import comfy_app
-from galley.comfy.editor import to_editor_graph
-from galley.comfy.workflow import apply_sets, load_workflow
+from galley.comfyapi.editor import to_editor_graph
+from galley.comfyapi.workflow import apply_sets, load_workflow
 from galley.core.config import load_settings
 from galley.core.errors import InputError
 from galley.core.paths import REPO_ROOT
