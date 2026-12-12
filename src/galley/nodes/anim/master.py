@@ -6,6 +6,7 @@ from typing import Any
 
 from galley.anim import job as J
 from galley.core.errors import InputError
+from galley.core.paths import resolve_repo_path
 from galley.nodes.anim.common import ANIM, ANIM_OUT, output_root, previews
 from galley.nodes.common import CATEGORY, galley_errors
 
@@ -54,6 +55,6 @@ class GalleyAnimMaster:
             folder: str = "") -> dict[str, Any]:
         if not master.strip():
             raise InputError("anim_master_missing", "还没填定稿图的路径")
-        job = J.create(Path(master.strip()), output_root(folder), character=character.strip(),
+        job = J.create(Path(resolve_repo_path(master.strip())), output_root(folder), character=character.strip(),
                        key=key.strip() or "auto", target_height=target_height)
         return {"ui": {"images": previews([job.path(J.MASTER)])}, "result": (job,)}

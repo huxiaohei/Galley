@@ -8,6 +8,7 @@ from typing import Any
 from galley.anim import job as J
 from galley.anim import pipeline
 from galley.core.errors import InputError
+from galley.core.paths import resolve_repo_path
 from galley.nodes.anim.common import ANIM, ANIM_IN, ANIM_OUT
 from galley.nodes.common import CATEGORY, galley_errors
 
@@ -40,4 +41,4 @@ class GalleyAnimLoadClip:
                 return (pipeline.load_clip(anim, clip),)
         if not path.strip():
             raise InputError("anim_clip_missing", "还没有视频：填 path，或者接一个视频节点到 video")
-        return (pipeline.load_clip(anim, Path(path.strip())),)
+        return (pipeline.load_clip(anim, Path(resolve_repo_path(path.strip()))),)

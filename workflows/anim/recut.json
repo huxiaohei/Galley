@@ -1,0 +1,159 @@
+{
+  "master": {
+    "class_type": "GalleyAnimMaster",
+    "inputs": {
+      "master": "@repo/examples/anim/masters/hj_boss_guanhai.png",
+      "character": "",
+      "key": "auto",
+      "target_height": 256,
+      "folder": ""
+    },
+    "_meta": {
+      "title": "载入原画（找到已有的任务）"
+    }
+  },
+  "action": {
+    "class_type": "GalleyAnimAction",
+    "inputs": {
+      "anim": [
+        "master",
+        0
+      ],
+      "action": "attack",
+      "brief": "",
+      "duration": 0.0,
+      "hit": 0.0,
+      "briefs_path": "@repo/examples/anim/briefs.yaml",
+      "item": "attack"
+    },
+    "_meta": {
+      "title": "动作设定"
+    }
+  },
+  "style": {
+    "class_type": "GalleyStyleCard",
+    "inputs": {
+      "path": "@repo/examples/image/style_cards/sanguo_chibi.yaml"
+    },
+    "_meta": {
+      "title": "风格卡"
+    }
+  },
+  "prepare": {
+    "class_type": "GalleyAnimPrepare",
+    "inputs": {
+      "anim": [
+        "action",
+        0
+      ],
+      "pixel_art": false
+    },
+    "_meta": {
+      "title": "准备视频输入"
+    }
+  },
+  "gates": {
+    "class_type": "GalleyAnimGates",
+    "inputs": {
+      "anim": [
+        "prepare",
+        0
+      ],
+      "take": 0
+    },
+    "_meta": {
+      "title": "视频初检"
+    }
+  },
+  "matte": {
+    "class_type": "GalleyAnimMatte",
+    "inputs": {
+      "anim": [
+        "gates",
+        0
+      ],
+      "protect": "",
+      "local_background": 0
+    },
+    "_meta": {
+      "title": "抠图"
+    }
+  },
+  "register": {
+    "class_type": "GalleyAnimRegister",
+    "inputs": {
+      "anim": [
+        "matte",
+        0
+      ],
+      "lock_feet": "auto"
+    },
+    "_meta": {
+      "title": "对位"
+    }
+  },
+  "finish": {
+    "class_type": "GalleyAnimFinish",
+    "inputs": {
+      "anim": [
+        "register",
+        0
+      ],
+      "mode": "hd",
+      "target_height": 0,
+      "colour_lock": true
+    },
+    "_meta": {
+      "title": "后期"
+    }
+  },
+  "cut": {
+    "class_type": "GalleyAnimCut",
+    "inputs": {
+      "anim": [
+        "finish",
+        0
+      ],
+      "seconds": 0.0,
+      "hit": 0.0,
+      "hold_ms": 80
+    },
+    "_meta": {
+      "title": "剪辑"
+    }
+  },
+  "review": {
+    "class_type": "GalleyAnimReview",
+    "inputs": {
+      "anim": [
+        "cut",
+        0
+      ],
+      "qc": false,
+      "profile": "vision",
+      "style": [
+        "style",
+        0
+      ],
+      "tag": ""
+    },
+    "_meta": {
+      "title": "审阅"
+    }
+  },
+  "export": {
+    "class_type": "GalleyAnimExport",
+    "inputs": {
+      "anim": [
+        "review",
+        0
+      ],
+      "webm": true,
+      "godot": false,
+      "name": ""
+    },
+    "_meta": {
+      "title": "导出"
+    }
+  }
+}

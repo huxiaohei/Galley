@@ -11,9 +11,8 @@ from galley.nodes import NODE_CLASS_MAPPINGS
 from galley.nodes import registry as nodes
 
 WF_DIR = REPO_ROOT / "workflows"
-NAMES = ["text_to_asset", "text_to_asset_qc", "ref_to_asset", "style_samples", "compose_template",
-         "seamless_texture", "sprite_sheet", "sound_effect"]
 WORKFLOW_FILES = sorted(WF_DIR.rglob("*.json"))
+NAMES = [f"{f.parent.name}/{f.stem}" for f in WORKFLOW_FILES]
 BUILTINS: dict[str, Any] = {
     "LoadImage": {"required": {"image": ("STRING",)}, "returns": ("IMAGE", "MASK")},
     "PreviewAny": {"required": {"source": ("*",)}, "returns": ("STRING",)},  # ComfyUI 自带：把任意值显示成文字
@@ -65,6 +64,28 @@ def test_required_inputs_present(wf: Path) -> None:
     for nid, node in data.items():
         missing = _required(node["class_type"]) - set(node["inputs"])
         assert not missing, f"{nid} 缺少必填输入 {missing}"
+
+
+@pytest.mark.parametrize("wf", WORKFLOW_FILES, ids=NAMES)
+def test_inputs_are_declared(wf: Path) -> None:
+    data = load_workflow(wf)
+    for nid, node in data.items():
+        if node["class_type"] in BUILTINS:
+            continue
+        node_cls: Any = NODE_CLASS_MAPPINGS[node["class_type"]]
+        spec = node_cls.INPUT_TYPES()
+        declared = set(spec["required"]) | set(spec.get("optional", {})) | set(spec.get("hidden", {}))
+        unknown = set(node["inputs"]) - declared
+        assert not unknown, f"{nid} 有节点不认的输入 {unknown}"
+
+
+def test_anim_workflows_cover_the_chain() -> None:
+    chain = ["GalleyAnimMaster", "GalleyAnimAction", "GalleyAnimPrepare", "GalleyAnimGates", "GalleyAnimMatte",
+             "GalleyAnimRegister", "GalleyAnimFinish", "GalleyAnimCut", "GalleyAnimReview", "GalleyAnimExport"]
+    for name, source in (("clip_to_anim", "GalleyAnimLoadClip"), ("loop_action", "GalleyVideoGenerate"),
+                         ("oneshot_action", "GalleyVideoGenerate")):
+        classes = {n["class_type"] for n in load_workflow(WF_DIR / "anim" / f"{name}.json").values()}
+        assert set(chain) | {source} <= classes, name
 
 
 @pytest.mark.parametrize("wf", WORKFLOW_FILES, ids=NAMES)
@@ -139,7 +160,8 @@ def test_sprite_sheet_structure() -> None:
 @pytest.mark.parametrize("wf", WORKFLOW_FILES, ids=NAMES)
 def test_workflows_accept_sets(wf: Path) -> None:
     data = load_workflow(wf)
-    assert "save" in apply_sets(data, ["save.name=x"])
+    target = "export.name=x" if wf.parent.name == "anim" else "save.name=x"
+    assert target.split(".", maxsplit=1)[0] in apply_sets(data, [target])
 
 
 def test_repo_prefix_resolved_by_load_workflow() -> None:

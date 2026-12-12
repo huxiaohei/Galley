@@ -1,7 +1,21 @@
-"""Galley 节点注册表：每个节点一个文件，按领域放在 image/、sound/ 下，在这里汇总。
+"""Galley 节点注册表：每个节点一个文件，按领域放在 image/、sound/、anim/ 下，在这里汇总。
 
 新增节点：在对应领域的目录新建文件写节点类，然后在下面 import 并加进 _NODES 和 NODE_DISPLAY_NAME_MAPPINGS。
 """
+from galley.nodes.anim.action import GalleyAnimAction
+from galley.nodes.anim.load_clip import GalleyAnimLoadClip
+from galley.nodes.anim.master import GalleyAnimMaster
+from galley.nodes.anim.motion_expand import GalleyMotionExpand
+from galley.nodes.anim.review import GalleyAnimExport, GalleyAnimReview
+from galley.nodes.anim.steps import (
+    GalleyAnimCut,
+    GalleyAnimFinish,
+    GalleyAnimGates,
+    GalleyAnimMatte,
+    GalleyAnimPrepare,
+    GalleyAnimRegister,
+)
+from galley.nodes.anim.video_generate import GalleyVideoGenerate
 from galley.nodes.image.cloud_edit import GalleyCloudEdit
 from galley.nodes.image.cloud_generate import GalleyCloudGenerate
 from galley.nodes.image.compose_template import GalleyComposeTemplate
@@ -24,6 +38,9 @@ _NODES: tuple[type, ...] = (
     GalleyCloudGenerate, GalleyCloudEdit, GalleyRemoveBackground, GalleyMakeSeamless,
     GalleyQCScore, GalleyQCReview, GalleyComposeTemplate, GalleySpriteSheet, GalleySaveAsset,
     GalleySoundGenerate, GalleySoundProcess, GalleySaveSound,
+    GalleyAnimMaster, GalleyAnimAction, GalleyMotionExpand, GalleyAnimPrepare, GalleyVideoGenerate,
+    GalleyAnimLoadClip, GalleyAnimGates, GalleyAnimMatte, GalleyAnimRegister, GalleyAnimFinish, GalleyAnimCut,
+    GalleyAnimReview, GalleyAnimExport,
 )
 
 NODE_CLASS_MAPPINGS: dict[str, type] = {c.__name__: c for c in _NODES}
@@ -39,12 +56,45 @@ NODE_DISPLAY_NAME_MAPPINGS: dict[str, str] = {
     "GalleyComposeTemplate": "Galley Compose Template", "GalleySpriteSheet": "Galley Sprite Sheet",
     "GalleySaveAsset": "Galley Save Asset", "GalleySoundGenerate": "Galley Sound Generate",
     "GalleySoundProcess": "Galley Sound Process", "GalleySaveSound": "Galley Save Sound",
+    "GalleyAnimMaster": "Galley Anim Master", "GalleyAnimAction": "Galley Anim Action",
+    "GalleyMotionExpand": "Galley Motion Expand", "GalleyAnimPrepare": "Galley Anim Prepare",
+    "GalleyVideoGenerate": "Galley Video Generate", "GalleyAnimLoadClip": "Galley Anim Load Clip",
+    "GalleyAnimGates": "Galley Anim Gates", "GalleyAnimMatte": "Galley Anim Matte",
+    "GalleyAnimRegister": "Galley Anim Register", "GalleyAnimFinish": "Galley Anim Finish",
+    "GalleyAnimCut": "Galley Anim Cut", "GalleyAnimReview": "Galley Anim Review",
+    "GalleyAnimExport": "Galley Anim Export",
 }
 
 __all__ = [
-    "NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS",
-    "GalleyCloudEdit", "GalleyCloudGenerate", "GalleyComposeTemplate", "GalleyMakeSeamless",
-    "GalleyPromptExpand", "GalleyQCReview", "GalleyQCScore", "GalleyReferenceAnalyze",
-    "GalleyReferenceImages", "GalleyRemoveBackground", "GalleySaveAsset", "GalleySaveSound",
-    "GalleySoundGenerate", "GalleySoundProcess", "GalleySpriteSheet", "GalleyStyleCard",
+    "NODE_CLASS_MAPPINGS",
+    "NODE_DISPLAY_NAME_MAPPINGS",
+    "GalleyAnimAction",
+    "GalleyAnimCut",
+    "GalleyAnimExport",
+    "GalleyAnimFinish",
+    "GalleyAnimGates",
+    "GalleyAnimLoadClip",
+    "GalleyAnimMaster",
+    "GalleyAnimMatte",
+    "GalleyAnimPrepare",
+    "GalleyAnimRegister",
+    "GalleyAnimReview",
+    "GalleyCloudEdit",
+    "GalleyCloudGenerate",
+    "GalleyComposeTemplate",
+    "GalleyMakeSeamless",
+    "GalleyMotionExpand",
+    "GalleyPromptExpand",
+    "GalleyQCReview",
+    "GalleyQCScore",
+    "GalleyReferenceAnalyze",
+    "GalleyReferenceImages",
+    "GalleyRemoveBackground",
+    "GalleySaveAsset",
+    "GalleySaveSound",
+    "GalleySoundGenerate",
+    "GalleySoundProcess",
+    "GalleySpriteSheet",
+    "GalleyStyleCard",
+    "GalleyVideoGenerate",
 ]

@@ -22,7 +22,10 @@ from tests.conftest import write_cfg
 ALL = {"GalleyStyleCard", "GalleyReferenceImages", "GalleyPromptExpand", "GalleyReferenceAnalyze",
        "GalleyCloudGenerate", "GalleyCloudEdit", "GalleyRemoveBackground", "GalleyMakeSeamless",
        "GalleyQCScore", "GalleyQCReview", "GalleyComposeTemplate", "GalleySaveAsset",
-       "GalleySpriteSheet", "GalleySoundGenerate", "GalleySoundProcess", "GalleySaveSound"}
+       "GalleySpriteSheet", "GalleySoundGenerate", "GalleySoundProcess", "GalleySaveSound",
+       "GalleyAnimMaster", "GalleyAnimAction", "GalleyMotionExpand", "GalleyAnimPrepare", "GalleyVideoGenerate",
+       "GalleyAnimLoadClip", "GalleyAnimGates", "GalleyAnimMatte", "GalleyAnimRegister", "GalleyAnimFinish",
+       "GalleyAnimCut", "GalleyAnimReview", "GalleyAnimExport"}
 
 
 @pytest.fixture(autouse=True)

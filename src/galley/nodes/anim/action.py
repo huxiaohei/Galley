@@ -7,6 +7,7 @@ from typing import Any
 from galley.anim import job as J
 from galley.anim.briefs import ACTION_KINDS, MAX_SECONDS, AnimAction, load_anim_briefs
 from galley.core.errors import InputError
+from galley.core.paths import resolve_repo_path
 from galley.nodes.anim.common import ANIM, ANIM_IN, ANIM_OUT
 from galley.nodes.common import CATEGORY, galley_errors
 
@@ -46,7 +47,7 @@ class GalleyAnimAction:
     def run(self, anim: J.AnimJob, action: str = "attack", brief: str = "", duration: float = 0.0,
             hit: float = 0.0, briefs_path: str = "", item: str = "") -> tuple[J.AnimJob, str]:
         if briefs_path.strip() and item.strip():
-            chosen = load_anim_briefs(Path(briefs_path.strip())).get(item.strip())
+            chosen = load_anim_briefs(Path(resolve_repo_path(briefs_path.strip()))).get(item.strip())
         else:
             if not brief.strip():
                 raise InputError("anim_no_brief", "动作还没写描述：填 brief，或者填动作清单和 item")

@@ -6,9 +6,10 @@
 """
 from __future__ import annotations
 
+import shutil
 import tempfile
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from PIL import Image
 
@@ -22,8 +23,14 @@ from galley.prompting.style import StyleCard
 from galley.providers.base import VideoRequest, VideoResult
 
 TAKE_SECONDS = 6          # 动作模板的时间线是按 6 秒一段写的
-INPUT = "input.png"
-PROMPT = "prompt.txt"
+PREPARE, GATES, MATTE, REGISTER, FINISH, CUT, REVIEW, PACKAGE = (
+    "prepare", "gates", "matte", "register", "finish", "cut", "review", "package")
+INPUT = f"{PREPARE}/input.png"
+PROMPT = f"{PREPARE}/prompt.txt"
+JOB_FILE = f"{PREPARE}/registration_job.json"
+OUTPUT_FPS = 12           # 单次动作调好节奏后的帧率
+LOOP_KINDS = {"idle": ("idle", "run"), "walk": ("gait", "walk"), "run": ("gait", "run")}
+FINISH_MODES = ("hd", "pixel", "hibit")
 
 
 class VideoRouter(Protocol):
@@ -32,7 +39,7 @@ class VideoRouter(Protocol):
 
 def action_note(action: str) -> str:
     """动作类型的英文说明（上游动作模板的 motion 一段），交给动作扩写当约束。"""
-    from galley.anim.actions import ACTIONS
+    from galley.anim.actions import ACTIONS  # 只在用到时加载
 
     note: str = ACTIONS[action].motion
     return note
@@ -142,3 +149,278 @@ def accept(job: J.AnimJob, take: int) -> J.AnimJob:
         r.accepted = take
     job.update(change)
     return job.at("accept", J.fingerprint(job.token, take))
+
+
+# ---------------------------------------------------------------- 本机处理的几步（不花钱）
+def _clear(path: Path) -> Path:
+    """算法函数要求输出目录不存在（先写在旁边、核对通过才发布），重算前先删掉旧的。"""
+    if path.exists():
+        shutil.rmtree(path)
+    return path
+
+
+def _need_action(job: J.AnimJob) -> J.AnimRecord:
+    record = job.read()
+    if record.action is None:
+        raise InputError("anim_no_action", "还没选动作：先接「动作设定」节点")
+    return record
+
+
+def _key_hex(value: Any) -> str:
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        return "#{:02x}{:02x}{:02x}".format(*(int(v) for v in value))
+    return str(value)
+
+
+def _step_result(job: J.AnimJob, step: str) -> dict[str, Any]:
+    done = job.read().steps.get(step)
+    if done is None:
+        raise InputError("anim_step_missing", f"还没有做「{step}」这一步")
+    return done.result
+
+
+def prepare(job: J.AnimJob, *, pixel_art: bool = False) -> J.AnimJob:
+    """把原画摆上视频画布、铺抠图底色，写 prepare/input.png、prompt.txt 和对位用的 registration_job.json。
+    提示词取动作扩写（或自己写）的主体、朝向和动作；载入现成视频时可以没有提示词，只用来对位。"""
+    from galley.anim import prepare as prep
+
+    record = _need_action(job)
+    prompt = record.prompt or {}
+    assert record.action is not None
+    params = {"action": record.action.action, "key": record.key, "pixel_art": pixel_art,
+              "subject": prompt.get("subject", ""), "facing": prompt.get("facing"), "extra": prompt.get("extra")}
+    out, key, done = J.cached(job, PREPARE, params)
+    if done is None:
+        summary = prep.prepare_input(job.path(J.MASTER), _clear(out), action=record.action.action, key=record.key,
+                                     pixel_art=pixel_art, subject=str(params["subject"]),
+                                     facing=prompt.get("facing"), extra=prompt.get("extra") or None)
+        done = {"key_color": _key_hex(summary.get("keyColor")), "warnings": summary.get("warnings", 0)}
+    return J.finish(job, PREPARE, key, done)
+
+
+def gates(job: J.AnimJob) -> J.AnimJob:
+    """给还没初检过的每段视频做数值初检（面积、脚底、身份、缩放、出画、背景、结束姿势……），打分记进 anim.json。
+    没指定接受哪段时，下游用分最高的。"""
+    from galley.anim import gates as G
+
+    if not job.path(JOB_FILE).is_file():
+        raise InputError("anim_not_prepared", "还没有准备视频输入：先接「准备视频输入」节点")
+    record = job.read()
+    if not record.takes:
+        raise InputError("anim_no_take", "这个动作还没有视频：先生成或载入一段")
+    ledger = job.path(GATES, "takes.jsonl")
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    for index, take in enumerate(record.takes):
+        if take.gates is not None:
+            continue
+        report = G.judge_take(job.path(JOB_FILE), video=job.path(take.file), take=Path(take.file).stem,
+                              takes=ledger)
+        verdict = {k: report.get(k) for k in ("status", "reasons", "warnings", "failed", "warned", "score")}
+        verdict["checks"] = report.get("checks", [])
+
+        def change(r: J.AnimRecord, i: int = index, v: dict[str, Any] = verdict) -> None:
+            r.takes[i].gates = v
+            score = v.get("score")
+            r.takes[i].score = float(score) if isinstance(score, (int, float)) else None
+        job.update(change)
+    record = job.read()
+    return job.at(GATES, J.fingerprint(job.token, [t.gates for t in record.takes], record.accepted))
+
+
+def failed_gates(job: J.AnimJob, take: int | None = None) -> list[str]:
+    """这段视频初检没过的项（修正语句库的 id），用来挑修正语句。"""
+    index, chosen = job.accepted_take() if take is None else (take, job.read().takes[take])
+    del index
+    gates_ = chosen.gates or {}
+    return [str(g) for g in gates_.get("failed") or []]
+
+
+def matte(job: J.AnimJob, *, protect: tuple[str, ...] = (), local_background: int = 0) -> J.AnimJob:
+    """把接受的那段视频解成帧并软边抠图（底色用准备输入时定的那个），写 matte/。"""
+    from galley.anim import clip
+
+    index, take = job.accepted_take()
+    key_color = _step_result(job, PREPARE).get("key_color", "auto")
+    params = {"take": take.file, "key": key_color, "protect": list(protect), "local": local_background}
+    out, key, done = J.cached(job, MATTE, params)
+    if done is None:
+        summary = clip.process(job.path(take.file), _clear(out), name=f"take{index + 1:02d}",
+                               matte=clip.MatteOptions(key=key_color, protect_colors=protect,
+                                                       local_background=local_background,
+                                                       reference=job.path(J.MASTER)))
+        done = {"frames": str(out / "frames-clean"), "matte": summary.get("matte"),
+                "warnings": summary.get("warnings", [])}
+    return J.finish(job, MATTE, key, done)
+
+
+def register(job: J.AnimJob, *, lock_feet: bool | None = None) -> J.AnimJob:
+    """把抠好的帧对位到原画（同一个缩放、同一个锚点）；走、跑默认锁脚底。写 register/。"""
+    from galley.anim import register as reg
+
+    record = _need_action(job)
+    assert record.action is not None
+    lock = lock_feet if lock_feet is not None else record.action.action in ("walk", "run")
+    frames = Path(_step_result(job, MATTE)["frames"])
+    out, key, done = J.cached(job, REGISTER, {"lock": lock})
+    if done is None:
+        options = reg.ApplyOptions(lock=("feet",) if lock else ())
+        summary = reg.register_frames(job.path(JOB_FILE), frames, _clear(out), options)
+        done = {"frames": str(out / "frames"), "qa": summary.get("qa"), "warnings": summary.get("warnings", 0)}
+    return J.finish(job, REGISTER, key, done)
+
+
+def finish(job: J.AnimJob, *, mode: str = "hd", target_height: int | None = None,
+           colour_lock: bool = True) -> J.AnimJob:
+    """后期：缩到目标高度，hd 干净的半透明边、pixel 共用调色板的像素风、hibit 每个角色一套调色板。
+    颜色锁定把颜色拉回原画、压闪烁（hibit 不锁）。写 finish/。"""
+    from galley.anim.finish.run import finish_clip
+
+    if mode not in FINISH_MODES:
+        raise InputError("anim_bad_finish", f"后期只能是 {' / '.join(FINISH_MODES)}")
+    record = _need_action(job)
+    assert record.action is not None
+    height = target_height or record.target_height
+    lock = colour_lock and mode != "hibit"
+    frames = Path(_step_result(job, REGISTER)["frames"])
+    out, key, done = J.cached(job, FINISH, {"mode": mode, "height": height, "lock": lock})
+    if done is None:
+        summary = finish_clip(frames, _clear(out), mode=mode, target_height=height,
+                              colour_lock="rest" if lock else None, clip=record.action.id,
+                              character=record.character)
+        info = files.read_json(out / "finish.json")
+        done = {"frames": str(out / "frames"), "size": info.get("size"), "anchor": info.get("anchor"),
+                "mode": mode, "qa": summary.get("qa")}
+    return J.finish(job, FINISH, key, done)
+
+
+def _source_fps(job: J.AnimJob) -> str:
+    from galley.anim import video
+
+    _index, take = job.accepted_take()
+    rate = video.probe(job.path(take.file)).get("fps_rational")
+    return str(rate) if rate else "30/1"
+
+
+def cut(job: J.AnimJob, *, seconds: float | None = None, hit: float | None = None,
+        hold_ms: int = 80) -> J.AnimJob:
+    """剪辑：循环动作挑一段首尾相接的循环；单次动作按运动量压到目标时长，打击点放在 hit 那一成（不给时自动找）。
+    在后期之后的帧上做（打包时按哈希核对帧）。写 cut/selection.json。"""
+    from galley.anim import loop, retime
+
+    record = _need_action(job)
+    action = record.action
+    assert action is not None
+    frames = Path(_step_result(job, FINISH)["frames"])
+    fps = _source_fps(job)
+    duration = seconds if seconds is not None else action.seconds
+    point = hit if hit is not None else action.hit
+    params = {"fps": fps, "seconds": duration, "hit": point, "hold": hold_ms}
+    out, key, done = J.cached(job, CUT, params)
+    if done is None:
+        _clear(out)
+        if action.kind == "loop":
+            kind, state = LOOP_KINDS[action.action]
+            summary = loop.select(frames, out, fps=fps, kind=kind, state=state)
+            done = {"kind": "loop", "confidence": summary.get("confidence"), "frames": summary.get("frames")}
+        else:
+            count = len(list(frames.glob("*.png")))
+            ms = round(duration * 1000)
+            summary = retime.retime_oneshot(frames, out, fps=fps, frame_range=(0, count), duration=ms,
+                                            output_fps=OUTPUT_FPS)
+            contact = (summary.get("suggestedContact") or files.read_json(out / "selection.json").get(
+                "suggestedContact") or {})
+            if point is not None and contact.get("sourceIndex") is not None:
+                shutil.rmtree(out)
+                summary = retime.retime_oneshot(
+                    frames, out, fps=fps, frame_range=(0, count), duration=ms, output_fps=OUTPUT_FPS,
+                    keys=[f"hit={contact['sourceIndex']}@{point}+{hold_ms}"])
+            done = {"kind": "oneshot", "frames": summary.get("frames"), "duration_ms": summary.get("durationMs"),
+                    "impact_ms": summary.get("impactMs")}
+        done["selection"] = str(out / "selection.json")
+    return J.finish(job, CUT, key, done)
+
+
+def _selected_frames(job: J.AnimJob) -> list[Path]:
+    frames = Path(_step_result(job, FINISH)["frames"])
+    selection = files.read_json(Path(_step_result(job, CUT)["selection"]))
+    names = [str(n) for n in selection.get("sourceFiles") or []]
+    return [frames / names[int(i)] for i in selection.get("sourceIndices") or []]
+
+
+def contact_sheet(paths: list[Path], out: Path, *, columns: int = 8, cell: int = 160,
+                  background: tuple[int, int, int] = (128, 128, 128)) -> Path:
+    """把选中的帧按顺序排成一张接触表（灰底，等大的格子），给人看、也给看图质检看。"""
+    rows = max(1, -(-len(paths) // columns))
+    sheet = Image.new("RGB", (cell * min(columns, max(1, len(paths))), cell * rows), background)
+    for i, path in enumerate(paths):
+        with Image.open(path) as im:
+            frame = im.convert("RGBA")
+        frame.thumbnail((cell - 8, cell - 8))
+        x = (i % columns) * cell + (cell - frame.width) // 2
+        y = (i // columns) * cell + (cell - frame.height) // 2
+        sheet.paste(frame, (x, y), frame)
+    sheet.save(out)
+    return out
+
+
+def review(job: J.AnimJob, *, router: ChatRouter | None = None, style: StyleCard | None = None,
+           profile: str = "vision", tag: str = "") -> J.AnimJob:
+    """审阅用的东西：接触表、按剪好的节奏播三遍的预览动图；给了 router 时再让看图模型对照原画列问题
+    （人物走样、转身、兵器变形……，每条带修正语句 id）。写 review/。"""
+    from galley.anim import loop
+    from galley.prompting.motion import qc_anim
+
+    record = _need_action(job)
+    action = record.action
+    assert action is not None
+    out, key, done = J.cached(job, REVIEW, {"qc": router is not None, "profile": profile})
+    if done is None:
+        J.fresh_dir(out)
+        sheet = contact_sheet(_selected_frames(job), out / "sheet.png")
+        loop.loop_preview_gif(Path(_step_result(job, FINISH)["frames"]), Path(_step_result(job, CUT)["selection"]),
+                              out / "preview.gif", passes=3 if action.kind == "loop" else 1)
+        done = {"sheet": str(sheet), "preview": str(out / "preview.gif"), "qc": None}
+        if router is not None:
+            with Image.open(job.path(J.MASTER)) as m, Image.open(sheet) as s:
+                result = qc_anim(router, m.convert("RGBA"), s.convert("RGB"), action=action.action,
+                                 action_note=action_note(action.action), brief=action.brief, style=style,
+                                 tag=tag or "anim/review", profile=profile)
+            done["qc"] = result.model_dump()
+    index, _take = job.accepted_take()
+
+    def change(r: J.AnimRecord) -> None:
+        r.takes[index].qc = done.get("qc") if done else None
+    job.update(change)
+    return J.finish(job, REVIEW, key, done)
+
+
+def export(job: J.AnimJob, *, formats: tuple[str, ...] = ("png", "webm"), godot: bool = False,
+           name: str = "") -> J.AnimJob:
+    """打包：PNG 图集、WebM、animation.json（3.0），解码校验通过才算数；godot 时另出 Godot 的 SpriteFrames。
+    写 package/（和 godot/）。"""
+    from galley.anim import export as ex
+    from galley.anim.export_godot import export_godot
+
+    record = _need_action(job)
+    action = record.action
+    assert action is not None
+    fin = _step_result(job, FINISH)
+    label = name or f"{record.character}-{action.id}"
+    params = {"formats": list(formats), "godot": godot, "name": label}
+    out, key, done = J.cached(job, PACKAGE, params)
+    if done is None:
+        options = ex.PackageOptions.create(
+            Path(fin["frames"]), _clear(out), name=label, formats=",".join(formats),
+            loop=action.kind == "loop", terminal=action.kind == "hold",
+            selection=Path(_step_result(job, CUT)["selection"]), source_size=fin.get("size"),
+            source_anchor=fin.get("anchor"), key=_step_result(job, PREPARE).get("key_color", "auto"),
+            pixel_art=fin.get("mode") in ("pixel", "hibit"))
+        summary = ex.package(options)
+        checked = ex.verify(out) if "webm" in formats else None
+        done = {"package": str(out), "manifest": str(out / "animation.json"), "frames": summary.get("frameCount"),
+                "duration_ms": summary.get("durationMs"), "verified": checked is not None, "godot": None}
+        if godot:
+            target = _clear(job.path("godot"))
+            export_godot([out], target, name=record.character, default=label)
+            done["godot"] = str(target)
+    return J.finish(job, PACKAGE, key, done)

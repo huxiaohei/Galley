@@ -1,4 +1,4 @@
-"""动画流程里不依赖算法模块的几步：动作扩写、生成视频、载入视频、接受。云端一律用假的。"""
+"""动画流程：动作扩写、生成视频、载入视频、接受，以及本机几步的前置检查。云端一律用假的。"""
 from __future__ import annotations
 
 import json
@@ -45,6 +45,7 @@ def _job(tmp_path: Path, action: str = "attack") -> J.AnimJob:
 
 
 def _prepared(job: J.AnimJob) -> None:
+    job.path(P.PREPARE).mkdir(exist_ok=True)
     Image.new("RGB", (32, 32), (0, 255, 0)).save(job.path(P.INPUT))
     job.path(P.PROMPT).write_text("a bandit chops once", encoding="utf-8")
 
@@ -102,3 +103,29 @@ def test_load_clip_and_accept(tmp_path: Path) -> None:
         P.accept(job, 3)
     P.accept(job, 0)
     assert job.read().accepted == 0
+
+
+def test_local_steps_need_their_inputs(tmp_path: Path) -> None:
+    job = _job(tmp_path)
+    with pytest.raises(InputError, match="准备"):
+        P.gates(job)
+    _prepared(job)
+    job.path(P.JOB_FILE).write_text("{}", encoding="utf-8")
+    with pytest.raises(InputError, match="还没有视频"):
+        P.gates(job)
+    with pytest.raises(InputError, match="后期"):
+        P.finish(job, mode="watercolour")
+    with pytest.raises(InputError, match="register"):
+        P.finish(job)
+
+
+def test_contact_sheet_lays_frames_in_rows(tmp_path: Path) -> None:
+    paths = []
+    for i in range(10):
+        path = tmp_path / f"f{i}.png"
+        Image.new("RGBA", (40, 80), (255, 0, 0, 255)).save(path)
+        paths.append(path)
+    out = P.contact_sheet(paths, tmp_path / "sheet.png", columns=4, cell=50)
+    with Image.open(out) as sheet:
+        assert sheet.size == (200, 150)
+        assert sheet.getpixel((25, 25)) == (255, 0, 0) and sheet.getpixel((175, 125)) == (128, 128, 128)
