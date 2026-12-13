@@ -253,6 +253,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
   - **补帧**：`fill_jumps` 在相邻两帧轮廓变化（`alpha > 100` 的异或 / 较大那帧的面积）超过 `JUMP_CHANGE` 时，从中间挑让前后两步里较大那步最小的一帧，降到 `JUMP_GAIN` 以下才补；时间从前一帧对半分，前一帧是打击点那帧（含定住）或太短时从后一帧的开头分，总时长不变、tick 网格不变。0.78 这条线：关羽 45→53 是 0.83（跳）、45→50 是 0.67、管亥举刀直接接砍到位是 0.73（看着干脆，不能补）。不是按"运动量均匀取帧"重写 `auto_oneshot` 的插值，那会改上游的行为和测试。"起手、收手各至少两帧过渡"没有单独做：打击点在 0.4 时起手本来有两格，跳得大的那步会被补。
   - **手动**：`--frames`（`RunOptions.frames`）走 `retime` 的 `spans`，每帧一样长，倒放的片子里正中那帧在里面时记成打击点；`--skip`（`RunOptions.skip`）二选一。两样都记下 `frames_take`，接受了别的一段就不用（帧号只对那一段有意义）。`--keep-smears` 关掉自动跳（`skip_smears`，连质检报的一起不跳）。
   - 剪辑的缓存参数里带 `pick`（版本号、手动的帧、质检报的帧），所以更新后第一次 recut 会按新办法重剪一次。
+  - 有关键帧时 `actions.with_keyframe` 的那句时间轴要求"每帧清晰、没有动态模糊、拖影和刀光"，没有真实拍过；它让提示词变了，下次 `retake` 是新的一段，`recut` 照旧用已有的视频。
 - **参考视频（`motion_ref`）没做**：中转站的 `input_references` 里视频只认公开的 http 地址（happywan 的说明写明不认 data: URL，别的没写），本机文件要先传到哪里没有定，seedance 还不许它和首尾帧一起用。
 - **不花钱的命令不去要新视频**：`run_chain` 在 `router is None` 且已经有视频时走 `pipeline.use_takes`，不调 `generate`。模板或摆放改过、提示词变了时，`recut`、`accept`、`final` 以前会因为"这个提示词还缺一段"报 `anim_would_pay`。
 - **碰边容忍**：对位的 `video-edge-touch` 默认一碰就报错。`ApplyOptions.max_edge_share`：碰边的帧里贴着边（最外 `EDGE_BAND` 6 像素）的主体像素占这一帧主体的比例都不超过它时只记警告，`canvas-overflow` 也一起放宽（`_edge_share`，检查结果里有 `edgeShare`）。命令行是 `--allow-edge-touch 1%`（存进 `cli.json` 的 `edge_touch`），节点是「对位」的 `edge_touch`。需求方量过的那段是 15 帧、0.54%。

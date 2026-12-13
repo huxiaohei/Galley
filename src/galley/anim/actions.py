@@ -186,7 +186,8 @@ def with_keyframe(template: ActionTemplate) -> ActionTemplate:
     return replace(template, timeline=(
         _REST,
         (CALM_SPAN_S, KEYFRAME_MOVE_S, "perform the motion so that it arrives exactly at the key pose supplied as "
-         "the final frame (the same hands on the same grip, the same direction, the same weapon angle)"),
+         "the final frame (the same hands on the same grip, the same direction, the same weapon angle); every frame "
+         "stays crisp and solid, with no motion blur, smear frames, speed lines, weapon trails or glowing arcs"),
         (KEYFRAME_MOVE_S, TEMPLATE_DURATION_S, "HOLD exactly that final-frame key pose with only faint breathing; "
          "never move back toward the starting pose")))
 
