@@ -129,3 +129,17 @@ def test_contact_sheet_lays_frames_in_rows(tmp_path: Path) -> None:
     with Image.open(out) as sheet:
         assert sheet.size == (200, 150)
         assert sheet.getpixel((25, 25)) == (255, 0, 0) and sheet.getpixel((175, 125)) == (128, 128, 128)
+
+
+@pytest.mark.parametrize(("start", "files", "indices", "expected"), [
+    (0, ["f0.png", "f1.png", "f2.png", "f3.png"], [1, 3, 3], ["f1.png", "f3.png", "f3.png"]),  # 调节奏：列出全部帧
+    (36, ["f36.png", "f37.png", "f38.png"], [36, 38, 37], ["f36.png", "f38.png", "f37.png"]),  # 挑循环：只列窗口里的帧
+])
+def test_selected_frames_follow_the_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: int,
+                                           files: list[str], indices: list[int], expected: list[str]) -> None:
+    selection = tmp_path / "selection.json"
+    selection.write_text(json.dumps({"start": start, "sourceFiles": files, "sourceIndices": indices}))
+    results = {P.FINISH: {"frames": str(tmp_path / "frames")}, P.CUT: {"selection": str(selection)}}
+    monkeypatch.setattr(P, "_step_result", lambda job, step: results[step])
+    job = J.AnimJob(dir=tmp_path, stage=P.CUT, token="t")
+    assert [p.name for p in P._selected_frames(job)] == expected

@@ -341,8 +341,10 @@ def cut(job: J.AnimJob, *, seconds: float | None = None, hit: float | None = Non
 def _selected_frames(job: J.AnimJob) -> list[Path]:
     frames = Path(_step_result(job, FINISH)["frames"])
     selection = files.read_json(Path(_step_result(job, CUT)["selection"]))
+    # sourceFiles 只列 [start, endExclusive) 里的帧（挑循环时不从 0 开始），sourceIndices 是全片的帧号
     names = [str(n) for n in selection.get("sourceFiles") or []]
-    return [frames / names[int(i)] for i in selection.get("sourceIndices") or []]
+    start = int(selection.get("start") or 0)
+    return [frames / names[int(i) - start] for i in selection.get("sourceIndices") or []]
 
 
 def contact_sheet(paths: list[Path], out: Path, *, columns: int = 8, cell: int = 160,
