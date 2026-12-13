@@ -421,7 +421,8 @@ def review(job: J.AnimJob, *, router: ChatRouter | None = None, style: StyleCard
         if router is not None:
             with Image.open(job.path(J.MASTER)) as m, Image.open(sheet) as s:
                 result = qc_anim(router, m.convert("RGBA"), s.convert("RGB"), action=action.action,
-                                 action_note=action_note(action.action), brief=action.brief, style=style,
+                                 action_note=action_note(action.action),
+                                 brief=str((record.prompt or {}).get("brief") or action.brief), style=style,
                                  tag=tag or "anim/review", profile=profile)
             done["qc"] = result.model_dump()
     index, _take = job.accepted_take()

@@ -119,7 +119,12 @@ def expand_motion(router: ChatRouter, brief: str, *, action: str, action_note: s
         if obj.get("facing") not in FACINGS:
             obj["facing"] = "right"
 
-    obj = _ask_json(router, [Message(role="system", text=system), Message(role="user", text=brief)],
+    # 只发描述时，模型常把描述当主体、把意见当点缀（2026-12-13 重拍攻击时"腰间横扫"被改回"举到肩上斜劈"），
+    # 所以有意见时一起发过去，并写明以意见为准
+    lines = feedback_lines(feedback)
+    user = brief if not lines else (f"动作描述：{brief}\n修订意见（和描述矛盾时以意见为准，按意见改写动作）："
+                                    + "".join(f"\n- {line}" for line in lines))
+    obj = _ask_json(router, [Message(role="system", text=system), Message(role="user", text=user)],
                     profile=profile, tag=tag, check=check)
     return MotionPrompt(subject=obj["subject"].strip(), facing=obj["facing"], motion=obj["motion"].strip())
 

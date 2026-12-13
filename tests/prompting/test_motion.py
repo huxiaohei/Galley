@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 import pytest
@@ -79,3 +80,24 @@ def test_qc_anim_maps_clauses_and_ok() -> None:
     assert "weapon-shape：兵器不许变形" in router.calls[0]["messages"][0].text
     assert qc_anim(FakeRouter('{"ok": true, "issues": []}'), img, img, action="idle", action_note="",
                    tag="t").ok
+
+
+class CaptureChat:
+    def __init__(self) -> None:
+        self.messages: list[Message] = []
+
+    def chat(self, profile: str, messages: list[Message], *, tag: str,
+             json_mode: bool = False) -> tuple[ChatResult, Target]:
+        self.messages = messages
+        text = json.dumps({"subject": "a bandit", "facing": "right", "motion": "one waist-high sweep"})
+        return ChatResult(text=text, input_tokens=1, output_tokens=1, raw={}), Target(provider="p", model="m")
+
+
+def test_feedback_goes_out_with_priority() -> None:
+    chat = CaptureChat()
+    expand_motion(chat, "举到肩上斜劈", action="attack", action_note="ONE attack", feedback="改成腰间横扫", tag="t")
+    system, user = chat.messages[0].text, chat.messages[1].text
+    assert "改成腰间横扫" in user and "以意见为准" in user and "举到肩上斜劈" in user
+    assert "修订意见优先于动作描述" in system
+    expand_motion(chat, "举到肩上斜劈", action="attack", action_note="ONE attack", tag="t")
+    assert chat.messages[1].text == "举到肩上斜劈"

@@ -162,7 +162,9 @@ def recut(
 def retake(
     job_dir: Path = typer.Argument(..., help="动作目录"),
     fix: list[str] = typer.Option([], "--fix", help="加一条修正语句（id，如 never-turn；见审阅结果里的建议），可重复"),
-    note: list[str] = typer.Option([], "--note", help="我的补充意见，会交给动作扩写，可重复"),
+    note: list[str] = typer.Option([], "--note", help="我的意见，交给动作扩写，可重复；和清单里的描述矛盾时以它为准"),
+    brief: str | None = typer.Option(None, "--brief", help="换掉这个动作的描述（只对这个动作目录有效，清单不改）；"
+                                                            "写空字符串回到清单里的"),
     n: int = typer.Option(1, "--n", min=1, max=4, help="这次生成几段"),
     max_cost: float | None = typer.Option(None, "--max-cost", help="估算超过这个美元数就不做（退出码 9）"),
     as_json: bool = typer.Option(False, "--json"),
@@ -172,14 +174,17 @@ def retake(
         folder, opts = runner.load_options(job_dir)
         if opts.clips:
             raise InputError("anim_clip_job", "这个动作用的是现成的视频，没法重拍：换一段视频用 galley anim run --clip")
-        if not fix and not note:
-            raise InputError("anim_retake_empty", "至少给一条 --fix 或 --note")
+        if not fix and not note and brief is None:
+            raise InputError("anim_retake_empty", "至少给一条 --fix、--note 或 --brief")
         record = J.open_job(folder).read()
         old = record.prompt or {}
         fixes = list(dict.fromkeys([*(old.get("fixes") or []), *fix]))
         lines = [str(old.get("feedback") or ""), *note]
         feedback = "\n".join(line for line in dict.fromkeys(s.strip() for s in lines) if line)
-        opts = opts.model_copy(update={"n": n})   # 新提示词补齐到 n 段，旧提示词的几段不动
+        update: dict[str, Any] = {"n": n}         # 新提示词补齐到 n 段，旧提示词的几段不动
+        if brief is not None:
+            update["brief"] = brief.strip()
+        opts = opts.model_copy(update=update)
         _estimate(opts, generate=True, expand=True, qc=opts.qc, max_cost=max_cost)
         J.open_job(folder).update(lambda r: setattr(r, "accepted", None))
         tag = common.new_tag("anim")
