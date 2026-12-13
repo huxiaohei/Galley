@@ -185,8 +185,25 @@ class GalleyAnimCut:
             "hit": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.95, "step": 0.05, "tooltip": (
                 "打击的那一下放在第几成（0.4 = 40% 处）。0 用「动作设定」里的，再没有就按动作自动排。")}),
             "hold_ms": ("INT", {"default": 80, "min": 0, "max": 500, "tooltip": "打击的那一下停多久（毫秒）。"}),
+        }, "optional": {
+            "skip_smears": ("BOOLEAN", {"default": True, "tooltip": (
+                "跳过拖影帧：模型自己画的刀被拉成半透明的一片、和身体断开，或者一道很大的刀光。跳过后前后两帧"
+                "直接接上，倒放回收里的同一帧也一起跳。只对攻击这类只播一遍的动作有效。")}),
+            "skip": ("STRING", {"default": "", "tooltip": (
+                "再手动排除几帧，如 61-63 或 61,62,63（后期之后 finish/frames 里的编号）。和 frames 二选一。")}),
+            "frames": ("STRING", {"default": "", "tooltip": (
+                "自动挑得不对时，直接写播哪几帧，如 45,48,51,55-59,145（同上的编号，按顺序播、每帧一样长）。"
+                "写了就不再自动挑。和 skip 二选一。")}),
         }}
 
     @galley_errors
-    def run(self, anim: J.AnimJob, seconds: float = 0.0, hit: float = 0.0, hold_ms: int = 80) -> tuple[J.AnimJob]:
-        return (pipeline.cut(anim, seconds=seconds or None, hit=hit or None, hold_ms=hold_ms),)
+    def run(self, anim: J.AnimJob, seconds: float = 0.0, hit: float = 0.0, hold_ms: int = 80,
+            skip_smears: bool = True, skip: str = "", frames: str = "") -> tuple[J.AnimJob]:
+        from galley.anim.pick import parse_frames
+
+        try:
+            chosen, dropped = parse_frames(frames), parse_frames(skip)
+        except ValueError as e:
+            raise InputError("anim_bad_frames", str(e)) from None
+        return (pipeline.cut(anim, seconds=seconds or None, hit=hit or None, hold_ms=hold_ms,
+                             frames=chosen or None, skip=dropped, smears=skip_smears),)

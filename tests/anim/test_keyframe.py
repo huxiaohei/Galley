@@ -10,8 +10,8 @@ import pytest
 from PIL import Image
 
 from galley.anim import job as J
+from galley.anim import pick, retime, runner
 from galley.anim import pipeline as P
-from galley.anim import retime, runner
 from galley.anim.briefs import AnimAction, parse_anim_briefs
 from galley.core import files
 from galley.core.config import Settings, video_profile
@@ -170,5 +170,7 @@ def test_cut_pins_the_hit_to_the_middle_of_a_bounced_take(tmp_path: Path, monkey
         (out / "selection.json").write_text(json.dumps({"suggestedContact": {"sourceIndex": 3}}), encoding="utf-8")
         return {"frames": 8, "durationMs": 700, "suggestedContact": {"sourceIndex": 3}}
     monkeypatch.setattr(retime, "retime_oneshot", fake_retime)
+    monkeypatch.setattr(pick, "smear_frames", lambda paths: [{"frame": 2, "why": "piece", "value": 0.3}])
     P.cut(job)
     assert calls[-1]["keys"] == [f"hit=10@{P.KEYFRAME_HIT}+80"]
+    assert calls[-1]["skip"] == (2, 17)   # 倒放里的同一帧（20 - 1 - 2）一起跳

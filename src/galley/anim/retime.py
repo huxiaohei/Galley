@@ -30,7 +30,7 @@ import bisect
 import itertools
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -40,6 +40,7 @@ import numpy as np
 import numpy.typing as npt
 
 from galley.anim import loop as gait_loop
+from galley.anim import pick
 from galley.core import files
 from galley.image import raster
 
@@ -399,22 +400,26 @@ def detect_phases(steps: Array, pose: Array) -> Json:
 
 
 def auto_oneshot(steps: Array, pose: Array, start: int, *, duration_ms: int, rate: Fraction,
-                 keys: Sequence[Json] = (), event_sources: Sequence[tuple[str, int]] = ()) -> Json:
+                 keys: Sequence[Json] = (), event_sources: Sequence[tuple[str, int]] = (),
+                 skip: Iterable[int] = ()) -> Json:
     """自动调节奏的单次动作：播放的源帧、每帧 tick 数和事件。
 
     ``steps``/``pose`` 覆盖源帧 start、start+1……；``keys`` 里是绝对源帧号。输出从起动前一帧（静止姿势）开始，
-    到收住那帧结束。"""
+    到收住那帧结束。``skip`` 里的源帧（绝对帧号，如拖影帧）不播，前后两帧直接接上；首尾两帧和 keys 不跳。"""
     phases = detect_phases(steps, pose)
     first = max(0, phases["onset"] - 1)
     last = phases["settle"]
     kept = []
     key_frames = {int(key["source"]) - start for key in keys}
+    skipped = {int(i) - start for i in skip} - key_frames - {first, last}
     cut = 0
     hold_runs = []
     for a, b in phases["holds"]:
         if b - a + 1 > AUTO_HOLD_KEEP + 1:
             hold_runs.append((a, b))
     for i in range(first, last + 1):   # a hold keeps its first frames (a beat) and its last (the way out)
+        if i in skipped:
+            continue
         inside = next(((a, b) for a, b in hold_runs if a <= i <= b), None)
         if inside is not None and i - inside[0] >= AUTO_HOLD_KEEP and i != inside[1] and i not in key_frames:
             cut += 1
@@ -479,6 +484,7 @@ def auto_oneshot(steps: Array, pose: Array, start: int, *, duration_ms: int, rat
     impact = next((frame_of[frame] for frame, _p, _h, name in pins if name == "hit"), None)
     info = {"onset": start + phases["onset"], "settle": start + phases["settle"], "first": start + first,
             "holds": [[start + a, start + b] for a, b in phases["holds"]], "cutFrames": cut,
+            "skipped": sorted(start + i for i in skipped if first <= i <= last),
             "sourceFrames": last - first + 1, "activeStep": phases["active"],
             "outputFps": gait_loop.fps_text(Fraction(rate)), "tickHz": hz, "ticksPerFrame": per,
             "keys": [{"name": name, "frame": frame, "tick": frame_of[frame], "holdFrames": hold}
@@ -518,6 +524,8 @@ class RetimeOptions:
     auto_oneshot: bool = False
     keys: Sequence[str] = field(default_factory=tuple)           # auto_oneshot：NAME=SRC@F[+HOLDms]
     event_sources: Sequence[str] = field(default_factory=tuple)  # auto_oneshot：NAME=SRC
+    skip: Sequence[int] = field(default_factory=tuple)           # auto_oneshot：不播的源帧（拖影帧）
+    fill_jumps: bool = False                   # auto_oneshot：相邻两帧跳得太大时在中间补一帧（pick.fill_jumps）
 
     @property
     def ticks_text(self) -> str | None:
@@ -674,8 +682,14 @@ def _retime_auto(frames_dir: Path, out: Path, fps: Fraction, opts: RetimeOptions
     if len(set(names)) != len(names):
         raise ValueError("every --key needs its own name")
     result = auto_oneshot(profile["steps"], profile["pose"], start, duration_ms=int(opts.duration), rate=rate,
-                          keys=keys, event_sources=[parse_event_source(text) for text in opts.event_sources])
+                          keys=keys, event_sources=[parse_event_source(text) for text in opts.event_sources],
+                          skip=opts.skip)
     indices, ticks, hz = result["indices"], result["ticks"], result["hz"]
+    info = result["info"]
+    if opts.fill_jumps:
+        indices, ticks, added = pick.fill_jumps(pick.Outline(clip.paths), indices, ticks, skip=opts.skip,
+                                                keep=[] if result["impactTick"] is None else [result["impactTick"]])
+        info["filled"] = added
     durations, edges = tick_durations(ticks, hz)
     starts = frame_starts(durations)
     total = starts[-1]
@@ -685,7 +699,6 @@ def _retime_auto(frames_dir: Path, out: Path, fps: Fraction, opts: RetimeOptions
     events = sorted((place_event(event, starts, edges, hz) for event in result["events"] + custom),
                     key=lambda event: (event["atMs"], event["name"]))
     contact = suggest_contact(clip, kind, indices, starts)
-    info = result["info"]
     extra: Json = {"ticks": ticks, "tickHz": hz, "auto": info}
     if impact is not None:
         extra["impactMs"] = int(starts[impact])
@@ -726,7 +739,8 @@ def _retime_auto(frames_dir: Path, out: Path, fps: Fraction, opts: RetimeOptions
     summary: Json = {"output": str(out), "selection": str(out / "selection.json"),
                      "metadata": str(out / "retime-report.json"), "frames": len(indices), "durationMs": total,
                      "policy": "oneshot",
-                     "auto": {key: info[key] for key in ("onset", "settle", "first", "cutFrames", "sourceFrames")}}
+                     "auto": {key: info[key] for key in ("onset", "settle", "first", "cutFrames", "sourceFrames",
+                                                         "skipped", "filled") if key in info}}
     if impact is not None:
         summary["impactMs"] = int(starts[impact])
     return summary
@@ -820,13 +834,16 @@ def retime(frames_dir: Path, output_dir: Path, *, fps: Any, options: RetimeOptio
 
 def retime_oneshot(frames_dir: Path, output_dir: Path, *, fps: Any, frame_range: tuple[int, int], duration: int,
                    keys: Sequence[str] = (), kind: str = "other", output_fps: Any = None,
-                   events: Sequence[str] = (), event_sources: Sequence[str] = ()) -> Json:
+                   events: Sequence[str] = (), event_sources: Sequence[str] = (), skip: Sequence[int] = (),
+                   fill_jumps: bool = False) -> Json:
     """单次动作的自动调节奏（上游的 --auto-oneshot）：把源帧 [start, end) 压到 ``duration`` 毫秒。
 
     打击点等关键帧用 ``keys`` 显式给（``"hit=31@0.4+60"``：源帧 31 落在总时长的 40%，定住 60 毫秒）；
     不给时只按运动能量自动找起动、收住并剪掉中间的定格。``fps`` 是源帧率，``output_fps`` 是输出网格
-    （默认源帧率）。等于 ``retime(..., options=RetimeOptions(auto_oneshot=True, ...))``。
+    （默认源帧率）。``skip`` 里的源帧不播；``fill_jumps`` 时相邻两帧跳得太大就在中间补一帧。
+    等于 ``retime(..., options=RetimeOptions(auto_oneshot=True, ...))``。
     """
     return retime(frames_dir, output_dir, fps=fps, options=RetimeOptions(
         kind=kind, frame_range=frame_range, duration=duration, output_fps=output_fps, auto_oneshot=True,
-        keys=tuple(keys), events=tuple(events), event_sources=tuple(event_sources)))
+        keys=tuple(keys), events=tuple(events), event_sources=tuple(event_sources), skip=tuple(skip),
+        fill_jumps=fill_jumps))

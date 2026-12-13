@@ -6,8 +6,10 @@
 """
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -426,49 +428,114 @@ def _source_fps(job: J.AnimJob) -> str:
 
 
 def cut(job: J.AnimJob, *, seconds: float | None = None, hit: float | None = None,
-        hold_ms: int = 80) -> J.AnimJob:
+        hold_ms: int = 80, frames: Sequence[int] | None = None, skip: Sequence[int] = (),
+        smears: bool = True) -> J.AnimJob:
     """剪辑：循环动作挑一段首尾相接的循环；单次动作按运动量压到目标时长，打击点放在 hit 那一成（不给时自动找）。
-    在后期之后的帧上做（打包时按哈希核对帧）。写 cut/selection.json。"""
-    from galley.anim import loop, retime
+    在后期之后的帧上做（打包时按哈希核对帧）。写 cut/selection.json。
+
+    单次动作另外：拖影帧不播（``smears`` 时本地量出来的、看图质检报过 no-extras 的，加上 ``skip`` 手写的；
+    "原片 + 倒放"的片子里倒放的同一帧一起跳），相邻两帧跳得太大时在中间补一帧（pick.fill_jumps）。
+    ``frames`` 给了就只按它播（finish/frames 的帧号，平分时长），不再自动挑；和 ``skip`` 二选一。"""
+    from galley.anim import loop, pick, retime
 
     record = _need_action(job)
     action = record.action
     assert action is not None
-    frames = Path(_step_result(job, FINISH)["frames"])
+    if frames and skip:
+        raise InputError("anim_frames_and_skip", "手动指定帧和排除帧只能二选一")
+    if action.kind == "loop" and (frames or skip):
+        raise InputError("anim_frames_loop", "手动指定帧、排除帧只对攻击这类只播一遍的动作有效，循环动作是自动挑的")
+    frame_dir = Path(_step_result(job, FINISH)["frames"])
     fps = _source_fps(job)
     duration = seconds if seconds is not None else action.seconds
     point = hit if hit is not None else action.hit
-    bounced = job.accepted_take()[1].bounced
+    _index, take = job.accepted_take()
+    bounced = take.bounced
     if bounced and point is None:
         point = KEYFRAME_HIT
     params: dict[str, Any] = {"fps": fps, "seconds": duration, "hit": point, "hold": hold_ms}
     if bounced:
         params["bounced"] = True
+    if action.kind != "loop":   # 改了取帧的办法：旧的剪法一律重算一次
+        params["pick"] = {"v": 1, "frames": list(frames or []), "skip": sorted(set(skip)), "smears": smears,
+                          "qc": sorted(take.smears) if smears else []}
     out, key, done = J.cached(job, CUT, params)
     if done is None:
         _clear(out)
         if action.kind == "loop":
             kind, state = LOOP_KINDS[action.action]
-            summary = loop.select(frames, out, fps=fps, kind=kind, state=state)
+            summary = loop.select(frame_dir, out, fps=fps, kind=kind, state=state)
             done = {"kind": "loop", "confidence": summary.get("confidence"), "frames": summary.get("frames")}
         else:
-            count = len(list(frames.glob("*.png")))
+            paths = sorted(frame_dir.glob("*.png"))
+            count = len(paths)
             ms = round(duration * 1000)
-            summary = retime.retime_oneshot(frames, out, fps=fps, frame_range=(0, count), duration=ms,
-                                            output_fps=OUTPUT_FPS)
-            contact = (summary.get("suggestedContact") or files.read_json(out / "selection.json").get(
-                "suggestedContact") or {})
-            if bounced:   # 关键帧片子是"原片 + 倒放"，打击的那一下就在正中，不用猜
-                contact = {"sourceIndex": count // 2}
-            if point is not None and contact.get("sourceIndex") is not None:
-                shutil.rmtree(out)
-                summary = retime.retime_oneshot(
-                    frames, out, fps=fps, frame_range=(0, count), duration=ms, output_fps=OUTPUT_FPS,
-                    keys=[f"hit={contact['sourceIndex']}@{point}+{hold_ms}"])
-            done = {"kind": "oneshot", "frames": summary.get("frames"), "duration_ms": summary.get("durationMs"),
-                    "impact_ms": summary.get("impactMs")}
+            if frames:
+                done = _cut_frames(frame_dir, out, list(frames), fps=fps, ms=ms, count=count, bounced=bounced)
+            else:
+                found = pick.smear_frames(paths) if smears else []
+                chosen = set(skip) | {f["frame"] for f in found} | (set(take.smears) if smears else set())
+                if bounced:
+                    chosen = pick.mirrored(chosen, count)
+                drop = tuple(sorted(i for i in chosen if 0 <= i < count))
+                summary = retime.retime_oneshot(frame_dir, out, fps=fps, frame_range=(0, count), duration=ms,
+                                                output_fps=OUTPUT_FPS, skip=drop, fill_jumps=True)
+                contact = (summary.get("suggestedContact") or files.read_json(out / "selection.json").get(
+                    "suggestedContact") or {})
+                if bounced:   # 关键帧片子是"原片 + 倒放"，打击的那一下就在正中，不用猜
+                    contact = {"sourceIndex": count // 2}
+                if point is not None and contact.get("sourceIndex") is not None:
+                    shutil.rmtree(out)
+                    summary = retime.retime_oneshot(
+                        frame_dir, out, fps=fps, frame_range=(0, count), duration=ms, output_fps=OUTPUT_FPS,
+                        keys=[f"hit={contact['sourceIndex']}@{point}+{hold_ms}"], skip=drop, fill_jumps=True)
+                auto = summary.get("auto") or {}
+                done = {"kind": "oneshot", "frames": summary.get("frames"), "duration_ms": summary.get("durationMs"),
+                        "impact_ms": summary.get("impactMs"), "skipped": auto.get("skipped", []),
+                        "smears": found, "filled": auto.get("filled", [])}
+            done["source_indices"] = files.read_json(out / "selection.json").get("sourceIndices")
         done["selection"] = str(out / "selection.json")
     return J.finish(job, CUT, key, done)
+
+
+def _cut_frames(frame_dir: Path, out: Path, frames: list[int], *, fps: str, ms: int, count: int,
+                bounced: bool) -> dict[str, Any]:
+    """按手写的帧号剪：每帧一样长，总长 ms；"原片 + 倒放"的片子里正中那帧在里面时记成打击点。"""
+    from galley.anim import retime
+
+    bad = [i for i in frames if not 0 <= i < count]
+    if bad:
+        raise InputError("anim_bad_frames", f"帧号 {bad[:5]} 不在 0–{count - 1} 里（finish/frames 的编号）")
+    if len(frames) < 2:
+        raise InputError("anim_bad_frames", "手动指定帧至少要两帧")
+    middle = count // 2 if bounced and count // 2 in frames else None
+    summary = retime.retime(frame_dir, out, fps=fps, options=retime.RetimeOptions(
+        kind="other", spans=",".join(str(i) for i in frames), duration=ms, impact_source=middle, policy="oneshot"))
+    return {"kind": "oneshot", "frames": summary.get("frames"), "duration_ms": summary.get("durationMs"),
+            "impact_ms": summary.get("impactMs"), "manual": True}
+
+
+_FRAME_NO = re.compile(r"第\s*(\d+)\s*(?:[–—\-~至到]\s*(\d+)\s*)?帧")
+SMEAR_CLAUSES = ("no-extras",)
+
+
+def qc_smears(qc: dict[str, Any] | None, sources: Sequence[int]) -> set[int]:
+    """看图质检报了多余东西（no-extras：刀光、拖影）的那几帧，换成源帧号。质检说的"第 N 帧"是接触表上的
+    第 N 格（从 1 数），也就是这次剪法的第 N 帧。"""
+    found: set[int] = set()
+    for issue in (qc or {}).get("issues") or []:
+        if issue.get("clause") not in SMEAR_CLAUSES:
+            continue
+        for a, b in _FRAME_NO.findall(str(issue.get("text") or "")):
+            for n in range(int(a), int(b or a) + 1):
+                if 1 <= n <= len(sources):
+                    found.add(int(sources[n - 1]))
+    return found
+
+
+def _selected_sources(job: J.AnimJob) -> list[int]:
+    selection = files.read_json(Path(_step_result(job, CUT)["selection"]))
+    return [int(i) for i in selection.get("sourceIndices") or []]
 
 
 def _selected_frames(job: J.AnimJob) -> list[Path]:
@@ -522,9 +589,11 @@ def review(job: J.AnimJob, *, router: ChatRouter | None = None, style: StyleCard
             done["qc"] = result.model_dump()
     index, _take = job.accepted_take()
     if router is not None:   # 不看图时保留这段视频上次的质检结果
+        found = qc_smears(done.get("qc") if done else None, _selected_sources(job))
 
         def change(r: J.AnimRecord) -> None:
             r.takes[index].qc = done.get("qc") if done else None
+            r.takes[index].smears = sorted(set(r.takes[index].smears) | found)
         job.update(change)
     return J.finish(job, REVIEW, key, done)
 

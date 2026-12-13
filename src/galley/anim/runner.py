@@ -48,6 +48,10 @@ class RunOptions(BaseModel):
     cut_seconds: float | None = None
     hit: float | None = None
     hold_ms: int = 80
+    frames: list[int] = []     # recut --frames：手动指定播哪几帧（finish/frames 的编号）
+    skip: list[int] = []       # recut --skip：手动排除的帧（和 frames 二选一）
+    frames_take: int | None = None   # 上面两项是对着第几段视频（从 0 数）写的；接受了别的一段就不再用
+    skip_smears: bool = True   # 剪辑时跳过拖影帧
     qc: bool = True
 
 
@@ -125,7 +129,10 @@ def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[
     job = pipeline.register(job, lock_feet=opts.lock_feet, edge_touch=opts.edge_touch, padding=padding)
     job = pipeline.finish(job, mode=opts.finish or briefs.finish, target_height=opts.height or None,
                           colour_lock=opts.colour_lock)
-    job = pipeline.cut(job, seconds=opts.cut_seconds, hit=opts.hit, hold_ms=opts.hold_ms)
+    manual = opts.frames_take is None or opts.frames_take == job.accepted_take()[0]
+    job = pipeline.cut(job, seconds=opts.cut_seconds, hit=opts.hit, hold_ms=opts.hold_ms,
+                       frames=opts.frames if manual else None, skip=opts.skip if manual else (),
+                       smears=opts.skip_smears)
     return pipeline.review(job, router=router if qc else None, style=_style(opts), profile=opts.vision_profile,
                            tag=tag)
 

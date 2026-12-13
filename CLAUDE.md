@@ -164,7 +164,7 @@ class GalleyCloudGenerate:
 | `GalleyMotionExpand` | `pipeline.expand`（`motion.expand_motion`） | `prompting/motion.py`，模板在 `templates/anim/` |
 | `GalleyAnimPrepare` / `GalleyVideoGenerate` / `GalleyAnimLoadClip` | `pipeline.prepare`、`pipeline.generate`（`router.video`）、`pipeline.load_clip` | `anim/prepare.py`、`providers/video/unified.py` |
 | `GalleyAnimGates` / `GalleyAnimMatte` / `GalleyAnimRegister` | `pipeline.gates`、`pipeline.matte`、`pipeline.register` | `anim/gates.py`、`anim/clip.py`、`anim/register.py` |
-| `GalleyAnimFinish` / `GalleyAnimCut` | `pipeline.finish`（`finish_clip`）、`pipeline.cut`（`loop.select` / `retime.retime_oneshot`） | `anim/finish/`、`anim/loop.py`、`anim/retime.py` |
+| `GalleyAnimFinish` / `GalleyAnimCut` | `pipeline.finish`（`finish_clip`）、`pipeline.cut`（`loop.select` / `retime.retime_oneshot`；跳拖影、补帧在 `pick`） | `anim/finish/`、`anim/loop.py`、`anim/retime.py`、`anim/pick.py` |
 | `GalleyAnimReview` | `pipeline.review`（接触表、预览动图、`qc_anim`）、`review.panel` | 面板在 `src/galley/nodes/web/anim/anim_review.js` |
 | `GalleyAnimExport` / `GalleyAnimProfile` | `pipeline.export`（`export.package`、`verify`、`export_godot`）、`pipeline.cast_check` | `anim/export.py`、`anim/export_godot.py`、`anim/register.py` |
 
@@ -247,6 +247,12 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 - **按动作选视频模型**（2026-12-13 第三份请求：wan2.7 不照描述做方向和握法，想换 kling、seedance 比一比，而全局配置他们不改）：`AnimAction.model`、`RunOptions.model`（`--model`），`runner.video_model` 定优先级（`--model` > 清单 > `video_profile`）。名字由 `config.video_profile` 解析：模型组名、`provider:model` 原样，只写模型名时找 `video_models` 里声明它的那一家（恰好一家）。`Router.video` 和估价（`estimate._video`，找不到时照旧估 0）都过它。节点「图生视频」的模型选 `video` 时用清单里的。`take_key` 里有模型组，换模型就是新的一段。中转站对每个模型按自己的 JSON Schema 严格校验（`additionalProperties: false`），所以参数特殊的模型在示例配置里各排一个模型组（`video_kling` 等），参数是按模型说明写的，没实测。
 - **关掉声音**：`UnifiedVideoProvider.body` 一律带 `generate_audio: false`（seedance、happywan 默认出声音、多花钱）；minimax-h3-max 不认这个字段，模型组的 params 里写 `generate_audio: null` 去掉。
 - **关键帧**（同一份请求）：`AnimAction.keyframe`（读清单时按清单所在的文件夹换成绝对路径；循环动作不许写）。`pipeline.prepare` 把它交给 `prepare_input(keyframe=…)`：`place_keyframe` 用原画的缩放和偏移摆上画布（画布要和原画一样大，比例一样时先缩放；不透明的按原画的办法抠一次），写 `prepare/keyframe.png`，`registration_job.json` 记 `keyframe`；时间轴换成 `actions.with_keyframe`（动到最后一帧的姿势后停住）；工作区域并上关键帧里人物的外框。`generate` 拿它当尾帧（停在新姿势的动作也发），`take_key` 多带关键帧的哈希（没有关键帧时指纹不变，旧片子照常认）。**单次动作的回收靠倒放**：`video.bounce` 把原片接上自己的倒放（`Take.bounced`，原片在 `take_NN.raw.mp4`），初检、抠图、对位都对着这段"原片 + 倒放"做、结尾回到原画姿势，不用改；`cut` 看到 `bounced` 就把打击点钉在正中（`count // 2`，没写 `hit` 时放在 `KEYFRAME_HIT` 0.4）。没做：另拍一段"关键帧 → 站姿"当回收；`--clip` 载入的片子不倒放。没有真实拍过。
+- **单次动作的取帧**（2026-12-13 第五份反馈：关羽第 5 段 Seedance 加关键帧，0.67 秒的剪法起手一步从站姿跳到刀过头顶，劈下去那几帧是模型画的拖影，倒放又让它出现两次）。都在 `anim/pick.py`，由 `retime.auto_oneshot` / `_retime_auto` 的 `skip`、`fill_jumps` 接进去，`pipeline.cut` 决定跳哪些：
+  - **拖影帧整帧跳过，不修**：`smear_frames` 量两样——和最大那块断开的第二块占它超过 `SMEAR_PIECE`（甩出去的刀片），或面积比前后各 `SMEAR_WINDOW` 帧的中位数大出 `SMEAR_GROWTH`（大刀光）。阈值是拿那段片子量的：第 61 帧断开的一块 0.29，第 62、63 帧面积 1.17、1.47 倍，其余帧和管亥的四个动作都在 1.05 以下、没有断开的块。半透明像素的比例也量过，拖影帧只多两成，分不开，没用。`auto_oneshot` 把 `skip` 里的帧从 `kept` 里拿掉，首尾两帧和 keys（打击点）不跳。
+  - 跳哪些 = 本地量的 ∪ 看图质检报过 `no-extras` 的（`Take.smears`）∪ `--skip`；倒放的片子再并上镜像（`pick.mirrored`，`count - 1 - i`）。质检说的"第 N 帧"是接触表的第 N 格，`pipeline.review` 用 `qc_smears` 按这次的 `sourceIndices` 换成源帧号，**累计**进 `Take.smears`、不清：要是每次按最新的质检算，跳过以后质检不再报，下一次又会选回来。质检在剪辑之后，所以它报的帧要到下一次剪辑才生效。
+  - **补帧**：`fill_jumps` 在相邻两帧轮廓变化（`alpha > 100` 的异或 / 较大那帧的面积）超过 `JUMP_CHANGE` 时，从中间挑让前后两步里较大那步最小的一帧，降到 `JUMP_GAIN` 以下才补；时间从前一帧对半分，前一帧是打击点那帧（含定住）或太短时从后一帧的开头分，总时长不变、tick 网格不变。0.78 这条线：关羽 45→53 是 0.83（跳）、45→50 是 0.67、管亥举刀直接接砍到位是 0.73（看着干脆，不能补）。不是按"运动量均匀取帧"重写 `auto_oneshot` 的插值，那会改上游的行为和测试。"起手、收手各至少两帧过渡"没有单独做：打击点在 0.4 时起手本来有两格，跳得大的那步会被补。
+  - **手动**：`--frames`（`RunOptions.frames`）走 `retime` 的 `spans`，每帧一样长，倒放的片子里正中那帧在里面时记成打击点；`--skip`（`RunOptions.skip`）二选一。两样都记下 `frames_take`，接受了别的一段就不用（帧号只对那一段有意义）。`--keep-smears` 关掉自动跳（`skip_smears`，连质检报的一起不跳）。
+  - 剪辑的缓存参数里带 `pick`（版本号、手动的帧、质检报的帧），所以更新后第一次 recut 会按新办法重剪一次。
 - **参考视频（`motion_ref`）没做**：中转站的 `input_references` 里视频只认公开的 http 地址（happywan 的说明写明不认 data: URL，别的没写），本机文件要先传到哪里没有定，seedance 还不许它和首尾帧一起用。
 - **不花钱的命令不去要新视频**：`run_chain` 在 `router is None` 且已经有视频时走 `pipeline.use_takes`，不调 `generate`。模板或摆放改过、提示词变了时，`recut`、`accept`、`final` 以前会因为"这个提示词还缺一段"报 `anim_would_pay`。
 - **碰边容忍**：对位的 `video-edge-touch` 默认一碰就报错。`ApplyOptions.max_edge_share`：碰边的帧里贴着边（最外 `EDGE_BAND` 6 像素）的主体像素占这一帧主体的比例都不超过它时只记警告，`canvas-overflow` 也一起放宽（`_edge_share`，检查结果里有 `edgeShare`）。命令行是 `--allow-edge-touch 1%`（存进 `cli.json` 的 `edge_touch`），节点是「对位」的 `edge_touch`。需求方量过的那段是 15 帧、0.54%。
@@ -284,7 +290,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | `anim/matte.py` | `shared/forge_matte.py` | 只改命名和类型 |
 | `anim/register.py`、`anim/gates.py` | `video2dsprite/scripts/register_clip.py` | qc 子命令拆成 `gates.py`，多给总分和换算后的分类 |
 | `anim/loop.py` | `video2dsprite/scripts/gait_loop.py` | 去掉命令行；阈值不动 |
-| `anim/retime.py` | `video2dsprite/scripts/retime.py` | 去掉命令行，`retime_oneshot` 对应 `--auto-oneshot` |
+| `anim/retime.py` | `video2dsprite/scripts/retime.py` | 去掉命令行，`retime_oneshot` 对应 `--auto-oneshot`；`auto_oneshot` 多了 `skip`、`fill_jumps`（见上文"单次动作的取帧"） |
 | `anim/finish/`（common hd pixel hibit run palette_build lineup） | `video2dsprite/scripts/finish_frames.py` | 按后期模式和子命令拆开 |
 | `anim/finish/pixel_looks.py` | `video2dsprite/scripts/pixel_motion.py` | 子进程调用改成直接调 `prepare`、`export` |
 | `anim/colour_lock.py` | `video2dsprite/scripts/colour_lock.py` | 去掉命令行 |
@@ -319,6 +325,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | 加修正语句、改初检项对应哪些修正语句 | `src/galley/prompting/templates/anim/fix_clauses.yaml`（`clauses`、`gatefix`）；初检项到分类的换算在 `anim/gates.py` 的 `CHECK_GATES` |
 | 加动作类型、改某类动作的默认时长、画布留白和头顶留空 | `anim/actions.py` 的 `ACTIONS`（`padding`、`headroom`），清单这边的 `anim/briefs.py` 的 `ACTION_KINDS`、`DEFAULT_SECONDS` |
 | 换图生视频的模型 | 配置：写进那一家的 `video_models`、`profiles.video` 和 `pricing`；各模型的时长、分辨率写在 `params`。只给某个动作换：清单的 `model` 或 `--model` |
+| 调整拖影帧、补帧的判断 | `anim/pick.py` 的 `SMEAR_GROWTH`、`SMEAR_PIECE`、`JUMP_CHANGE`、`JUMP_GAIN`；质检里哪些修正语句算拖影在 `pipeline.SMEAR_CLAUSES` |
 | 改关键帧的时间轴（什么时候到位、停多久） | `anim/actions.py` 的 `with_keyframe`、`KEYFRAME_MOVE_S`；倒放在 `anim/video.py` 的 `bounce` |
 | 视频接口不是中转站统一接口那种 | 在 `providers/video/` 新写一个，`registry.get_video_provider` 加分支 |
 | 让中转站的另一个音效模型可用 | 配置：加进那一家的 `sound_models`，再写进 `profiles.sound` 和 `pricing` |
@@ -468,6 +475,7 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 | "这条音效截短一点 / 小声点" | `galley fix <候选.wav> --length 0.12 --gain -3 --json`（不花钱） |
 | "把管亥做成攻击动画" | 动作清单里有这一项就直接 `galley anim run <清单> --item attack --json`（没有就先加一项，`action` 选动作类型、`brief` 写一句动作描述，**先给用户确认**）；跑之前说一次费用（一段约 0.85 美元，`--dry-run` 看估算）。把接触表、预览动图、每段的得分和问题（带修正语句 id）给用户看，接受、重拍由用户定 |
 | "脸被挡住了 / 别转身，重拍" | `galley anim retake <动作目录> --fix face-visible --fix never-turn --json`（要花钱，先说）；修正语句 id 取 run 输出里问题后面的那个 |
+| "这几帧有拖影 / 起手跳得太大 / 就用这几帧" | 拖影和大跳本来就会自动处理，先 `recut` 看输出里"用的帧""跳过的帧""补了"；还不对时 `galley anim recut <动作目录> --skip 61-63 --json` 或 `--frames 45,48,51,55-59,64,145 --json`（不花钱；帧号是 `finish/frames/` 的编号） |
 | "攻击短一点 / 打击点早一点 / 换像素风" | `galley anim recut <动作目录> --seconds 0.5 --hit 0.3 --finish pixel --height 80 --json`（不花钱） |
 | 报 `video-edge-touch`，"刀尖冒出去一点，切掉算了" | 看报错里贴边的比例，很小时 `galley anim recut <动作目录> --allow-edge-touch 1% --json`（不花钱）；多了就重拍，必要时清单里把 `headroom` 写大。伸出成品画布（`canvas-overflow`）不用管，会自动扩 |
 | "重拍，改成腰间横扫" | `galley anim retake <动作目录> --note "…"`；想整个换掉动作描述用 `--brief "…"`（要花钱，先说） |

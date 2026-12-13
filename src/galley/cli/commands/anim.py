@@ -105,7 +105,14 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
         typer.echo(f"{mark} 第 {t['take']} 段{model}：{t['status']}，得分 {score}，没过：{failed}")
         for issue in t["issues"]:
             typer.echo(f"    {issue.get('level')}：{issue.get('text')}（修正语句 {issue.get('clause') or '无'}）")
-    typer.echo(f"剪辑：{cut.get('frames')} 帧" + (f"，{cut.get('duration_ms')} 毫秒" if cut.get("duration_ms") else ""))
+    typer.echo(f"剪辑：{cut.get('frames')} 帧" + (f"，{cut.get('duration_ms')} 毫秒" if cut.get("duration_ms") else "")
+               + (f"，用的帧 {cut['source_indices']}" if cut.get("source_indices") else "")
+               + ("（手动指定）" if cut.get("manual") else ""))
+    if cut.get("skipped"):
+        typer.echo(f"跳过的帧（拖影和手动排除的）：{cut['skipped']}"
+                   "（不对时用 recut --frames 手动指定，或 --keep-smears）")
+    if cut.get("filled"):
+        typer.echo(f"相邻两帧跳得太大，补了：{cut['filled']}")
     if grown:
         typer.echo(f"人物伸出了对位画布，四周的留边自动扩到 {grown}（左、上、右、下，原画像素；只多留透明边，不缩人）")
     typer.echo(f"接触表：{out['sheet']}\n预览：{out['preview']}")
@@ -156,6 +163,38 @@ def run(
     common.guarded(as_json, body)
 
 
+def _frame_list(text: str, flag: str) -> list[int]:
+    from galley.anim.pick import parse_frames
+
+    try:
+        return parse_frames(text)
+    except ValueError as e:
+        raise InputError("anim_bad_frames", f"{flag}：{e}") from None
+
+
+def _pick_frames(folder: Path, opts: RunOptions, *, frames: str | None, skip: str | None) -> RunOptions:
+    """--frames / --skip 写进选项，记下是对着哪一段视频写的（帧号只对那一段有意义）。"""
+    if frames is None and skip is None:
+        return opts
+    picked = [] if frames is None or frames.strip().lower() in ("auto", "") else _frame_list(frames, "--frames")
+    dropped = [] if skip is None or skip.strip().lower() in ("none", "") else _frame_list(skip, "--skip")
+    if picked and dropped:
+        raise InputError("anim_frames_and_skip", "--frames 和 --skip 只能二选一")
+    update: dict[str, Any] = {}
+    if frames is not None:
+        update["frames"] = picked
+    if skip is not None:
+        update["skip"] = dropped
+    if picked:
+        update["skip"] = []
+    if dropped:
+        update["frames"] = []
+    take = J.AnimJob(folder).accepted_take()[0]
+    update["frames_take"] = take if picked or dropped or opts.frames or opts.skip else None
+    merged = opts.model_copy(update=update)
+    return merged if merged.frames or merged.skip else merged.model_copy(update={"frames_take": None})
+
+
 @anim_app.command("recut")
 def recut(
     job_dir: Path = typer.Argument(..., help="动作目录（galley anim run 输出里的 job）"),
@@ -171,11 +210,21 @@ def recut(
     padding: str | None = typer.Option(None, "--padding", help=(
         "成品画布在原画四周留的边 L,T,R,B（原画像素），如 219,183,240,55；auto 按动作定。"
         "人物伸出画布时本来就会自动扩，一般不用写")),
+    frames: str | None = typer.Option(None, "--frames", help=(
+        "手动指定播哪几帧，如 45,48,51,55-59,145（finish/frames 的编号，平分时长）；auto 回到自动挑。"
+        "只对单次动作有效，和 --skip 二选一")),
+    skip: str | None = typer.Option(None, "--skip", help=(
+        "手动排除这些帧，如 61-63（倒放里的同一帧一起排除）；none 清掉。和 --frames 二选一")),
+    skip_smears: bool | None = typer.Option(None, "--skip-smears/--keep-smears", help=(
+        "自动跳过拖影帧（刀被拉成半透明的一片、大刀光；默认跳）")),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """只改剪辑、后期、对位、抠图的参数重新做，不重新生成视频，不花钱。"""
     def body() -> None:
         folder, opts = runner.load_options(job_dir)
+        opts = _pick_frames(folder, opts, frames=frames, skip=skip)
+        if skip_smears is not None:
+            opts = opts.model_copy(update={"skip_smears": skip_smears})
         changes = {"cut_seconds": seconds, "hit": hit, "hold_ms": hold, "finish": finish, "height": height,
                    "colour_lock": colour_lock, "lock_feet": lock_feet, "protect": protect or None,
                    "edge_touch": _edge_touch(edge_touch)}

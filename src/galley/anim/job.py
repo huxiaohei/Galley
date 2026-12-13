@@ -52,6 +52,7 @@ class Take(BaseModel):
     gates: dict[str, Any] | None = None   # 初检报告
     score: float | None = None
     qc: dict[str, Any] | None = None       # 看图质检
+    smears: list[int] = Field(default_factory=list)   # 看图质检报过 no-extras 的源帧（剪辑时跳过，累计不清）
 
 
 class Step(BaseModel):
