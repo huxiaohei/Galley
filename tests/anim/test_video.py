@@ -591,3 +591,18 @@ def test_unlink_settled_retries_while_windows_still_holds_the_file(tmp_path: Pat
     held["left"] = 5
     with pytest.raises(PermissionError):
         AV._unlink_settled(target, attempts=3)
+
+
+@ffmpeg_test
+def test_bounce_appends_the_reversed_clip(tmp_path: Path) -> None:
+    """关键帧片子：原片接上倒放，帧数翻倍、帧率不变，最后一帧和第一帧一样。"""
+    clip = tmp_path / "strike.mp4"
+    subprocess.run([ffmpeg(), *QUIET, "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=24:duration=1",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip)], check=True, capture_output=True)
+    out = AV.bounce(clip, tmp_path / "bounced.mp4")
+    info = AV.probe(out)
+    assert (info["fps_rational"], info["nb_frames"]) == ("24/1", 48)
+    frames = [f.astype(int) for f in AV.decode_rgba(out)]
+    assert np.abs(frames[0] - frames[23]).mean() > 1     # 片子本身在动
+    for k in (0, 5, 23):   # 后半段是前半段倒过来
+        assert np.abs(frames[k] - frames[47 - k]).mean() < 0.5

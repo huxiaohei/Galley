@@ -33,7 +33,7 @@ def _estimate(opts: RunOptions, *, generate: bool, expand: bool, qc: bool, max_c
         wf["expand"] = {"class_type": "GalleyMotionExpand", "inputs": {"profile": opts.text_profile}}
     if generate:
         wf["video"] = {"class_type": "GalleyVideoGenerate",
-                       "inputs": {"profile": opts.video_profile, "n": opts.n, "seconds": opts.seconds}}
+                       "inputs": {"profile": runner.video_model(opts), "n": opts.n, "seconds": opts.seconds}}
     if qc:
         wf["review"] = {"class_type": "GalleyAnimReview", "inputs": {"profile": opts.vision_profile, "qc": True}}
     return common.check_cost(wf, max_cost) if wf else 0.0
@@ -69,6 +69,8 @@ def _padding(text: str | None) -> list[int] | None:
     return values
 
 
+MODEL_HELP = ("用哪个视频模型：模型组名、provider:model，或配置的 video_models 里声明过的模型名（如 kling-video-o1）；"
+              "默认用清单里这个动作的 model，没写时用模型组 video")
 EDGE_TOUCH_HELP = ("人物碰到视频边时，贴边部分不超过人物的这么多就照常做（冒出去的刀尖之类被切掉），"
                    "如 1%；0 表示一碰就报错")
 
@@ -80,7 +82,8 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
     review = steps.get(pipeline.REVIEW, {})
     takes: list[dict[str, Any]] = [{"take": i + 1, "file": str(job.path(t.file)), "score": t.score,
               "status": (t.gates or {}).get("status"), "failed": (t.gates or {}).get("failed") or [],
-              "issues": (t.qc or {}).get("issues") or [], "cost": t.cost} for i, t in enumerate(record.takes)]
+              "issues": (t.qc or {}).get("issues") or [], "cost": t.cost, "model": t.model,
+              "keyframe": t.bounced or bool(t.keyframe)} for i, t in enumerate(record.takes)]
     cut = steps.get(pipeline.CUT, {})
     grown = steps.get(pipeline.REGISTER, {}).get("grown_padding")
     out: dict[str, Any] = {
@@ -98,7 +101,8 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
         mark = "*" if t["take"] == chosen + 1 else " "
         score = "未检" if t["score"] is None else f"{t['score']:.2f}"
         failed = "、".join(t["failed"]) or "无"
-        typer.echo(f"{mark} 第 {t['take']} 段：{t['status']}，得分 {score}，没过：{failed}")
+        model = f"（{t['model']}{'，用了关键帧' if t['keyframe'] else ''}）" if t["model"] else ""
+        typer.echo(f"{mark} 第 {t['take']} 段{model}：{t['status']}，得分 {score}，没过：{failed}")
         for issue in t["issues"]:
             typer.echo(f"    {issue.get('level')}：{issue.get('text')}（修正语句 {issue.get('clause') or '无'}）")
     typer.echo(f"剪辑：{cut.get('frames')} 帧" + (f"，{cut.get('duration_ms')} 毫秒" if cut.get("duration_ms") else ""))
@@ -116,6 +120,7 @@ def run(
     item: str = typer.Option(..., "--item", help="做清单里的哪个动作（id）"),
     clip: list[Path] = typer.Option([], "--clip", help="用现成的视频，不生成（可重复；首帧要用准备好的输入图）"),
     n: int = typer.Option(1, "--n", min=1, max=4, help="生成几段视频，挑分最高的"),
+    model: str = typer.Option("", "--model", help=MODEL_HELP),
     style: Path | None = typer.Option(None, "--style", help="风格卡，交给动作扩写和看图质检"),
     finish: str = typer.Option("", "--finish", help="后期：hd / pixel / hibit，默认用清单里的"),
     height: int = typer.Option(0, "--height", help="成品高度（像素），默认用清单里的"),
@@ -134,10 +139,11 @@ def run(
         opts = RunOptions(briefs=str(briefs.expanduser().resolve()), item=item, root=str(out.expanduser().resolve()),
                           style=str(style.expanduser().resolve()) if style else "",
                           clips=[str(c.expanduser().resolve()) for c in clip], n=n, finish=finish, height=height,
-                          qc=qc, edge_touch=_edge_touch(edge_touch) or 0.0)
+                          qc=qc, edge_touch=_edge_touch(edge_touch) or 0.0, model=model.strip())
         est = _estimate(opts, generate=not clip, expand=not clip, qc=qc, max_cost=max_cost)
         if dry_run:
-            payload = {"ok": True, "dry_run": True, "estimate": est, "item": item, "n": n, "clips": opts.clips}
+            payload = {"ok": True, "dry_run": True, "estimate": est, "item": item, "n": n, "clips": opts.clips,
+                       "model": runner.video_model(opts)}
             common.emit_json(payload) if as_json else typer.echo(f"估算最多 {est:.4f} 美元（没有生成）")
             return
         tag = common.new_tag("anim")
@@ -192,6 +198,8 @@ def retake(
     brief: str | None = typer.Option(None, "--brief", help="换掉这个动作的描述（只对这个动作目录有效，清单不改）；"
                                                             "写空字符串回到清单里的"),
     n: int = typer.Option(1, "--n", min=1, max=4, help="这次生成几段"),
+    model: str | None = typer.Option(None, "--model", help=(
+        MODEL_HELP + "；换了以后之后的重拍都用它，写空字符串回到清单里的")),
     max_cost: float | None = typer.Option(None, "--max-cost", help="估算超过这个美元数就不做（退出码 9）"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -200,8 +208,8 @@ def retake(
         folder, opts = runner.load_options(job_dir)
         if opts.clips:
             raise InputError("anim_clip_job", "这个动作用的是现成的视频，没法重拍：换一段视频用 galley anim run --clip")
-        if not fix and not note and brief is None:
-            raise InputError("anim_retake_empty", "至少给一条 --fix、--note 或 --brief")
+        if not fix and not note and brief is None and model is None:
+            raise InputError("anim_retake_empty", "至少给一条 --fix、--note、--brief 或 --model")
         record = J.open_job(folder).read()
         old = record.prompt or {}
         fixes = list(dict.fromkeys([*(old.get("fixes") or []), *fix]))
@@ -210,6 +218,8 @@ def retake(
         update: dict[str, Any] = {"n": n}         # 新提示词补齐到 n 段，旧提示词的几段不动
         if brief is not None:
             update["brief"] = brief.strip()
+        if model is not None:
+            update["model"] = model.strip()
         opts = opts.model_copy(update=update)
         _estimate(opts, generate=True, expand=True, qc=opts.qc, max_cost=max_cost)
         J.open_job(folder).update(lambda r: setattr(r, "accepted", None))

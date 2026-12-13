@@ -188,6 +188,16 @@ class _Child:
             raise ForgeAVError(_failure(self.argv, code, self._errors.read().decode("utf-8", "replace")))
 
 
+def bounce(source: StrPath, out: StrPath, timeout: float = DEFAULT_TIMEOUT) -> Path:
+    """原片后面接上它的倒放，写成 ``out``（H.264，近乎无损）：拿关键帧当尾帧拍的单次动作，视频停在打击的
+    姿势上，倒放回去就是回收，打击点正好在正中。"""
+    target = Path(out)
+    run([ffmpeg_path(), "-y", "-v", "error", "-i", str(source), "-filter_complex",
+         "[0:v]reverse[r];[0:v][r]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-an",
+         "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p", str(target)], timeout)
+    return target
+
+
 def _feed(argv: list[str], chunks: Iterable[bytes], timeout: float) -> None:
     """Run ffmpeg with ``chunks`` streamed to stdin (one frame in memory at a time)."""
     with (tempfile.TemporaryFile() as errors,

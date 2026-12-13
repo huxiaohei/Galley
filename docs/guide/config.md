@@ -9,7 +9,7 @@
 | `providers.<名>` | 一个服务商：接口地址和密钥用哪两个环境变量 |
 | `providers.<名>.gemini_image_models` | 走 Gemini 原生出图接口的模型名（支持通配符） |
 | `providers.<名>.sound_models` | 这一家里出音效的模型名（支持通配符），走 ElevenLabs 的原生音效接口，用同一个地址和密钥 |
-| `providers.<名>.video_models` | 这一家里图生视频的模型名（支持通配符），走中转站的统一视频接口（`/ai/v1/videos`），用同一个地址和密钥。中转站的模型列表不全，要到官网的模型页查到后写在这里 |
+| `providers.<名>.video_models` | 这一家里图生视频的模型名（支持通配符），走中转站的统一视频接口（`/ai/v1/videos`），用同一个地址和密钥。中转站的模型列表不全，要到官网的模型页查到后写在这里。声明过的模型在动作清单的 `model`、`galley anim run --model` 里可以只写模型名 |
 | `profiles.<组名>` | 模型组：按顺序尝试的模型列表，写 `服务商:模型名`。节点的 `profile` 下拉里选的就是它 |
 | `pricing` | 估算费用用的单价（`per_image` 按张、`per_1k_*_tokens` 按 token、`per_second` 按音效、视频的秒数，`second_step: 1` 表示不足 1 秒按 1 秒算）。只是估算，以服务商账单为准。没写单价的模型 `galley config check` 会列出来 |
 | `providers.<名>.license` | 这家生成内容的授权条款（名字和链接），写进音效的记录和 CREDITS 那一行 |

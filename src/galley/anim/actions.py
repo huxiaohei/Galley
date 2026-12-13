@@ -175,6 +175,22 @@ PIXEL_ACTIONS: dict[str, ActionTemplate] = {
 }
 
 
+# 有关键帧时（2026-12-13《三国守御录》关羽出手：写"朝画面右侧"、换描述都改不掉方向和握法，改成把"砍到位"
+# 那一下画出来当尾帧给模型）视频只拍"原画姿势 → 关键帧姿势"，后半段停在关键帧上；单次动作的回收由
+# 流程层把这段倒放接在后面做（pipeline.generate），所以这里不让模型往回收。
+KEYFRAME_MOVE_S = 2.4
+
+
+def with_keyframe(template: ActionTemplate) -> ActionTemplate:
+    """这种动作配上关键帧以后的时间轴：从原画姿势动到最后一帧给的姿势，然后停住。"""
+    return replace(template, timeline=(
+        _REST,
+        (CALM_SPAN_S, KEYFRAME_MOVE_S, "perform the motion so that it arrives exactly at the key pose supplied as "
+         "the final frame (the same hands on the same grip, the same direction, the same weapon angle)"),
+        (KEYFRAME_MOVE_S, TEMPLATE_DURATION_S, "HOLD exactly that final-frame key pose with only faint breathing; "
+         "never move back toward the starting pose")))
+
+
 def template_for(action: str, *, pixel_art: bool = False) -> ActionTemplate:
     """动作名对应的模板；像素画有专门版本时用专门版本。动作名不认识时抛 ValueError。"""
     if action not in ACTIONS:

@@ -33,6 +33,7 @@ from galley.anim.actions import (
     ActionTemplate,
     default_padding,
     template_for,
+    with_keyframe,
 )
 from galley.core import files
 from galley.core.files import StrPath, round_half_up
@@ -46,6 +47,7 @@ JOB_SCHEMA = "video2dsprite.registration_job.v1"
 JOB_FILE = "registration_job.json"
 INPUT_FILE = "input.png"
 PROMPT_FILE = "prompt.txt"
+KEYFRAME_FILE = "keyframe.png"
 
 DEFAULT_CANVAS = (1280, 720)
 ROOT_Y_FRACTION = 620 / 720        # Dusk Crossing production root (640, 620) on 1280x720
@@ -457,6 +459,30 @@ def review_guide(rgb: U8, region: Sequence[int], root: Sequence[float], margin: 
     return image
 
 
+# --------------------------------------------------------------------------- keyframe
+
+def place_keyframe(path: Path, master_size: Sequence[int], origin: Sequence[int], view_size: Sequence[int],
+                   scale: float, offset: Sequence[float], canvas: Sequence[int], pixel_art: bool,
+                   master_key: str) -> tuple[U8, dict[str, Any]]:
+    """关键帧按原画的缩放和位置摆上视频画布（透明底）。关键帧是在原画上改出来的，画布要和原画一样大；
+    比例一样、大小不同时先缩放到原画的大小，不透明的先按原画的办法抠一次底色。"""
+    image, info = raster.load_rgba(path)
+    width, height = int(master_size[0]), int(master_size[1])
+    if image.size != (width, height):
+        if abs(image.width * height - image.height * width) > 0.01 * width * height:
+            raise ValueError(f"The keyframe is {image.width}x{image.height} but the master is {width}x{height}; "
+                             "make the keyframe by editing the master so both share one canvas.")
+        image = image.resize((width, height), Image.Resampling.NEAREST if pixel_art else Image.Resampling.LANCZOS)
+    sheet = np.asarray(image, dtype=np.uint8)
+    if int(sheet[..., 3].min()) == 255:
+        sheet, _keyed = key_opaque_master(sheet, master_key, pixel_art)
+    view = sheet[origin[1]:origin[1] + view_size[1], origin[0]:origin[0] + view_size[0]]
+    if int(view[..., 3].min()) == 255 or raster.subject_bbox(view[..., 3]) is None:
+        raise ValueError("The keyframe needs a transparent background around the character (remove the "
+                         "background first).")
+    return place_master(view, scale, offset, canvas, pixel_art), info
+
+
 # --------------------------------------------------------------------------- prepare
 
 def _load_view(master_path: Path, view_box: tuple[int, int, int, int] | None, master_key: str,
@@ -494,7 +520,7 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
                   allow_key_conflict: bool = False, action_padding: Sequence[int] | None = None,
                   duration: float = TEMPLATE_DURATION_S, subject: str = "", facing: str | None = None,
                   extra: str | None = None, prompt_file: StrPath | None = None,
-                  strict_lint: bool = False) -> dict[str, Any]:
+                  strict_lint: bool = False, keyframe: StrPath | None = None) -> dict[str, Any]:
     """把原画摆上视频画布，在新目录 ``output_dir``（必须不存在）里写出 input.png、prompt.txt、原画副本、
     review-guide.png 和 registration_job.json，返回摘要（output、metadata、input、prompt、action、
     referenceScale、referenceRoot、keyColor、workRegion、padding、warnings 条数）。
@@ -512,6 +538,8 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
     - ``subject``、``facing``、``extra``：拼进提示词的主体描述、朝向和追加的动作说明；
       ``prompt_file`` 是自己写的提示词模板（{work_region} {root} {canvas} {key} {timeline} {duration} 会被填上）。
     - ``strict_lint``：提示词检查有问题时报错，什么也不写。
+    - ``keyframe``：关键帧（和原画同样大小、透明底），按原画的缩放和位置摆好写成 keyframe.png，给视频当尾帧；
+      时间轴换成"动到关键帧的姿势后停住"（actions.with_keyframe），工作区域扩到包住关键帧里的人物。
 
     摆放质检没过、输入不对时抛 ValueError；输出目录已存在时抛 FileExistsError。"""
     template = template_for(action, pixel_art=pixel_art)
@@ -593,12 +621,26 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
                          f"{canvas_size[0]}x{canvas_size[1]} canvas. Lower the scale, move the root or use a larger "
                          "canvas.")
     input_rgb = composite_on_key(placed, key_rgb(used_key))
+    keyframe_rgb: U8 | None = None
+    keyframe_box: tuple[int, int, int, int] | None = None
+    keyframe_info: dict[str, Any] = {}
+    if keyframe is not None:
+        key_placed, keyframe_info = place_keyframe(Path(keyframe), (sheet.shape[1], sheet.shape[0]), origin,
+                                                   (view.shape[1], view.shape[0]), used_scale, offset,
+                                                   canvas_size, pixel_art, master_key)
+        keyframe_rgb = composite_on_key(key_placed, key_rgb(used_key))
+        keyframe_box = raster.subject_bbox(key_placed[..., 3])
+        template = with_keyframe(template)
 
     padding = padding_given if padding_given is not None else default_padding(template, size)
     if padding_given is None and room > 0:   # the room above the head is part of the work region
         above = math.ceil(room * (subject_box[3] - subject_box[1]) - subject_box[1])
         padding = (padding[0], max(padding[1], above), padding[2], padding[3])
     region, clipped = work_region(offset, used_scale, size, padding, canvas_size, margin)
+    if keyframe_box is not None:   # the motion has to reach the key pose, so the region covers it
+        low, high = math.ceil(margin), (math.floor(canvas_size[0] - margin), math.floor(canvas_size[1] - margin))
+        region = [max(low, min(region[0], keyframe_box[0])), max(low, min(region[1], keyframe_box[1])),
+                  min(high[0], max(region[2], keyframe_box[2])), min(high[1], max(region[3], keyframe_box[3]))]
     if region[2] <= region[0] or region[3] <= region[1]:
         raise ValueError("The work region is empty; check the root, the scale and the margin.")
     rows = timeline(template, duration)
@@ -626,6 +668,11 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
                         "forge_matte.key_still (masterKeying in the job); check master.png over light and dark")
     if key_choice["status"] == "conflict":
         warnings.append(f"key {used_key} overlaps the master's colours (allow_key_conflict)")
+    if keyframe_box is not None and not (keyframe_box[0] >= margin and keyframe_box[1] >= margin
+                                         and keyframe_box[2] <= canvas_size[0] - margin
+                                         and keyframe_box[3] <= canvas_size[1] - margin):
+        warnings.append(f"the keyframe subject {list(keyframe_box)} leaves the {margin:g} px canvas margin; "
+                        "raise the headroom or redraw the key pose smaller")
     subject_share = (placed_box[3] - placed_box[1]) / canvas_size[1]
     if subject_share < 0.25:
         warnings.append(f"the subject fills only {subject_share:.0%} of the canvas height; generators "
@@ -685,10 +732,16 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
                         "size": list(canvas_size)}
         job["reviewGuide"] = {"path": "review-guide.png", "sha256": files.sha256_file(stage / "review-guide.png"),
                               "note": "review aid only; never send it to the provider"}
+        if keyframe_rgb is not None:
+            raster.save_png(keyframe_rgb, stage / KEYFRAME_FILE)
+            job["keyframe"] = {"path": KEYFRAME_FILE, "sha256": files.sha256_file(stage / KEYFRAME_FILE),
+                               "sourceName": Path(str(keyframe)).name,
+                               "sourceSha256": keyframe_info.get("sha256")}
         files.write_json(stage / JOB_FILE, job)
     final = output.parent.resolve() / output.name
     return {"output": str(final), "metadata": str(final / JOB_FILE), "input": str(final / INPUT_FILE),
             "prompt": str(final / PROMPT_FILE), "action": template.name, "referenceScale": used_scale,
             "referenceRoot": [actual_root[0], actual_root[1]], "keyColor": used_key, "workRegion": region,
-            "padding": list(padding), "warnings": len(warnings)}
+            "padding": list(padding), "warnings": len(warnings),
+            "keyframe": str(final / KEYFRAME_FILE) if keyframe_rgb is not None else None}
 

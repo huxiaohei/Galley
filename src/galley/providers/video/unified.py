@@ -7,6 +7,8 @@
 首帧、尾帧用 data: URL 直接放进请求（2026-12-12 用 wan2.7-i2v 实测可用）。各模型允许的时长、分辨率不同
 （veo 只认 4/6/8 秒、用 aspect_ratio 不用 resolution），在配置的 params 里写；params 里值为 null 的键从请求里去掉。
 params 里 last_frame: false 表示这个模型不支持尾帧，请求里不带。完成后响应的 usage.cost 是实际费用。
+请求一律带 generate_audio: false（doubao-seedance、happywan 默认出声音、要多花钱，游戏动画用不上）；
+不认这个字段的模型（minimax-h3-max，接口按 additionalProperties: false 校验）在 params 里写 generate_audio: null 去掉。
 """
 from __future__ import annotations
 
@@ -86,7 +88,7 @@ class UnifiedVideoProvider:
         if send_last and req.last_frame is not None:
             frames.append({"frame_type": "last_frame", "image_url": {"url": to_data_url(req.last_frame)}})
         body: dict[str, Any] = {"model": model, "prompt": req.prompt, "duration": round(req.duration),
-                                "resolution": req.resolution, "frame_images": frames}
+                                "resolution": req.resolution, "frame_images": frames, "generate_audio": False}
         if req.seed is not None:
             body["seed"] = req.seed
         body.update(params)

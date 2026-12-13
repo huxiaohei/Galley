@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Literal
 
-from galley.core.config import Settings, Target, is_sound_model, is_video_model
+from galley.core.config import Settings, Target, is_sound_model, is_video_model, video_profile
 from galley.core.errors import GalleyError, InputError, UpstreamError
 from galley.core.ledger import Ledger
 from galley.providers.base import (
@@ -135,6 +135,7 @@ class Router:
         return self._run(profile, "sound", tag, call, lambda r: {"seconds": r.seconds})
 
     def video(self, profile: str, req: VideoRequest, *, tag: str) -> tuple[VideoResult, Target]:
+        """profile 可以是模型组名、provider:model，或只写模型名（找 video_models 里声明了它的那一家）。"""
         def call(p: VideoProvider, t: Target) -> VideoResult:
             if t.provider in self.settings.providers and not is_video_model(self.settings, t.provider, t.model):
                 raise InputError("not_video_model", (
@@ -143,4 +144,5 @@ class Router:
             merged = req.model_copy(update={"params": {**t.params, **req.params}})
             return p.image_to_video(merged, model=t.model)
 
-        return self._run(profile, "video", tag, call, lambda r: {"seconds": r.seconds, "cost": r.cost})
+        return self._run(video_profile(self.settings, profile), "video", tag, call,
+                         lambda r: {"seconds": r.seconds, "cost": r.cost})

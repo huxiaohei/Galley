@@ -158,6 +158,25 @@ def is_video_model(settings: Settings, provider: str, model: str) -> bool:
     return cfg is not None and any(fnmatchcase(model, pat) for pat in cfg.video_models)
 
 
+def video_profile(settings: Settings, name: str) -> str:
+    """动作清单的 model、命令行的 --model 写的名字 → Router 认的模型组名。
+
+    模型组名、provider:model 原样返回；只写了模型名（如 kling-video-o1）时找 video_models 里声明了它的那一家，
+    恰好一家时补成 <那一家>:<模型>，没有或不止一家时报错。"""
+    name = name.strip()
+    if not name or name in settings.profiles or ":" in name:
+        return name
+    owners = sorted(p for p in settings.providers if is_video_model(settings, p, name))
+    if len(owners) == 1:
+        return f"{owners[0]}:{name}"
+    if not owners:
+        raise InputError("unknown_video_model", (
+            f"{name} 既不是模型组，也没有哪一家在 video_models 里声明它：写成 <厂商>:<模型>，"
+            "或请维护配置的人把它加进那一家的 video_models"), {"profiles": sorted(settings.profiles)})
+    raise InputError("ambiguous_video_model",
+                     f"{name} 在好几家的 video_models 里：写成 <厂商>:<模型>（{'、'.join(owners)}）")
+
+
 ModelKind = Literal["general", "sound", "video"]
 
 

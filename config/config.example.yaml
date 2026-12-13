@@ -23,8 +23,10 @@ providers:
     # 所以这里如实写"未核实"，核实后再改。
     # 图生视频的模型（动画用）：走中转站的统一视频接口（POST https://aihubmix.com/ai/v1/videos，提交任务 → 轮询 → 下载），
     # 同一个地址、同一把密钥。中转站的 /v1/models 列表不全，视频模型要到官网的模型页查；这里声明了就放行。支持通配符。
-    # 2026-12-12 实测 wan2.7-i2v 可用（首帧、尾帧都认 data: URL）；其余是官网列出、没有实测的。
-    video_models: ["wan2.7-i2v", "veo-3.1-*", "doubao-seedance-*"]
+    # 2026-12-12 实测 wan2.7-i2v 可用（首帧、尾帧都认 data: URL）；其余是官网列出、没有实测的
+    # （kling、minimax-h3、happywan 是 2026-12-13 按《三国守御录》的请求加的，参数按中转站的模型说明写在 profiles 里）。
+    # 声明在这里的模型，动作清单的 model、命令行的 --model 可以只写模型名。
+    video_models: ["wan2.7-i2v", "veo-3.1-*", "doubao-seedance-*", "kling-*", "minimax-h3*", "happywan*"]
     license:
       name: 经 aihubmix 中转调用 ElevenLabs 音效模型，商用授权未核实
       url: https://aihubmix.com/legal/terms
@@ -75,8 +77,22 @@ profiles:
     - {provider: aihubmix, model: eleven_text_to_sound_v3, params: {output_format: mp3_44100_128, prompt_influence: 0.6}}
   # 图生视频（动画）。各模型认的参数不一样：wan2.7-i2v 时长 2–15 秒、resolution 720p/1080p，支持尾帧；
   # veo-3.1 时长只能 4/6/8 秒、用 aspect_ratio 不用 resolution（写 resolution: null 去掉）。
+  # 请求一律带 generate_audio: false（seedance、happywan 默认出声音、多花钱）；不认这个字段的模型写 generate_audio: null。
+  # 中转站对每个模型按自己的参数表严格校验，多一个不认的字段就报错，所以参数特殊的模型单独排一个模型组，
+  # 动作清单里写 model: video_kling 这样的组名（只写模型名时不带这些参数）。下面几组 2026-12-13 按模型说明写，都没实测。
   video:
     - {provider: aihubmix, model: wan2.7-i2v, params: {resolution: 720p}}
+  # kling：extra.mode 是 std（720P）/ pro（1080P，默认，贵三成多）/ 4k；首帧、尾帧都支持
+  video_kling:
+    - {provider: aihubmix, model: kling-video-o1, params: {resolution: 720p, extra: {mode: std}}}
+  # seedance：只认 480p / 720p，不认 seed；带首帧、尾帧时画面比例必须是 adaptive（默认就是）
+  video_seedance:
+    - {provider: aihubmix, model: doubao-seedance-2-5-flash, params: {resolution: 720p}}
+  # minimax-h3-max：resolution 只认 480P / 768P（大写 P），没有 generate_audio、seed；时长 5–15 秒
+  video_minimax:
+    - {provider: aihubmix, model: minimax-h3-max, params: {resolution: 768P, generate_audio: null}}
+  video_happywan:
+    - {provider: aihubmix, model: happywan, params: {resolution: 720p}}
 
 # 估算价格（美元），键为 "provider:model"。只是按配置估算，请以服务商账单为准。
 # 若上游响应带 usage，token 数也会记入账本（配置了 per_1k_* 才会计入费用）。
@@ -106,6 +122,17 @@ pricing:
   # 接口完成时会报实际费用（usage.cost），账本优先记它；这里的单价只用来事先估算。
   "aihubmix:wan2.7-i2v":
     per_second: 0.141
+  # 下面几个是 2026-12-13 中转站模型页上的价，没有实测账单。kling std（720P）0.0845、pro（1080P）0.1127；
+  # minimax-h3-max 768P 页面上有 0.0704 和 0.07744 两个数，按高的估；happywan 720p 0.0971（1080p 0.1941）。
+  # doubao-seedance 按 token 计费、页面上的数对不上，没法折成每秒，没写单价（带 --max-cost 时会被拦住）。
+  "aihubmix:kling-video-o1":
+    per_second: 0.0845
+  "aihubmix:kling-v3-omni":
+    per_second: 0.0845
+  "aihubmix:minimax-h3-max":
+    per_second: 0.07744
+  "aihubmix:happywan":
+    per_second: 0.0971
   # 直连 ElevenLabs 时：约 0.12 美元/分钟，不取整
   # "elevenlabs:eleven_text_to_sound_v3":
   #   per_second: 0.002

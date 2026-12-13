@@ -47,6 +47,8 @@ class Take(BaseModel):
     seconds: float = 0.0
     cost: float = 0.0
     last_frame_used: bool | None = None
+    keyframe: str = ""                # 拿关键帧当尾帧拍的：关键帧（摆上视频画布后）的 sha256
+    bounced: bool = False             # 单次动作的关键帧片子：文件是"原片 + 倒放"，打击点在正中；原片在 *.raw.mp4
     gates: dict[str, Any] | None = None   # 初检报告
     score: float | None = None
     qc: dict[str, Any] | None = None       # 看图质检

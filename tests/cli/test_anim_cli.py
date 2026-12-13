@@ -128,3 +128,24 @@ def test_commands_need_a_run_folder(setup: Path) -> None:
 def test_free_commands_refuse_to_call_models() -> None:
     with pytest.raises(InputError, match="花钱"):
         anim_runner.need(None).chat("text", [], tag="t")
+
+
+def test_model_option_and_brief_model_drive_the_estimate(setup: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.conftest import write_cfg
+
+    cfg = write_cfg(setup, providers={"aihubmix": {"type": "openai_compatible", "base_url": "https://example.test/v1",
+                                                   "api_key_env": "GALLEY_API_KEY",
+                                                   "video_models": ["wan2.7-i2v", "kling-*"]}},
+                    profiles={"text": ["aihubmix:txt"], "vision": ["aihubmix:txt"], "video": ["aihubmix:wan2.7-i2v"]},
+                    pricing={"aihubmix:wan2.7-i2v": {"per_second": 0.1},
+                             "aihubmix:kling-video-o1": {"per_second": 0.2}}, data_dir=str(setup / "data"))
+    monkeypatch.setenv("GALLEY_CONFIG", str(cfg))
+    args = ["anim", "run", str(setup / "briefs.yaml"), "--item", "attack", "--no-qc", "--dry-run", "--json"]
+    r = runner.invoke(cli.app, [*args, "--model", "kling-video-o1"])
+    assert r.exit_code == 0, r.output
+    data = json.loads(r.stdout)
+    assert data["model"] == "kling-video-o1" and data["estimate"] == pytest.approx(6 * 0.2)
+    (setup / "briefs.yaml").write_text(BRIEFS.replace("brief: 劈一刀}", "brief: 劈一刀, model: kling-video-o1}"),
+                                       encoding="utf-8")
+    data = json.loads(runner.invoke(cli.app, args).stdout)
+    assert data["model"] == "kling-video-o1" and data["estimate"] == pytest.approx(6 * 0.2)

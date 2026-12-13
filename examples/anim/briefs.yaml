@@ -17,6 +17,8 @@ actions:
     duration: 0.7                       # 成品时长（秒），默认取动作类型的值
     hit: 0.4                            # 打击点在第几成的位置
     # headroom: 0.5                     # 头顶上方空出身高的几成；攻击、施法、胜利默认 0.4，其余 0
+    # model: video_kling                # 这个动作用哪个视频模型（模型组名、provider:model 或声明过的模型名）
+    # keyframe: keys/attack_strike.png  # 关键帧：在原画上改出"打到位"的那一下（同样大小、透明底），当视频的最后一帧
   - id: defeat
     action: defeat
     brief: 向后倒下，刀脱手

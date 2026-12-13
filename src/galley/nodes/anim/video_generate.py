@@ -20,7 +20,7 @@ def video_model_input() -> tuple[list[str], dict[str, Any]]:
         choices.insert(0, "video")
     return (choices, {"default": "video", "tooltip": (
         "用哪个视频模型。video 是配置文件里排好的一组（按顺序尝试），平时用它就行；带冒号的是直接指定某一个。"
-        "换模型改 ~/.galley/config.yaml 的 profiles.video。")})
+        "选 video 时，动作清单里这个动作写了 model 就用清单里的。")})
 
 
 class GalleyVideoGenerate:
@@ -50,5 +50,8 @@ class GalleyVideoGenerate:
     @galley_errors
     def run(self, anim: J.AnimJob, profile: str = "video", n: int = 1, seconds: int = pipeline.TAKE_SECONDS,
             resolution: str = "720p", tag: str = "") -> tuple[J.AnimJob]:
+        action = anim.read().action
+        if profile == "video" and action is not None and action.model:
+            profile = action.model   # 清单里给这个动作指定了模型
         return (pipeline.generate(anim, common.get_router(), n=n, profile=profile, seconds=seconds,
                                   resolution=resolution, tag=resolve_tag(tag)),)

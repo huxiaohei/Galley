@@ -27,9 +27,11 @@ PREPARE, GATES, MATTE, REGISTER, FINISH, CUT, REVIEW, PACKAGE = (
     "prepare", "gates", "matte", "register", "finish", "cut", "review", "package")
 INPUT = f"{PREPARE}/input.png"
 PROMPT = f"{PREPARE}/prompt.txt"
+KEYFRAME = f"{PREPARE}/keyframe.png"
 JOB_NAME = "registration_job.json"
 JOB_FILE = f"{PREPARE}/{JOB_NAME}"
 OUTPUT_FPS = 12           # 单次动作调好节奏后的帧率
+KEYFRAME_HIT = 0.4        # 有关键帧、清单没写 hit 时打击点放在第几成
 LOOP_KINDS = {"idle": ("idle", "run"), "walk": ("gait", "walk"), "run": ("gait", "run")}
 FINISH_MODES = ("hd", "pixel", "hibit")
 GROW_TRIES = 3            # 对位时画布不够大，最多自动扩几次（锁脚底会让每次需要的边略有不同）
@@ -91,8 +93,12 @@ def set_prompt(job: J.AnimJob, *, subject: str, facing: str, motion: str) -> J.A
     return job.at("expand", J.fingerprint(job.token, prompt))
 
 
-def take_key(prompt: str, input_sha: str, *, profile: str, seconds: int, resolution: str, last_frame: bool) -> str:
-    return J.fingerprint("take", prompt, input_sha, profile, seconds, resolution, last_frame)
+def take_key(prompt: str, input_sha: str, *, profile: str, seconds: int, resolution: str, last_frame: bool,
+             keyframe: str = "") -> str:
+    parts: list[Any] = ["take", prompt, input_sha, profile, seconds, resolution, last_frame]
+    if keyframe:   # 没有关键帧时指纹和以前一样，已有的片子照常认
+        parts.append(keyframe)
+    return J.fingerprint(*parts)
 
 
 def missing_takes(job: J.AnimJob, n: int, key: str) -> int:
@@ -153,7 +159,9 @@ def use_takes(job: J.AnimJob) -> J.AnimJob:
 def generate(job: J.AnimJob, router: VideoRouter, *, n: int = 1, profile: str = "video",
              seconds: int = TAKE_SECONDS, resolution: str = "720p", tag: str) -> J.AnimJob:
     """按准备好的输入图和提示词生成视频，补齐到这个提示词有 n 段。要求先跑过「准备视频输入」。
-    回到原画姿势的动作（idle、walk、attack……）把输入图同时当尾帧发；倒地、胜利这类停在新姿势的不发尾帧。"""
+    回到原画姿势的动作（idle、walk、attack……）把输入图同时当尾帧发；倒地、胜利这类停在新姿势的不发尾帧。
+    清单给了关键帧时尾帧换成摆好的关键帧（prepare/keyframe.png）；单次动作的片子再接上自己的倒放
+    （video.bounce），原片留在旁边的 take_NN.raw.mp4。profile 可以是模型组、provider:model 或只写模型名。"""
     record = job.read()
     if record.action is None:
         raise InputError("anim_no_action", "还没选动作：先接「动作设定」节点")
@@ -161,24 +169,53 @@ def generate(job: J.AnimJob, router: VideoRouter, *, n: int = 1, profile: str = 
     if not image_path.is_file() or not prompt_path.is_file():
         raise InputError("anim_not_prepared", "还没有准备好视频输入：先接「准备视频输入」节点")
     prompt = prompt_path.read_text(encoding="utf-8").strip()
-    last_frame = record.action.kind != "hold"
+    keyframe_path = job.path(KEYFRAME)
+    keyframe = files.sha256_file(keyframe_path) if keyframe_path.is_file() else ""
+    last_frame = bool(keyframe) or record.action.kind != "hold"
+    bounce = bool(keyframe) and record.action.kind == "oneshot"
     key = take_key(prompt, files.sha256_file(image_path), profile=profile, seconds=seconds,
-                   resolution=resolution, last_frame=last_frame)
+                   resolution=resolution, last_frame=last_frame, keyframe=keyframe)
     with Image.open(image_path) as im:
         first = im.convert("RGB")
+    last: Image.Image | None = first if last_frame else None
+    if keyframe:
+        with Image.open(keyframe_path) as im:
+            last = im.convert("RGB")
     for _ in range(missing_takes(job, n, key)):
-        req = VideoRequest(prompt=prompt, first_frame=first, last_frame=first if last_frame else None,
-                           duration=seconds, resolution=resolution)
+        req = VideoRequest(prompt=prompt, first_frame=first, last_frame=last, duration=seconds,
+                           resolution=resolution)
         result, target = router.video(profile, req, tag=tag)
         with tempfile.TemporaryDirectory(prefix="galley_take_") as tmp:
-            clip = Path(tmp) / f"take.{result.format or 'mp4'}"
-            clip.write_bytes(result.data)
+            raw = Path(tmp) / f"take.{result.format or 'mp4'}"
+            raw.write_bytes(result.data)
+            clip, problem = raw, ""
+            if bounce:
+                try:
+                    clip = _bounce(raw, Path(tmp) / "bounced.mp4")
+                except (RuntimeError, OSError) as e:   # 视频已经花钱了：先收下原片再报错
+                    problem = str(e)
             index = J.add_take(job, clip, J.Take(
                 file="", source="generated", prompt_key=key, model=f"{target.provider}:{target.model}",
-                seconds=result.seconds or seconds, cost=result.cost or 0.0, last_frame_used=result.last_frame_used))
+                seconds=result.seconds or seconds, cost=result.cost or 0.0, last_frame_used=result.last_frame_used,
+                keyframe=keyframe, bounced=clip is not raw))
+            if bounce:
+                shutil.copyfile(raw, job.path(raw_file(job.read().takes[index])))
         _keep_placement(job, index)
+        if problem:
+            raise InputError("anim_bounce_failed", f"视频收下了，但接倒放失败（原片在 takes/ 里）：{problem}")
     files_now = [t.file for t in job.read().takes if t.prompt_key == key]
     return job.at("takes", J.fingerprint(job.token, key, files_now))
+
+
+def _bounce(raw: Path, out: Path) -> Path:
+    from galley.anim import video
+
+    return video.bounce(raw, out)
+
+
+def raw_file(take: J.Take) -> str:
+    """关键帧片子的原片（没接倒放的那段），相对任务目录。"""
+    return Path(take.file).with_suffix(".raw.mp4").as_posix()
 
 
 def load_clip(job: J.AnimJob, clip: Path) -> J.AnimJob:
@@ -245,14 +282,20 @@ def prepare(job: J.AnimJob, *, pixel_art: bool = False) -> J.AnimJob:
     headroom = record.action.headroom
     if headroom is None:
         headroom = template_for(record.action.action, pixel_art=pixel_art).headroom
-    params = {"action": record.action.action, "key": record.key, "pixel_art": pixel_art,
-              "subject": prompt.get("subject", ""), "facing": prompt.get("facing"), "extra": prompt.get("extra"),
-              "headroom": headroom}
+    params: dict[str, Any] = {"action": record.action.action, "key": record.key, "pixel_art": pixel_art,
+                              "subject": prompt.get("subject", ""), "facing": prompt.get("facing"),
+                              "extra": prompt.get("extra"), "headroom": headroom}
+    keyframe = Path(record.action.keyframe) if record.action.keyframe else None
+    if keyframe is not None:
+        if not keyframe.is_file():
+            raise InputError("anim_keyframe_missing", f"找不到关键帧：{keyframe}")
+        params["keyframe"] = files.sha256_file(keyframe)   # 没有关键帧时参数和以前一样，缓存照常认
     out, key, done = J.cached(job, PREPARE, params)
     if done is None:
         summary = prep.prepare_input(job.path(J.MASTER), _clear(out), action=record.action.action, key=record.key,
                                      pixel_art=pixel_art, subject=str(params["subject"]), headroom=headroom,
-                                     facing=prompt.get("facing"), extra=prompt.get("extra") or None)
+                                     facing=prompt.get("facing"), extra=prompt.get("extra") or None,
+                                     keyframe=keyframe)
         done = {"key_color": _key_hex(summary.get("keyColor")), "warnings": summary.get("warnings", 0)}
     return J.finish(job, PREPARE, key, done)
 
@@ -395,7 +438,12 @@ def cut(job: J.AnimJob, *, seconds: float | None = None, hit: float | None = Non
     fps = _source_fps(job)
     duration = seconds if seconds is not None else action.seconds
     point = hit if hit is not None else action.hit
-    params = {"fps": fps, "seconds": duration, "hit": point, "hold": hold_ms}
+    bounced = job.accepted_take()[1].bounced
+    if bounced and point is None:
+        point = KEYFRAME_HIT
+    params: dict[str, Any] = {"fps": fps, "seconds": duration, "hit": point, "hold": hold_ms}
+    if bounced:
+        params["bounced"] = True
     out, key, done = J.cached(job, CUT, params)
     if done is None:
         _clear(out)
@@ -410,6 +458,8 @@ def cut(job: J.AnimJob, *, seconds: float | None = None, hit: float | None = Non
                                             output_fps=OUTPUT_FPS)
             contact = (summary.get("suggestedContact") or files.read_json(out / "selection.json").get(
                 "suggestedContact") or {})
+            if bounced:   # 关键帧片子是"原片 + 倒放"，打击的那一下就在正中，不用猜
+                contact = {"sourceIndex": count // 2}
             if point is not None and contact.get("sourceIndex") is not None:
                 shutil.rmtree(out)
                 summary = retime.retime_oneshot(

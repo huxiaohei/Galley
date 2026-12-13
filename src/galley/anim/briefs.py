@@ -13,6 +13,10 @@
         hit: 0.4                          # 可选：打击点在第几成的位置（只对单次动作有意义）
         headroom: 0.5                     # 可选：给视频的输入图里头顶上方空出人物身高的几成
                                           #（默认 attack、cast、victory 0.4，其余 0）
+        model: kling-video-o1             # 可选：这个动作用哪个视频模型（模型组名、provider:model，
+                                          # 或 video_models 里声明过的模型名），默认用模型组 video
+        keyframe: keys/guanyu-strike.png  # 可选：关键帧（"砍到位"那一下的图，和原画同样大小、透明底），
+                                          # 拿它当视频的最后一帧；单次动作再把视频倒放接在后面当回收
 
 清单在提交之前就校验：id 不重复、动作类型认得、时长和打击点在范围内。
 """
@@ -52,6 +56,16 @@ class AnimAction(BaseModel):
     duration: float | None = Field(default=None, ge=MIN_SECONDS, le=MAX_SECONDS)
     hit: float | None = Field(default=None, gt=0, lt=1)
     headroom: float | None = Field(default=None, ge=0, le=MAX_HEADROOM)
+    model: str | None = None
+    keyframe: str | None = None       # 读清单时换成绝对路径
+
+    @model_validator(mode="after")
+    def _keyframe_kind(self) -> AnimAction:
+        if self.keyframe is not None and ACTION_KINDS[self.action] == "loop":
+            raise ValueError("循环动作（idle、walk、run）不能写 keyframe：关键帧只用于单次动作和停在新姿势的动作")
+        if self.model is not None and not self.model.strip():
+            self.model = None
+        return self
 
     @field_validator("id")
     @classmethod
@@ -100,6 +114,9 @@ class AnimBriefs(BaseModel):
             if a.id in seen:
                 raise ValueError(f"动作 id 重复：{a.id}")
             seen.add(a.id)
+            if a.keyframe:   # 关键帧和原画一样，相对清单所在的文件夹
+                path = Path(a.keyframe).expanduser()
+                a.keyframe = str(path if path.is_absolute() else (self.folder / path).resolve())
         return self
 
     def master_path(self) -> Path:

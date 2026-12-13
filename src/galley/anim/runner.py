@@ -33,6 +33,7 @@ class RunOptions(BaseModel):
     clips: list[str] = []
     n: int = 1
     video_profile: str = "video"
+    model: str = ""            # --model：视频模型，优先于清单里这个动作的 model
     seconds: int = pipeline.TAKE_SECONDS
     resolution: str = "720p"
     text_profile: str = "text"
@@ -85,6 +86,13 @@ def action_job(opts: RunOptions) -> J.AnimJob:
     return J.for_action(base, briefs.get(opts.item))
 
 
+def video_model(opts: RunOptions) -> str:
+    """这次用哪个视频模型：--model，其次清单里这个动作的 model，都没写时用 video_profile（默认模型组 video）。"""
+    if opts.model:
+        return opts.model
+    return load_anim_briefs(Path(opts.briefs)).get(opts.item).model or opts.video_profile
+
+
 def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[str] | None = None,
               feedback: str = "", qc: bool = False) -> J.AnimJob:
     """从原画一路走到审阅。fixes 为 None 时沿用上次的修正语句和意见；给了就换成这些。"""
@@ -109,7 +117,7 @@ def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[
         # 不花钱的命令只用已有的视频：模板改过、提示词跟着变了时也不会去要新的一段
         job = pipeline.use_takes(job)
     elif not opts.clips:
-        job = pipeline.generate(job, need(router), n=opts.n, profile=opts.video_profile, seconds=opts.seconds,
+        job = pipeline.generate(job, need(router), n=opts.n, profile=video_model(opts), seconds=opts.seconds,
                                 resolution=opts.resolution, tag=tag)
     job = pipeline.gates(job)
     job = pipeline.matte(job, protect=tuple(opts.protect))

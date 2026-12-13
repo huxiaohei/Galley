@@ -10,7 +10,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from galley.core.config import Pricing, Settings, Target
+from galley.core.config import Pricing, Settings, Target, video_profile
+from galley.core.errors import InputError
 from galley.sound.candidates import requested_seconds
 
 EST_INPUT_TOKENS = 3000  # 一次文字/看图调用大约的输入 token（含一张图）
@@ -142,10 +143,20 @@ def _qc_review_charges(ins: dict[str, Any], job: dict[str, Any] | None, images: 
     return out
 
 
+def _video(settings: Settings, profile: str) -> str:
+    """视频可以只写模型名：估价时按 Router 一样的办法找到那一家；找不到时原样交下去（照旧估成 0）。"""
+    try:
+        return video_profile(settings, profile)
+    except InputError:
+        return profile
+
+
 def _cost(settings: Settings, kind: str, profile: str, qty: float) -> float:
     if kind == "image":
         return image_cost(settings, profile, int(qty))
-    if kind in ("sound", "video"):
+    if kind == "video":
+        return sound_cost(settings, _video(settings, profile), qty)
+    if kind == "sound":
         return sound_cost(settings, profile, qty)
     return chat_cost(settings, profile, int(qty))
 
@@ -173,7 +184,7 @@ def unpriced(wf: dict[str, Any], settings: Settings) -> dict[str, list[str]]:
     out: dict[str, set[str]] = {"generate": set(), "chat": set()}
     for kind, profiles, _ in _charges(wf):
         for profile in profiles:
-            for t in _targets(settings, profile):
+            for t in _targets(settings, _video(settings, profile) if kind == "video" else profile):
                 label = f"{t.provider}:{t.model}"
                 if not _has_rate(kind, settings.pricing.get(label)):
                     out["chat" if kind == "chat" else "generate"].add(label)
