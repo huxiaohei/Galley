@@ -51,15 +51,15 @@ galley final <候选图.png> --name archer_lv1                                  
 
 ```bash
 galley anim run    examples/anim/briefs.yaml --item attack [--style <风格卡>] [--n 2] [--clip <视频>] [--dry-run] [--max-cost 1]
-galley anim recut  <动作目录> [--seconds 0.6 --hit 0.35 --hold 80 --finish pixel --height 80]   # 不花钱
-galley anim retake <动作目录> --fix face-visible --fix never-turn [--note "…"] [--n 1]           # 要花钱
+galley anim recut  <动作目录> [--seconds 0.6 --hit 0.35 --hold 80 --finish pixel --height 80] [--allow-edge-touch 1%]   # 不花钱
+galley anim retake <动作目录> --fix face-visible --fix never-turn [--note "…"] [--brief "…"] [--n 1]   # 要花钱
 galley anim accept <动作目录> --take 2                                                          # 不花钱
 galley anim final  <动作目录> [--formats png,webm] [--godot] [--name 名字]                       # 不花钱
 ```
 
 - **run** 做到审阅为止：生成视频（或用 `--clip` 给的现成视频）→ 初检 → 抠图、对位、后期、剪辑 → 接触表和预览动图，看图质检（`--no-qc` 关掉）。输出里有动作目录（默认 `outputs/anim/<角色>/<动作>/`）、每段视频的得分和问题、这次的花费。选项存在动作目录的 `cli.json`，之后几条命令沿用。
-- **recut** 只改剪辑、后期、对位、抠图的参数，没改的步骤直接沿用，几秒就完。
-- **retake** 带修正语句（`--fix`，id 见 run 输出里每条问题后面的"修正语句"）和意见（`--note`）重新扩写、生成新的一段；旧的几段还在，自动用分最高的。
+- **recut** 只改剪辑、后期、对位、抠图的参数，没改的步骤直接沿用，几秒就完。`--allow-edge-touch 1%`：人物冒出视频画面、但贴边的部分不超过人物的 1% 时照常往下做（刀尖被切掉一点），不用重拍。`recut`、`accept`、`final` 只用已经拍好的视频。
+- **retake** 带修正语句（`--fix`，id 见 run 输出里每条问题后面的"修正语句"）和意见（`--note`，和清单里的描述矛盾时以它为准）重新扩写、生成新的一段；`--brief` 整个换掉这个动作的描述（清单不改）。旧的几段还在，自动用分最高的。
 - **accept** 指定用第几段往下做（从 1 数）。
 - **final** 导出动画包，解码核对一遍；`--godot` 另出 Godot 4 的 SpriteFrames。
 

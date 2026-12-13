@@ -42,12 +42,14 @@ actions:
     brief: 双手举刀从右上方劈向左下方
     duration: 0.7                     # 成品时长（秒），默认取动作类型的值
     hit: 0.4                          # 打击的那一下放在第几成
+    headroom: 0.5                     # 可选：头顶上方空出身高的几成，默认见下文
 ```
 
 动作类型决定了很多默认做法：
 - 待机、走、跑做成**循环**；
 - 攻击、施法、格挡、受击是**只播一遍**，结尾回到原画的姿势；
 - 胜利、倒地是**停在新姿势**。
+- 攻击、施法、胜利会举手、举兵器，给视频的图里**头顶上方空出身高的四成**（Q 版大约一个头高）：人物缩小一些、脚底往下挪。别的动作人物照旧摆得尽量大。兵器特别长、举得特别高时在清单里把 `headroom` 写大（如 0.6）；编辑器里是「动作设定」节点的 `headroom`。成品的大小不受影响，各动作缩到同一个 `target_height`。
 
 ## 在编辑器里
 
@@ -93,7 +95,7 @@ actions:
 - `<角色>-<动作>-atlas-00.png`：图集；
 - `<角色>-<动作>.webm`：带透明的视频；
 - `animation.json`：每帧的位置、时长、锚点、打击点；
-- 打开 `godot` 时另有 `godot/` 下的 SpriteFrames（`.tres`）和一个 AnimatedSprite2D 场景（`.tscn`）。
+- 打开 `godot` 时另有 `godot/` 下的 SpriteFrames 和一个 AnimatedSprite2D 场景，文件名带动作：`<角色>-<动作>.tres`、`<角色>-<动作>.tscn`，几个动作放进同一个目录不会撞名。想把一个角色的几个动作合成一份 SpriteFrames，用批量（见下文）。
 
 动作目录默认在 ComfyUI 输出目录的 `galley_anim/<角色>/<动作>/`。同一个角色、同一个动作总是同一个目录；换了原画时旧的挪进 `_old/`。
 
@@ -105,6 +107,7 @@ actions:
 galley anim run examples/anim/briefs.yaml --item attack --style <风格卡.yaml>   # 出一个动作，做到审阅为止
 galley anim recut  <动作目录> --seconds 0.6 --hit 0.35                          # 重新剪辑，不花钱
 galley anim retake <动作目录> --fix face-visible --fix never-turn --note "刀从右上劈到左下"   # 带意见重拍，要花钱
+galley anim retake <动作目录> --brief "刀平放在腰间，朝右横扫一刀"                 # 整个换掉动作描述再拍，要花钱
 galley anim accept <动作目录> --take 2                                          # 接受第 2 段，不花钱
 galley anim final  <动作目录> --godot                                           # 导出动画包，不花钱
 ```
@@ -117,12 +120,16 @@ galley anim final  <动作目录> --godot                                       
 
 常用选项：
 - `run`：`--clip <视频>`（用现成的视频，不生成）、`--n 2`（一次拍两段挑好的）、`--no-qc`（不看图）、`--finish pixel`、`--height 80`、`--out <文件夹>`（默认 `outputs/anim/`）、`--dry-run`（只估费用）、`--max-cost`。
-- `recut`：除了剪辑的参数，还可以换 `--finish`、`--height`、`--colour-lock/--no-colour-lock`、`--lock-feet/--free-feet`、`--protect <颜色>`（抠图时不抠的颜色）。
+- `recut`：除了剪辑的参数，还可以换 `--finish`、`--height`、`--colour-lock/--no-colour-lock`、`--lock-feet/--free-feet`、`--protect <颜色>`（抠图时不抠的颜色）、`--allow-edge-touch 1%`（见下文）。
+- `retake`：`--note` 的意见和清单里的描述矛盾时以意见为准（扩写会按意见改写整个动作）；想彻底换个做法时用 `--brief "<新描述>"`，只对这个动作目录有效，清单不改，`--brief ""` 回到清单里的。
+
+`recut`、`accept`、`final` 只用已经拍好的视频，不会去要新的一段。
 
 所有命令都支持 `--json`。
 
 **`run` 报"动画处理失败"时**：视频已经生成、钱已经花了，选项也存下了，不用重新 `run`：
 - `no gait period … the motion does not repeat`：走路、跑的步子太小，找不到循环。带修正语句重拍：`retake <动作目录> --fix steady-cycle --fix visible-motion --note "步子大一点，节奏均匀"`（2026-12-13 刀兵的走路就是这样救回来的）。
+- `video-edge-touch: the subject touches the video frame border in frames …`：人物（多半是举起来的兵器）冒出了视频画面。报错里写了贴边的部分最多占人物的几成；只是刀尖冒出去一点点时可以接受被切掉，`recut <动作目录> --allow-edge-touch 1%` 照常往下做，不用重拍（编辑器里是「对位」节点的 `edge_touch`）。冒出去的多了就要重拍，必要时把清单里的 `headroom` 写大。
 - 抠图、对位一类的报错：先看 `matte/`、`register/` 下的报告；换底色要改清单里的 `key` 再 `run`，视频的输入图变了，要重新生成（花钱）。
 
 ## 批量：一个角色的几个动作一次做完
@@ -158,7 +165,10 @@ galley batch resume <批次目录> --budget 8                       # 中断或�
   - 所以它的结论当提示用，接不接受由人定；修正语句管用，但不保证一次就对。
 - **初检没过不一定是坏片子**：上面那段攻击没过 `edge-key-purity`（视频边缘的底色不够纯），抠图后的接触表看不出问题。以接触表和预览动图为准。
 - 只实测过 `wan2.7-i2v` 一个视频模型。别的模型要先拍一段试试，各家认的参数不一样，见示例配置里的注释。
-- Godot 的 SpriteFrames 按 Godot 4 的格式写，还没在 Godot 编辑器里实际打开验证过。
+- **待机的起伏常常太小**：视频模型做呼吸很保守。2026-12-13 管亥的待机拍了两段，提示词写"大幅度起伏"、意见写"至少头高的十分之一"，出来肩膀只动了身高的 3%、头几乎不动，缩到游戏里只有几像素。动作模板已经把呼吸写得更夸张，但不保证够；**待机建议先在引擎里做**（整张图按脚底做一点纵向缩放的呼吸），确实要视频里的待机再来拍。
+- **抠图后留下的速度线**：挥兵器时视频模型有时自己加一道白色弧线（速度线），提示词里禁了也会出现，抠图后会留在帧里。看图质检会把它当 must 级的问题挑出来，用 `--fix no-extras` 重拍。
+- **走、跑剪出来的循环 `confidence` 是 low**：它取几项检查里最弱的那一项，侧面的走路常常因为"从像素上分不出左右脚"这一项给 0，循环本身可能没问题。看预览动图：一个循环里本来就有左右各一步，看图质检说"重复了两轮"多半是把左右两步当成了两遍。要看是哪一项弱，打开动作目录 `cut/selection.json` 里的 `confidence.components`。
+- Godot 的 SpriteFrames 按 Godot 4 的格式写。使用者用脚本在 Godot 4 里加载过走路和倒地两份，帧数、帧率、循环、每帧大小都对；还没在编辑器里播放过。
 - 像素和 hibit 后期只靠算法自带的测试守住，没有在真实项目里验收过。
 - 处理一个动作要一分半钟左右（大部分时间在抠图），之后只改剪辑参数时几秒。
 

@@ -93,6 +93,9 @@ pricing:
   "aihubmix:gpt-4o":
     per_1k_input_tokens: 0.0025
     per_1k_output_tokens: 0.01
+  # 换了文字、看图模型（profiles.text / vision）时，也给它写上 per_1k_input_tokens、per_1k_output_tokens：
+  # 没写的模型记成 0，--dry-run 和花费汇总里就不含扩写、看图质检的钱（每次约 1 美分）。单价照中转站模型页填，
+  # 这里不替你填没核实过的数。账本 ledger.jsonl 里有每次调用的 token 数，补上单价后能自己算回去。
   # 音效按向接口要的秒数计价，最短要 0.5 秒。aihubmix 的模型页（2026-12-10）标价 0.132 美元/分钟，
   # 按秒计、不足 1 秒按 1 秒算，所以 second_step 写 1：一条 0.15 秒的音效要 0.5 秒，按 1 秒计费。
   # （同一页的正文里另写着 0.12 美元/分钟，这里按较高的标价估；以账单为准。）

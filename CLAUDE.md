@@ -242,6 +242,11 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 - **节点之间传任务句柄，不传图**：`GALLEY_ANIM` 是 `anim/job.py` 的 `AnimJob`（动作目录 + 走到哪一步 + 上一步结果的指纹 `token`）。ComfyUI 的 `IMAGE` 装不下预乘透明度、锚点、缩放，一段视频上百帧放显存也没意义。动作目录是确定的：`<根>/<角色>/<动作 id>/`，原画在旁边的 `<角色>/_master/`；同一个动作总是同一个目录，换了原画（内容不同）时旧的挪进 `_old/<时间>/`。记录在动作目录的 `anim.json`（`AnimRecord`：原画、动作、提示词、每段视频 `takes`、接受的是哪段 `accepted`、每一步的结果 `steps`、累计费用）。
 - **每一步都缓存**：`job.cached(job, 步骤名, 参数)` 把 `token + 步骤名 + 参数` 算成指纹，和 `steps` 里记的一样且输出目录还在就直接用上次的结果；`job.finish` 记下新结果并返回新的 `token`，下游因此跟着失效。效果：视频只生成一次，只改剪辑参数时重跑约 3 秒（实测，ComfyUI 里和命令行里都是）。
 - **步骤顺序**（`anim/pipeline.py`，每步一个子目录）：`prepare`（`prepare.prepare_input`：画布留白、铺底色、拼提示词、写对位用的 `registration_job.json`）→ 生成或载入视频（`takes/`）→ `gates`（`gates.judge_take` 每段打分）→ `matte`（`clip.process`，底色用 prepare 定的）→ `register`（`register.register_frames`，走、跑锁脚底）→ `finish`（`finish.run.finish_clip`，hibit 不做颜色锁定）→ `cut`（循环用 `loop.select`，单次用 `retime.retime_oneshot`；给了 `hit` 时先自动跑一遍拿 `suggestedContact.sourceIndex`，再用 `hit=<帧>@<比例>+<毫秒>` 重跑）→ `review`（接触表、`loop.loop_preview_gif`、可选 `motion.qc_anim`）→ `package`（`export.package` + `export.verify`，可选 `export_godot`）。**后期在剪辑之前**：打包按哈希核对 `selection.json` 里的帧，所以选帧必须在后期之后的帧上做（上游的顺序也是这样）。
+- **头顶留空**（2026-12-13 按《三国守御录》的反馈加的：管亥的攻击拍了 3 段，刀尖全都从上边出画，对位一律拒）。上游的摆放让人物占画面高 73%（`SUBJECT_HEIGHT_FRACTION`），Q 版头大，刀一举过肩就出去了，改描述救不回来。现在 `ActionTemplate.headroom`（attack、cast、victory 是 `RAISED_HEADROOM` 0.4，其余 0）或清单里的 `headroom` 由 `pipeline.prepare` 传给 `prepare_input`：`fit_scale` 让头顶上方再留出主体高的这么多，`default_root` 把脚底放到 `LOW_ROOT_Y_FRACTION`（少缩一点），动作的工作区域（padding 上边）至少包住这段空，`registration_job.json` 记 `headroom`。`prepare_input` 自己的默认仍是 0，和上游的测试一致。后果：同一个角色的动作摆上视频画布时缩放不同（上游要求一个角色一个缩放），对位后都回到原画像素，成品一样大；所以 `cast_check` 在各动作 headroom 不同时不按缩放核对（`scale_tolerance=1.0`），只核对原画、对位点和脚底线。
+- **每段视频按它自己的摆放对位**：收下一段视频时（`generate`、`load_clip`）把当时的 `prepare/` 复制到 `takes/take_NN.prepare/`（`_keep_placement`），初检和对位用 `take_job_file` 取这段自己的 `registration_job.json`，早先没有副本的视频用当前的。否则改了 headroom 之后接受旧的一段，会按新摆放的逆变换对错位置。对位这一步的缓存参数里带着这份文件的哈希。
+- **不花钱的命令不去要新视频**：`run_chain` 在 `router is None` 且已经有视频时走 `pipeline.use_takes`，不调 `generate`。模板或摆放改过、提示词变了时，`recut`、`accept`、`final` 以前会因为"这个提示词还缺一段"报 `anim_would_pay`。
+- **碰边容忍**：对位的 `video-edge-touch` 默认一碰就报错。`ApplyOptions.max_edge_share`：碰边的帧里贴着边（最外 `EDGE_BAND` 6 像素）的主体像素占这一帧主体的比例都不超过它时只记警告，`canvas-overflow` 也一起放宽（`_edge_share`，检查结果里有 `edgeShare`）。命令行是 `--allow-edge-touch 1%`（存进 `cli.json` 的 `edge_touch`），节点是「对位」的 `edge_touch`。需求方量过的那段是 15 帧、0.54%。
+- **重拍意见优先**：只把描述发给扩写模型时，它会把意见当点缀、把动作改回清单里的写法（重拍攻击时"往身后拉开、腰间横扫"被改回"举到肩上、斜劈右下"）。现在 `expand_motion` 有意见时把描述和意见一起放进用户消息并写明以意见为准，模板 `expand_motion.md` 也要求矛盾时按意见改写整个动作。`retake --brief` 写进 `cli.json` 的 `brief`，只换这个动作目录的描述；看图质检也用实际扩写的那条描述（`prompt.brief`）。
 - **算法函数拒绝已存在的输出目录**（先写在旁边、核对通过再发布），所以 pipeline 每步先 `_clear` 删掉旧的再调；`job.fresh_dir` 会建目录，不能用在这些调用之前。
 - **初检的项换算成修正语句**：`judge_take` 的 `failed` 是检查项（如 `edge-key-purity`），`gates` 是按 `gates.CHECK_GATES` 换算后的分类（`edge`、`background`……）。挑修正语句（`motion.clauses_for_gates`，规则在 `templates/anim/fix_clauses.yaml` 的 `gatefix`）一律用 `gates`，用 `failed` 会什么都对不上（2026-12-13 实测时踩过）。
 - **视频接口**：`providers/video/unified.py` 是中转站的统一视频接口（提交 → 轮询 → 下载，首帧尾帧用 data: URL），`registry.get_video_provider` 对声明了 `video_models` 的 `openai_compatible` 厂商返回它，`Router.video` 复用 `_run`（`kind="video"`，账本优先记接口报的 `usage.cost`）。写法照搬音效的 `sound_models`：中转站的模型列表查不到视频模型，声明了就放行，`config check` 照实写"没查"。尾帧：回到原画姿势的动作把输入图同时当尾帧发，倒地、胜利不发；配置 `params.last_frame: false` 表示模型不支持。`generate` 按 `take_key`（提示词、输入图、模型组、时长、分辨率、尾帧）补齐到 n 段，同样的请求不重复花钱。
@@ -256,7 +261,9 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
   - 2026-12-13：`clip_to_anim` 在 ComfyUI 里跑通（93 秒，含 Godot 导出），只改剪辑参数 3 秒；`galley anim run` 真实生成一段（0.846 美元）。第一段初检没过 `edge-key-purity`，看图质检挑出 3 条问题；`retake --fix face-visible --fix visible-motion` 的第二段初检 1.0 分、脸露出来了，但质检指出"劈了两刀、方向反了"，属实。
   - 看图质检的判断这两段里大多属实，也有一条不对（说刀变细了），所以批量默认不按质检自动重拍。
 - **没做 / 没验证的**：
-  - Godot 的 `.tres` 没在 Godot 编辑器里打开过。
+  - Godot 的 `.tres`：需求方 2026-12-13 用脚本在 Godot 4 里加载过走路和倒地两份，帧数、帧率、循环、每帧大小都对；没在编辑器里播放过。单个动作导出的文件名是 `<角色>-<动作>`（以前是 `<角色>`，同一个角色的两个动作放进一个目录就撞名）。
+  - 待机的起伏：wan2.7-i2v 做呼吸很保守，两段待机肩膀只动了身高的 3%、头 0.4%。`idle` 模板改成了"幅度约身高的 5%"的夸张写法，改后没有实测；文档里建议待机先在引擎里做。
+  - 头顶留空、碰边容忍、意见优先这几处是按反馈改的，改后没有真实拍过。
   - 像素、hibit、pixel looks 后期没有真实项目验收。
   - 只实测过 wan2.7-i2v。
   - turn、extra、motion、colour、timing、loop 这几类初检没有数值检查，只能靠看图质检和人。
@@ -305,7 +312,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | 调整音效扩写的写法 | `src/galley/prompting/templates/sound/expand_sfx.md` |
 | 调整动作扩写、动画质检的写法 | `src/galley/prompting/templates/anim/expand_motion.md`、`qc_anim.md` |
 | 加修正语句、改初检项对应哪些修正语句 | `src/galley/prompting/templates/anim/fix_clauses.yaml`（`clauses`、`gatefix`）；初检项到分类的换算在 `anim/gates.py` 的 `CHECK_GATES` |
-| 加动作类型、改某类动作的默认时长和画布留白 | `anim/actions.py` 的 `ACTIONS`，清单这边的 `anim/briefs.py` 的 `ACTION_KINDS`、`DEFAULT_SECONDS` |
+| 加动作类型、改某类动作的默认时长、画布留白和头顶留空 | `anim/actions.py` 的 `ACTIONS`（`padding`、`headroom`），清单这边的 `anim/briefs.py` 的 `ACTION_KINDS`、`DEFAULT_SECONDS` |
 | 换图生视频的模型 | 配置：写进那一家的 `video_models`、`profiles.video` 和 `pricing`；各模型的时长、分辨率写在 `params` |
 | 视频接口不是中转站统一接口那种 | 在 `providers/video/` 新写一个，`registry.get_video_provider` 加分支 |
 | 让中转站的另一个音效模型可用 | 配置：加进那一家的 `sound_models`，再写进 `profiles.sound` 和 `pricing` |
@@ -456,6 +463,8 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 | "把管亥做成攻击动画" | 动作清单里有这一项就直接 `galley anim run <清单> --item attack --json`（没有就先加一项，`action` 选动作类型、`brief` 写一句动作描述，**先给用户确认**）；跑之前说一次费用（一段约 0.85 美元，`--dry-run` 看估算）。把接触表、预览动图、每段的得分和问题（带修正语句 id）给用户看，接受、重拍由用户定 |
 | "脸被挡住了 / 别转身，重拍" | `galley anim retake <动作目录> --fix face-visible --fix never-turn --json`（要花钱，先说）；修正语句 id 取 run 输出里问题后面的那个 |
 | "攻击短一点 / 打击点早一点 / 换像素风" | `galley anim recut <动作目录> --seconds 0.5 --hit 0.3 --finish pixel --height 80 --json`（不花钱） |
+| 报 `video-edge-touch`，"刀尖冒出去一点，切掉算了" | 看报错里贴边的比例，很小时 `galley anim recut <动作目录> --allow-edge-touch 1% --json`（不花钱）；多了就重拍，必要时清单里把 `headroom` 写大 |
+| "重拍，改成腰间横扫" | `galley anim retake <动作目录> --note "…"`；想整个换掉动作描述用 `--brief "…"`（要花钱，先说） |
 | "用第二段 / 就这个，导出给 Godot" | `galley anim accept <动作目录> --take 2 --json`；`galley anim final <动作目录> --godot --json`（不花钱） |
 | "把这个角色的待机、走、攻击、倒地一起做了" | 写一份 `kind: anim` 的批量清单（见 `examples/batch/anim_smoke.yaml`，**一定设 `budget`，先给用户确认**），`galley batch start <清单> --json`；停在等待接受时把总览图和每段的得分给用户，`galley batch select <目录> --item idle=1 …` |
 | "这张序列图换成按脚底对齐 / 帧率改 8" | `galley slice <图> --anchor bottom --fps 8 --json`（不花钱） |
@@ -501,5 +510,5 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 - **模板合成的文字需要自备字体**：字体文件不随仓库分发。示例版式引用的思源宋体要先按 `examples/image/fonts/README.md` 下载，否则会报"字体文件不存在"。`font: default` 是 Pillow 自带字体，没有中文字形。
 - **序列帧不适合循环晃动的东西**（烧着的火、飘动的旗）：模型画出来的几帧几乎一样。序列图每格只有约 512 像素，细节比单张图少。只支持 2×2、3×2、4×2、2×3 四种排法。预览动图是 GIF，只有 256 色、时间精确到百分之一秒，只用来看动作，不是成品。
 - **音效最短只能向模型要 0.5 秒**，更短的靠本机截；经中转站时不足 1 秒按 1 秒计费。经中转站生成的音效能不能商用没有核实；`galley config check` 查不了音效接口通不通。需要 ffmpeg 解码 mp3（`output_format` 改成 `pcm_44100` 就不用，但要 ElevenLabs 较高档的套餐）。响度是短片段近似值，不能和标准 LUFS 比。"好不好听"程序判断不了。
-- **动画**：只实测过 wan2.7-i2v 一个视频模型（一段 6 秒约 0.85 美元）。看图质检会看错，批量默认不按它自动重拍。Godot 的 SpriteFrames 没在 Godot 编辑器里打开验证过；像素、hibit 后期没有真实项目验收。处理一个动作约一分半钟。需要 ffmpeg 带 VP9 和 libx264。
+- **动画**：只实测过 wan2.7-i2v 一个视频模型（一段 6 秒约 0.85 美元）。看图质检会看错，批量默认不按它自动重拍。待机的呼吸幅度常常太小，建议在引擎里做。Godot 的 SpriteFrames 只用脚本加载验证过，没在编辑器里播放；像素、hibit 后期没有真实项目验收。处理一个动作约一分半钟。需要 ffmpeg 带 VP9 和 libx264。
 - **本机模型只能用于文字类节点。**
