@@ -83,7 +83,8 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
     takes: list[dict[str, Any]] = [{"take": i + 1, "file": str(job.path(t.file)), "score": t.score,
               "status": (t.gates or {}).get("status"), "failed": (t.gates or {}).get("failed") or [],
               "issues": (t.qc or {}).get("issues") or [], "cost": t.cost, "model": t.model,
-              "keyframe": t.bounced or bool(t.keyframe)} for i, t in enumerate(record.takes)]
+              "keyframe": t.bounced or bool(t.keyframe), "prompt_shortened": t.prompt_shortened}
+             for i, t in enumerate(record.takes)]
     cut = steps.get(pipeline.CUT, {})
     grown = steps.get(pipeline.REGISTER, {}).get("grown_padding")
     out: dict[str, Any] = {
@@ -101,7 +102,9 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
         mark = "*" if t["take"] == chosen + 1 else " "
         score = "未检" if t["score"] is None else f"{t['score']:.2f}"
         failed = "、".join(t["failed"]) or "无"
-        model = f"（{t['model']}{'，用了关键帧' if t['keyframe'] else ''}）" if t["model"] else ""
+        notes = (("，用了关键帧" if t["keyframe"] else "")
+                 + ("，提示词超长发的是压缩版" if t["prompt_shortened"] else ""))
+        model = f"（{t['model']}{notes}）" if t["model"] else ""
         typer.echo(f"{mark} 第 {t['take']} 段{model}：{t['status']}，得分 {score}，没过：{failed}")
         for issue in t["issues"]:
             typer.echo(f"    {issue.get('level')}：{issue.get('text')}（修正语句 {issue.get('clause') or '无'}）")

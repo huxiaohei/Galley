@@ -83,6 +83,7 @@ class VideoRequest(BaseModel):
     resolution: str = "720p"
     seed: int | None = None
     params: dict[str, Any] = Field(default_factory=dict)
+    short_prompt: str | None = None   # 压缩过的提示词：模型的提示词有长度上限、prompt 超了时改发它
 
 
 class VideoResult(BaseModel):
@@ -91,6 +92,7 @@ class VideoResult(BaseModel):
     seconds: float
     last_frame_used: bool  # 请求里带了尾帧；模型不支持尾帧时为 False，交给初检的"结束姿势"兜底
     cost: float | None = None  # 上游报的实际费用（有就记账用它，没有按单价估）
+    prompt_shortened: bool = False  # 发的是 short_prompt
     raw: dict[str, Any] = Field(default_factory=dict)
 
 

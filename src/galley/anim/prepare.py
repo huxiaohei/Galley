@@ -347,6 +347,15 @@ def build_prompt(template: ActionTemplate, *, subject: str, facing: str | None, 
     return "\n".join(lines) + "\n"
 
 
+def shorten_prompt(text: str, subject: str = "") -> str:
+    """给提示词有长度上限的视频模型（kling 2500 个字符）压缩一版，不调模型：人物的长描述换成一个短名
+    （subject_head；模型手里有首帧图，长相、衣服不靠文字），去掉和 Avoid 重复的 Body only 那一行。"""
+    out = text
+    if subject and subject in out:
+        out = out.replace(subject, subject_head(subject), 1)
+    return "\n".join(line for line in out.splitlines() if not line.startswith("Body only:")).strip()
+
+
 def fill_placeholders(text: str, values: dict[str, str]) -> str:
     """Replace {work_region}, {root}, {canvas}, {key}, {timeline} and {duration} in a custom prompt."""
     for name, value in values.items():

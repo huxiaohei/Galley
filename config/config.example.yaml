@@ -82,7 +82,8 @@ profiles:
   # 动作清单里写 model: video_kling 这样的组名（只写模型名时不带这些参数）。下面几组 2026-12-13 按模型说明写，都没实测。
   video:
     - {provider: aihubmix, model: wan2.7-i2v, params: {resolution: 720p}}
-  # kling：extra.mode 是 std（720P）/ pro（1080P，默认，贵三成多）/ 4k；首帧、尾帧都支持
+  # kling：extra.mode 是 std（720P）/ pro（1080P，默认，贵三成多）/ 4k；首帧、尾帧都支持。
+  # 提示词最多 2500 个字符（Galley 内置了这个上限，超了自动发压缩版；别的模型也有上限时在 params 里写 max_prompt）
   video_kling:
     - {provider: aihubmix, model: kling-video-o1, params: {resolution: 720p, extra: {mode: std}}}
   # seedance：只认 480p / 720p，不认 seed；带首帧、尾帧时画面比例必须是 adaptive（默认就是）

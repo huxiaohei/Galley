@@ -149,3 +149,28 @@ def test_router_records_upstream_cost_and_blocks_non_video_models(tmp_path: Path
     with pytest.raises(InputError) as e:
         router.video("bad", VideoRequest(prompt="p", first_frame=frame(), duration=5), tag="anim/y")
     assert e.value.code == "not_video_model"
+
+
+def test_kling_gets_the_short_prompt_when_the_full_one_is_too_long(mocked: rsps.RequestsMock) -> None:
+    clock = FakeClock()
+    mocked.post(f"{BASE}/videos", json={"id": "t3", "status": "completed"})
+    mocked.get(f"{BASE}/videos/t3/content", body=b"v", content_type="video/mp4")
+    req = VideoRequest(prompt="x" * 2600, short_prompt="short", first_frame=frame(), duration=5)
+    r = provider(clock).image_to_video(req, model="kling-video-o1")
+    body = json.loads(mocked.calls[0].request.body or b"{}")
+    assert body["prompt"] == "short" and r.prompt_shortened
+
+
+def test_prompt_limits_from_params_and_refusal_before_sending(mocked: rsps.RequestsMock) -> None:
+    clock = FakeClock()
+    long = VideoRequest(prompt="x" * 30, short_prompt="y" * 20, first_frame=frame(), duration=5,
+                        params={"max_prompt": 10})
+    with pytest.raises(InputError, match="最多 10 个；压缩后还有 20 个") as e:
+        provider(clock).image_to_video(long, model="wan2.7-i2v")
+    assert e.value.code == "prompt_too_long" and not mocked.calls
+    mocked.post(f"{BASE}/videos", json={"id": "t4", "status": "completed"})
+    mocked.get(f"{BASE}/videos/t4/content", body=b"v", content_type="video/mp4")
+    free = long.model_copy(update={"params": {"max_prompt": 0}})   # 0 = 不限，kling 的内置上限也能这样关掉
+    r = provider(clock).image_to_video(free, model="kling-video-o1")
+    body = json.loads(mocked.calls[0].request.body or b"{}")
+    assert body["prompt"] == "x" * 30 and "max_prompt" not in body and not r.prompt_shortened

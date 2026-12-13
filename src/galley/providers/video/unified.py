@@ -9,9 +9,12 @@
 params 里 last_frame: false 表示这个模型不支持尾帧，请求里不带。完成后响应的 usage.cost 是实际费用。
 请求一律带 generate_audio: false（doubao-seedance、happywan 默认出声音、要多花钱，游戏动画用不上）；
 不认这个字段的模型（minimax-h3-max，接口按 additionalProperties: false 校验）在 params 里写 generate_audio: null 去掉。
+提示词有长度上限的模型（kling 2500 个字符，超了中转站返回 400）：上限在 PROMPT_LIMITS 里，params 的 max_prompt
+可以改（0 = 不限）；prompt 超了改发请求里的 short_prompt，还超就在发请求之前报错，不等上游拒收。
 """
 from __future__ import annotations
 
+import fnmatch
 import re
 import time
 from collections.abc import Callable
@@ -20,7 +23,7 @@ from typing import Any
 import requests
 
 from galley.core.config import ProviderConfig
-from galley.core.errors import UpstreamError
+from galley.core.errors import InputError, UpstreamError
 from galley.core.pictures import to_data_url
 from galley.providers.base import VideoRequest, VideoResult
 
@@ -30,6 +33,30 @@ _DONE = "completed"
 _FAILED = ("failed", "cancelled")
 _BODY_LIMIT = 2000
 _VIDEO_TYPES = ("video/", "application/octet-stream")
+# 模型的提示词上限（字符数）。kling-video-o1：2026-12-13 中转站报 "prompt: size must be between 0 and 2500"
+PROMPT_LIMITS: tuple[tuple[str, int], ...] = (("kling-*", 2500),)
+
+
+def prompt_limit(model: str, params: dict[str, Any]) -> int:
+    """这个模型的提示词最多几个字符（0 = 不限）：params 的 max_prompt 优先，其次 PROMPT_LIMITS。"""
+    if params.get("max_prompt") is not None:
+        return int(params["max_prompt"])
+    return next((limit for pattern, limit in PROMPT_LIMITS if fnmatch.fnmatch(model, pattern)), 0)
+
+
+def fit_prompt(req: VideoRequest, *, model: str) -> str:
+    """要发的提示词：不超上限就发原样，超了发 short_prompt，还超就报错（这时还没发请求，不花钱）。"""
+    limit = prompt_limit(model, req.params)
+    if not limit or len(req.prompt) <= limit:
+        return req.prompt
+    short = req.short_prompt
+    if short and len(short) <= limit:
+        return short
+    raise InputError("prompt_too_long", (
+        f"提示词 {len(req.prompt)} 个字符，{model} 最多 {limit} 个"
+        + (f"；压缩后还有 {len(short)} 个" if short else "")
+        + "。把这个动作的描述写短一点、少加几条修正语句，或者换一个视频模型"),
+        {"chars": len(req.prompt), "short_chars": len(short) if short else None, "limit": limit})
 
 
 def video_base_url(config: ProviderConfig, base_url: str) -> str:
@@ -82,12 +109,13 @@ class UnifiedVideoProvider:
         params = dict(req.params)
         params.pop("poll_seconds", None)
         params.pop("max_wait", None)
+        params.pop("max_prompt", None)
         send_last = bool(params.pop("last_frame", True)) and req.last_frame is not None
         frames: list[dict[str, Any]] = [
             {"frame_type": "first_frame", "image_url": {"url": to_data_url(req.first_frame)}}]
         if send_last and req.last_frame is not None:
             frames.append({"frame_type": "last_frame", "image_url": {"url": to_data_url(req.last_frame)}})
-        body: dict[str, Any] = {"model": model, "prompt": req.prompt, "duration": round(req.duration),
+        body: dict[str, Any] = {"model": model, "prompt": fit_prompt(req, model=model), "duration": round(req.duration),
                                 "resolution": req.resolution, "frame_images": frames, "generate_audio": False}
         if req.seed is not None:
             body["seed"] = req.seed
@@ -125,5 +153,6 @@ class UnifiedVideoProvider:
         return VideoResult(
             data=content.content, format="mp4", seconds=float(body["duration"]), last_frame_used=sent_last,
             cost=float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None,
+            prompt_shortened=body["prompt"] != req.prompt,
             raw={"task_id": task_id, "status": task.get("status"), "usage": usage, "content_type": ctype,
                  "bytes": len(content.content)})

@@ -84,6 +84,21 @@ def test_generate_tops_up_takes_without_paying_twice(tmp_path: Path) -> None:
     assert len(video.requests) == 3
 
 
+def test_generate_sends_a_short_prompt_for_length_limited_models(tmp_path: Path) -> None:
+    job, video = _job(tmp_path), FakeVideo()
+    _prepared(job)
+    subject = "a muscular bandit chief with a broad sabre and a red sash"
+    job.path(P.PROMPT).write_text(f"Animate this EXACT isolated {subject}. Keep it.\nRaise and chop.\n"
+                                  "Body only: no sparks.\nAvoid: dust.", encoding="utf-8")
+
+    def change(r: J.AnimRecord) -> None:
+        r.prompt = {"subject": subject}
+    job.update(change)
+    P.generate(job, video, tag="t")
+    assert video.requests[0].short_prompt == ("Animate this EXACT isolated muscular bandit chief. Keep it.\n"
+                                              "Raise and chop.\nAvoid: dust.")
+
+
 def test_hold_actions_send_no_last_frame(tmp_path: Path) -> None:
     job, video = _job(tmp_path, "defeat"), FakeVideo()
     _prepared(job)

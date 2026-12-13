@@ -183,9 +183,12 @@ def generate(job: J.AnimJob, router: VideoRouter, *, n: int = 1, profile: str = 
     if keyframe:
         with Image.open(keyframe_path) as im:
             last = im.convert("RGB")
+    from galley.anim.prepare import shorten_prompt
+
+    short = shorten_prompt(prompt, str((record.prompt or {}).get("subject") or ""))
     for _ in range(missing_takes(job, n, key)):
         req = VideoRequest(prompt=prompt, first_frame=first, last_frame=last, duration=seconds,
-                           resolution=resolution)
+                           resolution=resolution, short_prompt=short if short != prompt else None)
         result, target = router.video(profile, req, tag=tag)
         with tempfile.TemporaryDirectory(prefix="galley_take_") as tmp:
             raw = Path(tmp) / f"take.{result.format or 'mp4'}"
@@ -199,7 +202,7 @@ def generate(job: J.AnimJob, router: VideoRouter, *, n: int = 1, profile: str = 
             index = J.add_take(job, clip, J.Take(
                 file="", source="generated", prompt_key=key, model=f"{target.provider}:{target.model}",
                 seconds=result.seconds or seconds, cost=result.cost or 0.0, last_frame_used=result.last_frame_used,
-                keyframe=keyframe, bounced=clip is not raw))
+                keyframe=keyframe, bounced=clip is not raw, prompt_shortened=result.prompt_shortened))
             if bounce:
                 shutil.copyfile(raw, job.path(raw_file(job.read().takes[index])))
         _keep_placement(job, index)
