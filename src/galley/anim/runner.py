@@ -41,6 +41,7 @@ class RunOptions(BaseModel):
     height: int = 0
     colour_lock: bool = True
     lock_feet: bool | None = None
+    edge_touch: float = 0.0    # 碰到视频边时贴边部分最多占人物的几成还照常做（0 = 一碰就报错）
     protect: list[str] = []
     cut_seconds: float | None = None
     hit: float | None = None
@@ -103,12 +104,15 @@ def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[
     job = pipeline.prepare(job)
     for clip in opts.clips:
         job = pipeline.load_clip(job, Path(clip))
-    if not opts.clips:
+    if not opts.clips and router is None and record.takes:
+        # 不花钱的命令只用已有的视频：模板改过、提示词跟着变了时也不会去要新的一段
+        job = pipeline.use_takes(job)
+    elif not opts.clips:
         job = pipeline.generate(job, need(router), n=opts.n, profile=opts.video_profile, seconds=opts.seconds,
                                 resolution=opts.resolution, tag=tag)
     job = pipeline.gates(job)
     job = pipeline.matte(job, protect=tuple(opts.protect))
-    job = pipeline.register(job, lock_feet=opts.lock_feet)
+    job = pipeline.register(job, lock_feet=opts.lock_feet, edge_touch=opts.edge_touch)
     job = pipeline.finish(job, mode=opts.finish or briefs.finish, target_height=opts.height or None,
                           colour_lock=opts.colour_lock)
     job = pipeline.cut(job, seconds=opts.cut_seconds, hit=opts.hit, hold_ms=opts.hold_ms)

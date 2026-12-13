@@ -39,7 +39,12 @@ class ActionTemplate:
     motion: str
     timeline: tuple[tuple[float, float, str], ...]
     avoid: str
+    headroom: float = 0.0     # room kept above the head, as a share of the subject height (0 = as large as fits)
 
+
+# 举手、举兵器的动作头顶留的空：Q 版人物头大，刀一举过肩刀尖就出画（2026-12-13《三国守御录》的攻击三段
+# 都从上边出画，人物占画面高 73%、头顶只剩 70 来像素）。0.4 约是 Q 版一个头高。
+RAISED_HEADROOM = 0.4
 
 _REST = (0.0, CALM_SPAN_S, "hold exactly the supplied reference pose, nothing moves yet")
 
@@ -83,7 +88,8 @@ ACTIONS: dict[str, ActionTemplate] = {template.name: template for template in (
          (1.2, 1.7, "ONE sharp strike toward the facing direction"),
          (1.7, 3.2, "recoil and fully return to the neutral stance"),
          (3.2, 6.0, "hold the exact original neutral stance")),
-        "no repeated strikes, travel away from the root, detached energy waves, dust or weapon trails"),
+        "no repeated strikes, travel away from the root, detached energy waves, dust or weapon trails",
+        headroom=RAISED_HEADROOM),
     ActionTemplate(
         "cast", "oneshot", "actor", True, ACTION_PADDING,
         "ONE deliberate casting gesture with the existing hands or held item. The game renderer adds the "
@@ -93,7 +99,8 @@ ACTIONS: dict[str, ActionTemplate] = {template.name: template for template in (
          (1.2, 2.0, "sustain the clear casting pose"),
          (2.0, 3.5, "lower the hand and return to the neutral stance"),
          (3.5, 6.0, "hold the exact original neutral stance")),
-        "no floating runes, energy effects, glowing hands or new props"),
+        "no floating runes, energy effects, glowing hands or new props",
+        headroom=RAISED_HEADROOM),
     ActionTemplate(
         "guard", "oneshot", "actor", True, ACTION_PADDING,
         "Brace into a compact defensive stance with bent knees and forearms or existing equipment protecting "
@@ -119,7 +126,8 @@ ACTIONS: dict[str, ActionTemplate] = {template.name: template for template in (
         (_REST,
          (0.4, 1.8, "celebrate with one confident gesture, such as a raised fist"),
          (1.8, 6.0, "HOLD the victory pose with relaxed breathing and settling hair and cloth")),
-        "no jumping, spinning, new objects or equipment swung out of the work region"),
+        "no jumping, spinning, new objects or equipment swung out of the work region",
+        headroom=RAISED_HEADROOM),
     ActionTemplate(
         "defeat", "hold", "actor", False, ACTION_PADDING,
         "A gentle, stylised, non-graphic defeat: lose balance and slump into a compact exhausted kneel or "

@@ -58,6 +58,7 @@ DEFAULT_MAX_ANCHOR_ERROR = 2.0    # output px between the rest frame and the mas
 DEFAULT_MAX_SCALE_ERROR = 0.03    # amber-quay measured 2.2-4.8% body-scale pumping as visible
 DEFAULT_GROUND_MIN_RUN = 3        # px a row needs to count as the ground line (ignores specks)
 LOCK_MARGIN = 0.06                # locked frames are registered once with this much room (share of the canvas)
+EDGE_BAND = 6                      # px of the video border where touching pixels are counted for max_edge_share
 FX_EDGE_FADE = 0.085              # Dusk FX: 46 px boundary falloff on a 540 px canvas
 FX_FADE_IN_FRAMES = 2             # Dusk FX: transparent first frame, 50 ms appearance
 FX_DISSOLVE_TAIL = 0.2            # Dusk FX: final 20% alpha dissolve, at least 4 frames
@@ -549,6 +550,8 @@ class ApplyOptions:
     - ``rest_frames``：哪些原始帧是静止姿势（None = 第 0 帧，特效没有；空列表跳过静止检查）。
     - ``max_anchor_error``、``max_scale_error``：静止姿势和原画的对位点误差、高度误差上限。
     - ``allow_edge_touch``：碰到视频边、超出画布只记警告不报错。
+    - ``max_edge_share``：碰到视频边的帧里，贴着边（最外 ``EDGE_BAND`` 像素）的主体像素最多占这一帧主体的几成时
+      只记警告（刀尖冒出去一点点，切掉就算了）；0 是一律报错。
     - ``profile``：actor 或 fx；fx 的 ``edge_fade``、``fade_in_frames``、``dissolve_tail``、``display_scale``。
     - ``clip``：写进档案的动作名（默认是 job 的 action）；``character_profile``：要继承的角色档案；
       ``scale_tolerance``：和档案比 referenceScale 的相对容差。
@@ -566,6 +569,7 @@ class ApplyOptions:
     max_anchor_error: float = DEFAULT_MAX_ANCHOR_ERROR
     max_scale_error: float = DEFAULT_MAX_SCALE_ERROR
     allow_edge_touch: bool = False
+    max_edge_share: float = 0.0
     profile: str = "actor"
     edge_fade: float | None = None
     fade_in_frames: int = FX_FADE_IN_FRAMES
@@ -593,6 +597,7 @@ class ApplyOptions:
         if "x" in locks and "hip" in locks:
             raise ValueError("lock x and hip both pin x; pick one")
         object.__setattr__(self, "lock", tuple(sorted(set(locks), key=LOCKS.index)))
+        _fraction(self.max_edge_share, "max_edge_share")
         for name in ("lock_max", "ground_min_run"):
             value = getattr(self, name)
             if value is not None:
@@ -880,6 +885,7 @@ def register_frames(job: StrPath, frames: StrPath, output_dir: StrPath,
     samples: list[U8] = []
     records: list[dict[str, Any]] = []
     video_edge: list[int] = []
+    edge_share = 0.0
     overflow_frames: list[int] = []
     empty_frames: list[int] = []
     clipped_locks: list[int] = []
@@ -894,6 +900,7 @@ def register_frames(job: StrPath, frames: StrPath, output_dir: StrPath,
             if source_box is not None and (min(source_box[:2]) == 0 or source_box[2] == plan.fit.size[0]
                                            or source_box[3] == plan.fit.size[1]):
                 video_edge.append(index)
+                edge_share = max(edge_share, _edge_share(pixels[..., 3], EDGE_BAND))
             registered, ground_line, shift, clipped = _register_locked(pixels, plan, locks, targets,
                                                                         options.lock_max, lock_margin)
             native = None if ground_line is None else ground_line - padding[1]
@@ -924,7 +931,7 @@ def register_frames(job: StrPath, frames: StrPath, output_dir: StrPath,
                             "shift": list(shift), "nativeFootBottom": native})
             if index in contact:
                 samples.append(registered)
-        checks, failures = _apply_checks(plan.fx, options, video_edge, overflow_frames, needed, padding,
+        checks, failures = _apply_checks(plan.fx, options, video_edge, edge_share, overflow_frames, needed, padding,
                                          empty_frames, clipped_locks, plan.rest_frames, rest_measures, master_anchor,
                                          master_sil)
         if failures:
@@ -1038,21 +1045,33 @@ def _registration_document(options: ApplyOptions, plan: ApplyPlan, final: Path, 
     return document
 
 
-def _apply_checks(fx: bool, options: ApplyOptions, video_edge: list[int], overflow_frames: list[int],
-                  needed: list[float], padding: Sequence[int], empty_frames: list[int], clipped_locks: list[int],
-                  rest_frames: list[int], rest_measures: list[dict[str, Any]], master_anchor: Sequence[float],
-                  master_sil: Silhouette) -> tuple[list[dict[str, Any]], list[str]]:
+def _edge_share(alpha: U8, band: int) -> float:
+    """Share of the subject (alpha > 16) lying in the outer ``band`` px of the frame."""
+    solid = alpha > 16
+    total = int(solid.sum())
+    if not total:
+        return 0.0
+    inner = solid[band:-band, band:-band] if min(solid.shape) > 2 * band else solid[:0, :0]
+    return (total - int(inner.sum())) / total
+
+
+def _apply_checks(fx: bool, options: ApplyOptions, video_edge: list[int], edge_share: float,
+                  overflow_frames: list[int], needed: list[float], padding: Sequence[int], empty_frames: list[int],
+                  clipped_locks: list[int], rest_frames: list[int], rest_measures: list[dict[str, Any]],
+                  master_anchor: Sequence[float], master_sil: Silhouette) -> tuple[list[dict[str, Any]], list[str]]:
     """Registration QA checks and the failure messages (empty when everything passes)."""
     checks: list[dict[str, Any]] = []
     failures: list[str] = []
-    soft = fx or options.allow_edge_touch
+    tolerated = bool(video_edge) and options.max_edge_share > 0 and edge_share <= options.max_edge_share
+    soft = fx or options.allow_edge_touch or tolerated
     status = "warn" if soft else "fail"
     checks.append({"id": "video-edge-touch", "status": status if video_edge else "pass", "value": video_edge,
-                   "threshold": 0})
+                   "threshold": 0, "edgeShare": round(edge_share, 5), "maxEdgeShare": options.max_edge_share})
     if video_edge and not soft:
         failures.append(f"video-edge-touch: the subject touches the video frame border in frames "
-                        f"{_frame_list_text(video_edge)}; the generator cut it, so regenerate the take (padding cannot "
-                        "restore it)")
+                        f"{_frame_list_text(video_edge)} (at most {edge_share:.2%} of a frame's subject within "
+                        f"{EDGE_BAND} px of the border); the generator cut it, so regenerate the take (padding cannot "
+                        "restore it), or accept the cut with a max_edge_share of at least that")
     extra = [math.ceil(value) if value > 0.5 else 0 for value in needed]
     grown = [base + more for base, more in zip(padding, extra, strict=True)]
     checks.append({"id": "canvas-overflow", "status": status if overflow_frames else "pass",

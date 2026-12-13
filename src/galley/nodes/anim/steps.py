@@ -118,12 +118,16 @@ class GalleyAnimRegister:
             "anim": ANIM_IN,
             "lock_feet": (["auto", "on", "off"], {"default": "auto", "tooltip": (
                 "锁脚底。auto：走、跑锁，别的不锁；on / off：自己定。")}),
+        }, "optional": {
+            "edge_touch": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.2, "step": 0.005, "tooltip": (
+                "人物碰到视频边时能容忍多少。0：一碰就报错（视频要重拍）。0.01：碰边的那几帧里，"
+                "贴着边的部分不超过人物的 1% 就照常往下做，冒出去的那点（比如刀尖）被切掉。")}),
         }}
 
     @galley_errors
-    def run(self, anim: J.AnimJob, lock_feet: str = "auto") -> dict[str, Any]:
+    def run(self, anim: J.AnimJob, lock_feet: str = "auto", edge_touch: float = 0.0) -> dict[str, Any]:
         lock = None if lock_feet == "auto" else lock_feet == "on"
-        job = pipeline.register(anim, lock_feet=lock)
+        job = pipeline.register(anim, lock_feet=lock, edge_touch=edge_touch)
         return {"ui": {"images": previews([job.path(pipeline.REGISTER, "review-contact.png")])}, "result": (job,)}
 
 

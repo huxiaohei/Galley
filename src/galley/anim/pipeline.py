@@ -97,6 +97,33 @@ def missing_takes(job: J.AnimJob, n: int, key: str) -> int:
     return max(0, n - sum(1 for t in job.read().takes if t.prompt_key == key))
 
 
+def placement_dir(take: J.Take) -> str:
+    """这段视频生成（或载入）时用的那份视频输入（摆放、提示词、registration_job.json）的副本，相对任务目录。"""
+    return f"{Path(take.file).with_suffix('').as_posix()}.{PREPARE}"
+
+
+def _keep_placement(job: J.AnimJob, index: int) -> None:
+    """收下一段视频时把当时的 prepare/ 复制一份放在它旁边：之后换了头顶留空等摆放参数，这段视频仍按
+    它自己的摆放初检和对位，不会对错位置。"""
+    if not job.path(JOB_FILE).is_file():   # 先载入视频、后准备输入时没有可存的，之后按当前的对位
+        return
+    target = job.path(placement_dir(job.read().takes[index]))
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(job.path(PREPARE), target)
+
+
+def take_job_file(job: J.AnimJob, take: J.Take) -> Path:
+    """这段视频该用的 registration_job.json：有它自己的副本时用副本，早先收下的视频没有副本，用当前的。"""
+    own = job.path(placement_dir(take), "registration_job.json")
+    return own if own.is_file() else job.path(JOB_FILE)
+
+
+def use_takes(job: J.AnimJob) -> J.AnimJob:
+    """不生成、只用已有的几段视频往下做（recut、accept、final 这类不花钱的命令）。"""
+    return job.at("takes", J.fingerprint(job.token, [t.file for t in job.read().takes]))
+
+
 def generate(job: J.AnimJob, router: VideoRouter, *, n: int = 1, profile: str = "video",
              seconds: int = TAKE_SECONDS, resolution: str = "720p", tag: str) -> J.AnimJob:
     """按准备好的输入图和提示词生成视频，补齐到这个提示词有 n 段。要求先跑过「准备视频输入」。
@@ -120,9 +147,10 @@ def generate(job: J.AnimJob, router: VideoRouter, *, n: int = 1, profile: str = 
         with tempfile.TemporaryDirectory(prefix="galley_take_") as tmp:
             clip = Path(tmp) / f"take.{result.format or 'mp4'}"
             clip.write_bytes(result.data)
-            J.add_take(job, clip, J.Take(
+            index = J.add_take(job, clip, J.Take(
                 file="", source="generated", prompt_key=key, model=f"{target.provider}:{target.model}",
                 seconds=result.seconds or seconds, cost=result.cost or 0.0, last_frame_used=result.last_frame_used))
+        _keep_placement(job, index)
     files_now = [t.file for t in job.read().takes if t.prompt_key == key]
     return job.at("takes", J.fingerprint(job.token, key, files_now))
 
@@ -135,7 +163,7 @@ def load_clip(job: J.AnimJob, clip: Path) -> J.AnimJob:
     digest = files.sha256_file(clip)
     record = job.read()
     if not any(t.prompt_key == digest for t in record.takes):
-        J.add_take(job, clip, J.Take(file="", source="loaded", prompt_key=digest))
+        _keep_placement(job, J.add_take(job, clip, J.Take(file="", source="loaded", prompt_key=digest)))
     return job.at("takes", J.fingerprint(job.token, digest))
 
 
@@ -183,16 +211,21 @@ def prepare(job: J.AnimJob, *, pixel_art: bool = False) -> J.AnimJob:
     """把原画摆上视频画布、铺抠图底色，写 prepare/input.png、prompt.txt 和对位用的 registration_job.json。
     提示词取动作扩写（或自己写）的主体、朝向和动作；载入现成视频时可以没有提示词，只用来对位。"""
     from galley.anim import prepare as prep
+    from galley.anim.actions import template_for
 
     record = _need_action(job)
     prompt = record.prompt or {}
     assert record.action is not None
+    headroom = record.action.headroom
+    if headroom is None:
+        headroom = template_for(record.action.action, pixel_art=pixel_art).headroom
     params = {"action": record.action.action, "key": record.key, "pixel_art": pixel_art,
-              "subject": prompt.get("subject", ""), "facing": prompt.get("facing"), "extra": prompt.get("extra")}
+              "subject": prompt.get("subject", ""), "facing": prompt.get("facing"), "extra": prompt.get("extra"),
+              "headroom": headroom}
     out, key, done = J.cached(job, PREPARE, params)
     if done is None:
         summary = prep.prepare_input(job.path(J.MASTER), _clear(out), action=record.action.action, key=record.key,
-                                     pixel_art=pixel_art, subject=str(params["subject"]),
+                                     pixel_art=pixel_art, subject=str(params["subject"]), headroom=headroom,
                                      facing=prompt.get("facing"), extra=prompt.get("extra") or None)
         done = {"key_color": _key_hex(summary.get("keyColor")), "warnings": summary.get("warnings", 0)}
     return J.finish(job, PREPARE, key, done)
@@ -213,7 +246,7 @@ def gates(job: J.AnimJob) -> J.AnimJob:
     for index, take in enumerate(record.takes):
         if take.gates is not None:
             continue
-        report = G.judge_take(job.path(JOB_FILE), video=job.path(take.file), take=Path(take.file).stem,
+        report = G.judge_take(take_job_file(job, take), video=job.path(take.file), take=Path(take.file).stem,
                               takes=ledger)
         verdict = {k: report.get(k) for k in ("status", "reasons", "warnings", "failed", "warned", "score", "gates")}
         verdict["checks"] = report.get("checks", [])
@@ -251,18 +284,23 @@ def matte(job: J.AnimJob, *, protect: tuple[str, ...] = (), local_background: in
     return J.finish(job, MATTE, key, done)
 
 
-def register(job: J.AnimJob, *, lock_feet: bool | None = None) -> J.AnimJob:
-    """把抠好的帧对位到原画（同一个缩放、同一个锚点）；走、跑默认锁脚底。写 register/。"""
+def register(job: J.AnimJob, *, lock_feet: bool | None = None, edge_touch: float = 0.0) -> J.AnimJob:
+    """把抠好的帧对位到原画（同一个缩放、同一个锚点）；走、跑默认锁脚底。写 register/。
+    edge_touch > 0 时人物碰到视频边、但贴边的部分不超过这一帧人物的这么多成时照常往下做（冒出去的被切掉）。"""
     from galley.anim import register as reg
 
     record = _need_action(job)
     assert record.action is not None
     lock = lock_feet if lock_feet is not None else record.action.action in ("walk", "run")
     frames = Path(_step_result(job, MATTE)["frames"])
-    out, key, done = J.cached(job, REGISTER, {"lock": lock})
+    placement = take_job_file(job, job.accepted_take()[1])
+    params: dict[str, Any] = {"lock": lock, "placement": files.sha256_file(placement)}
+    if edge_touch:
+        params["edge_touch"] = edge_touch
+    out, key, done = J.cached(job, REGISTER, params)
     if done is None:
-        options = reg.ApplyOptions(lock=("feet",) if lock else ())
-        summary = reg.register_frames(job.path(JOB_FILE), frames, _clear(out), options)
+        options = reg.ApplyOptions(lock=("feet",) if lock else (), max_edge_share=edge_touch)
+        summary = reg.register_frames(placement, frames, _clear(out), options)
         done = {"frames": str(out / "frames"), "qa": summary.get("qa"), "warnings": summary.get("warnings", 0)}
     return J.finish(job, REGISTER, key, done)
 
@@ -487,10 +525,14 @@ def cast_check(jobs: list[J.AnimJob]) -> dict[str, Any]:
     out = _clear(jobs[0].dir.parent / CAST)
     out.mkdir(parents=True)
     registrations = [job.path(REGISTER, "registration.json") for _label, job in ready]
+    # 头顶留空不同的动作（攻击留、走路不留）摆上视频画布时缩放本来就不同；对位后都回到原画的像素，成品一样大，
+    # 所以这时不按缩放核对，只核对原画、对位点和脚底线。
+    rooms = {float(files.read_json(job.path(JOB_FILE)).get("headroom") or 0.0) for _label, job in ready}
+    tolerance = 1.0 if len(rooms) > 1 else reg.DEFAULT_SCALE_TOLERANCE
     profile = out / "profile.json"
-    written = reg.write_profile(registrations, character, profile)
+    written = reg.write_profile(registrations, character, profile, scale_tolerance=tolerance)
     try:
-        checked = reg.validate_profile(profile, registrations)
+        checked = reg.validate_profile(profile, registrations, scale_tolerance=tolerance)
     except reg.ProfileValidationError as e:
         checked = e.summary
     rest = [(label, frame) for label, job in ready if (frame := _rest_frame(job)) is not None]

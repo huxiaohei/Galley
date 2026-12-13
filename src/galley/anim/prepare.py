@@ -49,6 +49,8 @@ PROMPT_FILE = "prompt.txt"
 
 DEFAULT_CANVAS = (1280, 720)
 ROOT_Y_FRACTION = 620 / 720        # Dusk Crossing production root (640, 620) on 1280x720
+LOW_ROOT_Y_FRACTION = 670 / 720    # actions that keep headroom stand lower, so the subject shrinks less
+MAX_HEADROOM = 1.5
 SUBJECT_HEIGHT_FRACTION = 530 / 720  # Dusk Crossing subject height on the provider canvas
 DEFAULT_MARGIN = 20                # px of the provider canvas kept free on every side
 BLUR_ALLOWANCE = 2                 # px the resampled edge may spread past the subject box
@@ -112,12 +114,15 @@ def normalise_key(text: str) -> str:
 
 # --------------------------------------------------------------------------- geometry
 
-def default_root(canvas: Sequence[int], template: ActionTemplate, margin: float) -> tuple[float, float]:
-    """(W/2, 0.861 H): Dusk's (640, 620) on 1280x720, kept inside the margin; effects: the centre."""
+def default_root(canvas: Sequence[int], template: ActionTemplate, margin: float,
+                 headroom: float = 0.0) -> tuple[float, float]:
+    """(W/2, 0.861 H): Dusk's (640, 620) on 1280x720, kept inside the margin; effects: the centre.
+    With headroom the feet stand lower (0.931 H), so the room above the head costs less subject size."""
     width, height = canvas
     if template.role == "effect":
         return width / 2, height / 2
-    return width / 2, float(min(round_half_up(height * ROOT_Y_FRACTION), math.floor(height - margin) - BLUR_ALLOWANCE))
+    fraction = LOW_ROOT_Y_FRACTION if headroom > 0 else ROOT_Y_FRACTION
+    return width / 2, float(min(round_half_up(height * fraction), math.floor(height - margin) - BLUR_ALLOWANCE))
 
 
 def measure_anchor(alpha: U8, mode: str) -> tuple[float, float]:
@@ -130,15 +135,16 @@ def measure_anchor(alpha: U8, mode: str) -> tuple[float, float]:
 
 
 def fit_scale(subject_box: Sequence[float], anchor: Sequence[float], root: Sequence[float],
-              canvas: Sequence[int], margin: float, height_fraction: float) -> float:
-    """Largest scale that keeps the subject box inside the canvas margins, capped at the target height."""
+              canvas: Sequence[int], margin: float, height_fraction: float, headroom: float = 0.0) -> float:
+    """Largest scale that keeps the subject box inside the canvas margins, capped at the target height.
+    ``headroom`` keeps that share of the subject height free above the head as well."""
     x0, y0, x1, y1 = subject_box
     ax, ay = anchor
     rx, ry = root
     width, height = canvas
     limits = [height_fraction * height / (y1 - y0)]
     for extent, room in ((ax - x0, rx - margin), (x1 - ax, width - margin - rx),
-                         (ay - y0, ry - margin), (y1 - ay, height - margin - ry)):
+                         (ay - y0 + headroom * (y1 - y0), ry - margin), (y1 - ay, height - margin - ry)):
         if extent > 0:
             limits.append(room / extent)
     scale = min(limits)
@@ -482,7 +488,8 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
                   view_box: Sequence[int] | None = None, anchor: Sequence[float] | None = None,
                   anchor_mode: str = "stance", canvas: Sequence[int] = DEFAULT_CANVAS,
                   root: Sequence[float] | None = None, scale: float | None = None,
-                  subject_height: float = SUBJECT_HEIGHT_FRACTION, pixel_art: bool = False,
+                  subject_height: float = SUBJECT_HEIGHT_FRACTION, headroom: float = 0.0,
+                  pixel_art: bool = False,
                   margin: float = DEFAULT_MARGIN, key: str = "auto", master_key: str = "auto",
                   allow_key_conflict: bool = False, action_padding: Sequence[int] | None = None,
                   duration: float = TEMPLATE_DURATION_S, subject: str = "", facing: str | None = None,
@@ -496,6 +503,9 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
     - ``view_box``：多视图拼图里用哪一格（原画像素的半开框）；``anchor``：对位点（原画像素），不给时按
       ``anchor_mode`` 从透明度量（特效取画布中心）。
     - ``canvas``、``root``、``scale``（None 是自动：主体高约 ``subject_height`` 倍画布高，不出 ``margin``）。
+    - ``headroom``：头顶上方空出主体高的几成（默认 0 和上游一样；流程层按动作模板的 ``headroom`` 传，攻击、
+      施法、胜利 0.4）。大于 0 时
+      脚底放低一些、人缩小到头顶留得下这么多，动作上方的工作区域也至少留这么高。
     - ``key``：视频底色，auto 时挑原画里没有的；和原画撞色时报错，除非 ``allow_key_conflict``。
       ``master_key``：原画不透明时它的底色（auto 是自动认品红 / 绿 / 蓝）。
     - ``action_padding``：动作周围留的空间（原画像素 L,T,R,B，默认按动作）。
@@ -512,6 +522,9 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
         raise ValueError(f"duration must be {MIN_DURATION_S:g}-{MAX_DURATION_S:g} s; got {duration:g}")
     if not 0.05 <= subject_height <= 0.95:
         raise ValueError(f"subject_height must be 0.05-0.95; got {subject_height:g}")
+    room = float(headroom)
+    if not (math.isfinite(room) and 0 <= room <= MAX_HEADROOM):
+        raise ValueError(f"headroom must be 0-{MAX_HEADROOM:g}; got {room!r}")
     if not 0 <= margin < min(canvas_size) / 4:
         raise ValueError(f"margin must be 0 to a quarter of the canvas; got {margin:g}")
     if anchor_mode not in raster.ANCHOR_MODES:
@@ -538,14 +551,16 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
     if not (0 <= source_anchor[0] <= size[0] and 0 <= source_anchor[1] <= size[1]):
         raise ValueError(f"The anchor {list(source_anchor)} lies outside the {size[0]}x{size[1]} source canvas.")
 
-    fixed_root = check_point(root, "root") if root is not None else default_root(canvas_size, template, margin)
+    fixed_root = (check_point(root, "root") if root is not None
+                  else default_root(canvas_size, template, margin, room))
     if not (margin <= fixed_root[0] <= canvas_size[0] - margin and margin <= fixed_root[1] <= canvas_size[1] - margin):
         raise ValueError(f"The root ({fixed_root[0]:g}, {fixed_root[1]:g}) lies outside the "
                          f"{canvas_size[0]}x{canvas_size[1]} canvas margin.")
     used_scale: float
     if scale is None:
         fit_margin = margin + (1.0 if pixel_art else BLUR_ALLOWANCE)  # offset rounding / edge blur
-        used_scale = fit_scale(subject_box, source_anchor, fixed_root, canvas_size, fit_margin, subject_height)
+        used_scale = fit_scale(subject_box, source_anchor, fixed_root, canvas_size, fit_margin, subject_height,
+                               room)
         if pixel_art:
             used_scale = math.floor(used_scale + 1e-9)
             if used_scale < 1:
@@ -580,6 +595,9 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
     input_rgb = composite_on_key(placed, key_rgb(used_key))
 
     padding = padding_given if padding_given is not None else default_padding(template, size)
+    if padding_given is None and room > 0:   # the room above the head is part of the work region
+        above = math.ceil(room * (subject_box[3] - subject_box[1]) - subject_box[1])
+        padding = (padding[0], max(padding[1], above), padding[2], padding[3])
     region, clipped = work_region(offset, used_scale, size, padding, canvas_size, margin)
     if region[2] <= region[0] or region[3] <= region[1]:
         raise ValueError("The work region is empty; check the root, the scale and the margin.")
@@ -638,6 +656,7 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
         "keyChoice": key_choice,
         "workRegion": region,
         "workRegionClipped": clipped,
+        "headroom": room,
         "margin": margin,
         "padding": list(padding),
         "durationS": duration,

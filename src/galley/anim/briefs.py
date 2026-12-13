@@ -11,6 +11,8 @@
         brief: 双手举刀从右上方劈向左下方
         duration: 0.7                     # 可选：成品时长（秒），默认取动作类型的值
         hit: 0.4                          # 可选：打击点在第几成的位置（只对单次动作有意义）
+        headroom: 0.5                     # 可选：给视频的输入图里头顶上方空出人物身高的几成
+                                          #（默认 attack、cast、victory 0.4，其余 0）
 
 清单在提交之前就校验：id 不重复、动作类型认得、时长和打击点在范围内。
 """
@@ -37,6 +39,7 @@ DEFAULT_SECONDS = {"idle": 2.6, "walk": 0.8, "run": 0.5, "attack": 0.7, "cast": 
                    "hurt": 0.5, "victory": 1.2, "defeat": 1.2}
 FINISHES = ("hd", "pixel", "hibit")
 MIN_SECONDS, MAX_SECONDS = 0.2, 6.0
+MAX_HEADROOM = 1.5
 _ID = re.compile(r"^[\w\-.]+$")
 _COLOUR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -48,6 +51,7 @@ class AnimAction(BaseModel):
     brief: str = Field(min_length=1)
     duration: float | None = Field(default=None, ge=MIN_SECONDS, le=MAX_SECONDS)
     hit: float | None = Field(default=None, gt=0, lt=1)
+    headroom: float | None = Field(default=None, ge=0, le=MAX_HEADROOM)
 
     @field_validator("id")
     @classmethod

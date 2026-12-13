@@ -39,6 +39,24 @@ def _estimate(opts: RunOptions, *, generate: bool, expand: bool, qc: bool, max_c
     return common.check_cost(wf, max_cost) if wf else 0.0
 
 
+def _edge_touch(text: str | None) -> float | None:
+    """--allow-edge-touch 的值：1% 或 0.01 都行，0 表示一碰边就报错。"""
+    if text is None:
+        return None
+    raw = text.strip()
+    try:
+        value = float(raw[:-1]) / 100 if raw.endswith("%") else float(raw)
+    except ValueError:
+        raise InputError("anim_bad_edge_touch", f"--allow-edge-touch 写成 1% 或 0.01 这样；收到 {text!r}") from None
+    if not 0 <= value <= 0.2:
+        raise InputError("anim_bad_edge_touch", "--allow-edge-touch 只能在 0 到 20% 之间")
+    return value
+
+
+EDGE_TOUCH_HELP = ("人物碰到视频边时，贴边部分不超过人物的这么多就照常做（冒出去的刀尖之类被切掉），"
+                   "如 1%；0 表示一碰就报错")
+
+
 def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, Any] | None = None) -> None:
     record = job.read()
     chosen, _take = job.accepted_take()
@@ -82,6 +100,7 @@ def run(
     finish: str = typer.Option("", "--finish", help="后期：hd / pixel / hibit，默认用清单里的"),
     height: int = typer.Option(0, "--height", help="成品高度（像素），默认用清单里的"),
     qc: bool = typer.Option(True, "--qc/--no-qc", help="让看图模型对照原画看接触表（约 1 美分）"),
+    edge_touch: str | None = typer.Option(None, "--allow-edge-touch", help=EDGE_TOUCH_HELP),
     out: Path = typer.Option(DEFAULT_ROOT, "--out", help="动画任务放在哪，按 <角色>/<动作> 分目录"),
     dry_run: bool = typer.Option(False, "--dry-run", help="只估费用，不生成"),
     max_cost: float | None = typer.Option(None, "--max-cost", help="估算超过这个美元数就不做（退出码 9）"),
@@ -95,7 +114,7 @@ def run(
         opts = RunOptions(briefs=str(briefs.expanduser().resolve()), item=item, root=str(out.expanduser().resolve()),
                           style=str(style.expanduser().resolve()) if style else "",
                           clips=[str(c.expanduser().resolve()) for c in clip], n=n, finish=finish, height=height,
-                          qc=qc)
+                          qc=qc, edge_touch=_edge_touch(edge_touch) or 0.0)
         est = _estimate(opts, generate=not clip, expand=not clip, qc=qc, max_cost=max_cost)
         if dry_run:
             payload = {"ok": True, "dry_run": True, "estimate": est, "item": item, "n": n, "clips": opts.clips}
@@ -122,13 +141,15 @@ def recut(
     colour_lock: bool | None = typer.Option(None, "--colour-lock/--no-colour-lock", help="颜色锁定"),
     lock_feet: bool | None = typer.Option(None, "--lock-feet/--free-feet", help="对位时锁不锁脚底"),
     protect: list[str] = typer.Option([], "--protect", help="抠图时永远不抠的颜色，如 #c050c0（可重复，会替换原来的）"),
+    edge_touch: str | None = typer.Option(None, "--allow-edge-touch", help=EDGE_TOUCH_HELP),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """只改剪辑、后期、对位、抠图的参数重新做，不重新生成视频，不花钱。"""
     def body() -> None:
         folder, opts = runner.load_options(job_dir)
         changes = {"cut_seconds": seconds, "hit": hit, "hold_ms": hold, "finish": finish, "height": height,
-                   "colour_lock": colour_lock, "lock_feet": lock_feet, "protect": protect or None}
+                   "colour_lock": colour_lock, "lock_feet": lock_feet, "protect": protect or None,
+                   "edge_touch": _edge_touch(edge_touch)}
         opts = opts.model_copy(update={k: v for k, v in changes.items() if v is not None})
         job = runner.step_errors(lambda: runner.run_chain(opts, None, tag="anim/recut"))
         runner.save_options(folder, opts)
