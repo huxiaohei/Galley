@@ -120,16 +120,17 @@ galley anim final  <动作目录> --godot                                       
 
 常用选项：
 - `run`：`--clip <视频>`（用现成的视频，不生成）、`--n 2`（一次拍两段挑好的）、`--no-qc`（不看图）、`--finish pixel`、`--height 80`、`--out <文件夹>`（默认 `outputs/anim/`）、`--dry-run`（只估费用）、`--max-cost`。
-- `recut`：除了剪辑的参数，还可以换 `--finish`、`--height`、`--colour-lock/--no-colour-lock`、`--lock-feet/--free-feet`、`--protect <颜色>`（抠图时不抠的颜色）、`--allow-edge-touch 1%`（见下文）。
+- `recut`：除了剪辑的参数，还可以换 `--finish`、`--height`、`--colour-lock/--no-colour-lock`、`--lock-feet/--free-feet`、`--protect <颜色>`（抠图时不抠的颜色）、`--allow-edge-touch 1%`（见下文）、`--padding L,T,R,B`（成品画布四周留的边，原画像素；人物伸出画布时本来就会自动扩，一般不用写，`auto` 回到按动作定的）。
 - `retake`：`--note` 的意见和清单里的描述矛盾时以意见为准（扩写会按意见改写整个动作）；想彻底换个做法时用 `--brief "<新描述>"`，只对这个动作目录有效，清单不改，`--brief ""` 回到清单里的。
 
-`recut`、`accept`、`final` 只用已经拍好的视频，不会去要新的一段。
+`recut`、`accept`、`final` 只用已经拍好的视频，不会去要新的一段。每段视频都按拍它时的摆放对位：2026-12-13 加头顶留空之前拍的攻击、施法、胜利，会按当时"不留空"的摆放补一份再对位，所以更新前的片子也能接着 `accept`、`recut`。
 
 所有命令都支持 `--json`。
 
 **`run` 报"动画处理失败"时**：视频已经生成、钱已经花了，选项也存下了，不用重新 `run`：
 - `no gait period … the motion does not repeat`：走路、跑的步子太小，找不到循环。带修正语句重拍：`retake <动作目录> --fix steady-cycle --fix visible-motion --note "步子大一点，节奏均匀"`（2026-12-13 刀兵的走路就是这样救回来的）。
 - `video-edge-touch: the subject touches the video frame border in frames …`：人物（多半是举起来的兵器）冒出了视频画面。报错里写了贴边的部分最多占人物的几成；只是刀尖冒出去一点点时可以接受被切掉，`recut <动作目录> --allow-edge-touch 1%` 照常往下做，不用重拍（编辑器里是「对位」节点的 `edge_touch`）。冒出去的多了就要重拍，必要时把清单里的 `headroom` 写大。
+- 人物在视频画面里、但伸出了成品画布（比如刀平伸出去，超出动作周围留的边）：不再报错，自动把那几边扩到放得下，输出里会写"留边自动扩到 …"。只多留透明边，不缩人；同一个角色各动作的画布大小因此可能不一样，引擎里按锚点（脚底）对齐就行。
 - 抠图、对位一类的报错：先看 `matte/`、`register/` 下的报告；换底色要改清单里的 `key` 再 `run`，视频的输入图变了，要重新生成（花钱）。
 
 ## 批量：一个角色的几个动作一次做完

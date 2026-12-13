@@ -9,6 +9,7 @@ from typing import Any
 
 from galley.anim import job as J
 from galley.anim import pipeline
+from galley.core.errors import InputError
 from galley.nodes.anim.common import ANIM, ANIM_IN, ANIM_OUT, previews
 from galley.nodes.common import CATEGORY, galley_errors
 
@@ -122,12 +123,20 @@ class GalleyAnimRegister:
             "edge_touch": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.2, "step": 0.005, "tooltip": (
                 "人物碰到视频边时能容忍多少。0：一碰就报错（视频要重拍）。0.01：碰边的那几帧里，"
                 "贴着边的部分不超过人物的 1% 就照常往下做，冒出去的那点（比如刀尖）被切掉。")}),
+            "padding": ("STRING", {"default": "", "tooltip": (
+                "成品画布在原画四周留多少边：左,上,右,下（原画像素），比如 219,183,240,55。空着按动作定。"
+                "人物伸出画布时（刀平伸出去）本来就会自动扩，一般不用填。")}),
         }}
 
     @galley_errors
-    def run(self, anim: J.AnimJob, lock_feet: str = "auto", edge_touch: float = 0.0) -> dict[str, Any]:
+    def run(self, anim: J.AnimJob, lock_feet: str = "auto", edge_touch: float = 0.0,
+            padding: str = "") -> dict[str, Any]:
         lock = None if lock_feet == "auto" else lock_feet == "on"
-        job = pipeline.register(anim, lock_feet=lock, edge_touch=edge_touch)
+        values = [v.strip() for v in padding.replace("，", ",").split(",") if v.strip()]
+        if values and (len(values) != 4 or not all(v.isdigit() for v in values)):
+            raise InputError("anim_bad_padding", "padding 写成 左,上,右,下 四个不小于 0 的整数，或者空着")
+        sides = (int(values[0]), int(values[1]), int(values[2]), int(values[3])) if values else None
+        job = pipeline.register(anim, lock_feet=lock, edge_touch=edge_touch, padding=sides)
         return {"ui": {"images": previews([job.path(pipeline.REGISTER, "review-contact.png")])}, "result": (job,)}
 
 

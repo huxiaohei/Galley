@@ -42,6 +42,7 @@ class RunOptions(BaseModel):
     colour_lock: bool = True
     lock_feet: bool | None = None
     edge_touch: float = 0.0    # 碰到视频边时贴边部分最多占人物的几成还照常做（0 = 一碰就报错）
+    padding: list[int] | None = None   # 成品画布四周留的边（L,T,R,B 原画像素）；None 按动作定，放不下时自动扩
     protect: list[str] = []
     cut_seconds: float | None = None
     hit: float | None = None
@@ -112,7 +113,8 @@ def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[
                                 resolution=opts.resolution, tag=tag)
     job = pipeline.gates(job)
     job = pipeline.matte(job, protect=tuple(opts.protect))
-    job = pipeline.register(job, lock_feet=opts.lock_feet, edge_touch=opts.edge_touch)
+    padding = (opts.padding[0], opts.padding[1], opts.padding[2], opts.padding[3]) if opts.padding else None
+    job = pipeline.register(job, lock_feet=opts.lock_feet, edge_touch=opts.edge_touch, padding=padding)
     job = pipeline.finish(job, mode=opts.finish or briefs.finish, target_height=opts.height or None,
                           colour_lock=opts.colour_lock)
     job = pipeline.cut(job, seconds=opts.cut_seconds, hit=opts.hit, hold_ms=opts.hold_ms)

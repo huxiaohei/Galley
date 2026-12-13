@@ -53,6 +53,22 @@ def _edge_touch(text: str | None) -> float | None:
     return value
 
 
+def _padding(text: str | None) -> list[int] | None:
+    """--padding 的值：L,T,R,B 四个非负整数（原画像素）；auto 回到按动作定的。"""
+    if text is None:
+        return None
+    if text.strip().lower() == "auto":
+        return []
+    try:
+        values = [int(v) for v in text.replace("，", ",").split(",")]
+    except ValueError:
+        values = []
+    if len(values) != 4 or min(values) < 0:
+        raise InputError("anim_bad_padding",
+                         f"--padding 写成 L,T,R,B 四个不小于 0 的整数（原画像素），或 auto；收到 {text!r}")
+    return values
+
+
 EDGE_TOUCH_HELP = ("人物碰到视频边时，贴边部分不超过人物的这么多就照常做（冒出去的刀尖之类被切掉），"
                    "如 1%；0 表示一碰就报错")
 
@@ -66,12 +82,14 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
               "status": (t.gates or {}).get("status"), "failed": (t.gates or {}).get("failed") or [],
               "issues": (t.qc or {}).get("issues") or [], "cost": t.cost} for i, t in enumerate(record.takes)]
     cut = steps.get(pipeline.CUT, {})
+    grown = steps.get(pipeline.REGISTER, {}).get("grown_padding")
     out: dict[str, Any] = {
         "ok": True, "job": str(job.dir), "character": record.character,
         "action": record.action.id if record.action else None, "accepted": chosen + 1,
         "pinned": record.accepted is not None, "takes": takes, "cut": cut,
         "sheet": review.get("sheet"), "preview": review.get("preview"),
-        "cost": common.spent(tag) if tag else 0.0, "total_cost": record.cost, **(extra or {})}
+        "grown_padding": grown, "cost": common.spent(tag) if tag else 0.0, "total_cost": record.cost,
+        **(extra or {})}
     if as_json:
         common.emit_json(out)
         return
@@ -84,6 +102,8 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
         for issue in t["issues"]:
             typer.echo(f"    {issue.get('level')}：{issue.get('text')}（修正语句 {issue.get('clause') or '无'}）")
     typer.echo(f"剪辑：{cut.get('frames')} 帧" + (f"，{cut.get('duration_ms')} 毫秒" if cut.get("duration_ms") else ""))
+    if grown:
+        typer.echo(f"人物伸出了对位画布，四周的留边自动扩到 {grown}（左、上、右、下，原画像素；只多留透明边，不缩人）")
     typer.echo(f"接触表：{out['sheet']}\n预览：{out['preview']}")
     for key, value in (extra or {}).items():
         typer.echo(f"{key}：{value}")
@@ -142,6 +162,9 @@ def recut(
     lock_feet: bool | None = typer.Option(None, "--lock-feet/--free-feet", help="对位时锁不锁脚底"),
     protect: list[str] = typer.Option([], "--protect", help="抠图时永远不抠的颜色，如 #c050c0（可重复，会替换原来的）"),
     edge_touch: str | None = typer.Option(None, "--allow-edge-touch", help=EDGE_TOUCH_HELP),
+    padding: str | None = typer.Option(None, "--padding", help=(
+        "成品画布在原画四周留的边 L,T,R,B（原画像素），如 219,183,240,55；auto 按动作定。"
+        "人物伸出画布时本来就会自动扩，一般不用写")),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """只改剪辑、后期、对位、抠图的参数重新做，不重新生成视频，不花钱。"""
@@ -151,6 +174,9 @@ def recut(
                    "colour_lock": colour_lock, "lock_feet": lock_feet, "protect": protect or None,
                    "edge_touch": _edge_touch(edge_touch)}
         opts = opts.model_copy(update={k: v for k, v in changes.items() if v is not None})
+        chosen = _padding(padding)
+        if chosen is not None:
+            opts = opts.model_copy(update={"padding": chosen or None})
         job = runner.step_errors(lambda: runner.run_chain(opts, None, tag="anim/recut"))
         runner.save_options(folder, opts)
         _report(job, tag=None, as_json=as_json)

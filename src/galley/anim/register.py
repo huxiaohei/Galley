@@ -69,7 +69,12 @@ MATTE_MODES = ("soft", "dominance", "binary")
 
 
 class RegistrationQAError(ValueError):
-    """对位质检没过；什么也没写。"""
+    """对位质检没过；什么也没写。``grown_padding`` 不为 None 时，没过的只有 canvas-overflow，
+    把 action_padding 换成它（每边按需要扩大，L,T,R,B 原画像素）就放得下。"""
+
+    def __init__(self, message: str, grown_padding: tuple[int, int, int, int] | None = None) -> None:
+        super().__init__(message)
+        self.grown_padding = grown_padding
 
 
 class ProfileValidationError(ValueError):
@@ -935,7 +940,12 @@ def register_frames(job: StrPath, frames: StrPath, output_dir: StrPath,
                                          empty_frames, clipped_locks, plan.rest_frames, rest_measures, master_anchor,
                                          master_sil)
         if failures:
-            raise RegistrationQAError("registration QA failed, nothing was written: " + "; ".join(failures))
+            failing = {check["id"] for check in checks if check["status"] == "fail"}
+            grown = None
+            if failing == {"canvas-overflow"}:
+                extra = [math.ceil(value) if value > 0.5 else 0 for value in needed]
+                grown = (padding[0] + extra[0], padding[1] + extra[1], padding[2] + extra[2], padding[3] + extra[3])
+            raise RegistrationQAError("registration QA failed, nothing was written: " + "; ".join(failures), grown)
         raster.save_png(np.asarray(_contact_sheet(samples, padding, plan.job.source_size, plan.out_anchor)),
                         stage / "review-contact.png")
         document = _registration_document(options, plan, final, records, checks, master_sil, master_hip,

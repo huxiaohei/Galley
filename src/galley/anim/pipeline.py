@@ -27,10 +27,12 @@ PREPARE, GATES, MATTE, REGISTER, FINISH, CUT, REVIEW, PACKAGE = (
     "prepare", "gates", "matte", "register", "finish", "cut", "review", "package")
 INPUT = f"{PREPARE}/input.png"
 PROMPT = f"{PREPARE}/prompt.txt"
-JOB_FILE = f"{PREPARE}/registration_job.json"
+JOB_NAME = "registration_job.json"
+JOB_FILE = f"{PREPARE}/{JOB_NAME}"
 OUTPUT_FPS = 12           # 单次动作调好节奏后的帧率
 LOOP_KINDS = {"idle": ("idle", "run"), "walk": ("gait", "walk"), "run": ("gait", "run")}
 FINISH_MODES = ("hd", "pixel", "hibit")
+GROW_TRIES = 3            # 对位时画布不够大，最多自动扩几次（锁脚底会让每次需要的边略有不同）
 
 
 class VideoRouter(Protocol):
@@ -114,9 +116,33 @@ def _keep_placement(job: J.AnimJob, index: int) -> None:
 
 
 def take_job_file(job: J.AnimJob, take: J.Take) -> Path:
-    """这段视频该用的 registration_job.json：有它自己的副本时用副本，早先收下的视频没有副本，用当前的。"""
-    own = job.path(placement_dir(take), "registration_job.json")
-    return own if own.is_file() else job.path(JOB_FILE)
+    """这段视频该用的 registration_job.json：有它自己的副本时用副本。
+
+    早先（2026-12-13 加头顶留空之前）收下的视频没有副本，拍它们时一律不留空。当前的摆放也不留空时
+    两者一样，用当前的；当前的留了空，就按老办法（headroom 0，其余照当前的）补一份副本再用，
+    否则旧片子会按新摆放的逆变换对错位置（实测差 78 像素、大小差 15%）。"""
+    own = job.path(placement_dir(take), JOB_NAME)
+    if own.is_file():
+        return own
+    current = job.path(JOB_FILE)
+    if not current.is_file() or not float(files.read_json(current).get("headroom") or 0.0):
+        return current
+    _legacy_placement(job, job.path(placement_dir(take)))
+    return own
+
+
+def _legacy_placement(job: J.AnimJob, target: Path) -> None:
+    """按加头顶留空之前的摆放（headroom 0）重做一份视频输入，放在 target。底色、像素画沿用当前的。"""
+    from galley.anim import prepare as prep
+
+    record = _need_action(job)
+    assert record.action is not None
+    current = files.read_json(job.path(JOB_FILE))
+    prompt = record.prompt or {}
+    prep.prepare_input(job.path(J.MASTER), _clear(target), action=record.action.action,
+                       key=str(current.get("keyColor") or record.key), pixel_art=bool(current.get("pixelArt")),
+                       headroom=0.0, subject=str(prompt.get("subject", "")), facing=prompt.get("facing"),
+                       extra=prompt.get("extra") or None)
 
 
 def use_takes(job: J.AnimJob) -> J.AnimJob:
@@ -284,9 +310,12 @@ def matte(job: J.AnimJob, *, protect: tuple[str, ...] = (), local_background: in
     return J.finish(job, MATTE, key, done)
 
 
-def register(job: J.AnimJob, *, lock_feet: bool | None = None, edge_touch: float = 0.0) -> J.AnimJob:
+def register(job: J.AnimJob, *, lock_feet: bool | None = None, edge_touch: float = 0.0,
+             padding: tuple[int, int, int, int] | None = None) -> J.AnimJob:
     """把抠好的帧对位到原画（同一个缩放、同一个锚点）；走、跑默认锁脚底。写 register/。
-    edge_touch > 0 时人物碰到视频边、但贴边的部分不超过这一帧人物的这么多成时照常往下做（冒出去的被切掉）。"""
+    edge_touch > 0 时人物碰到视频边、但贴边的部分不超过这一帧人物的这么多成时照常往下做（冒出去的被切掉）。
+    padding 是成品画布在原画四周留的边（L,T,R,B 原画像素），None 用准备输入时按动作定的。人物伸出画布时
+    （比如刀平伸出去）自动把那几边扩到放得下，扩了多少记在结果的 grown_padding 里：只多留透明边，不缩人。"""
     from galley.anim import register as reg
 
     record = _need_action(job)
@@ -294,14 +323,30 @@ def register(job: J.AnimJob, *, lock_feet: bool | None = None, edge_touch: float
     lock = lock_feet if lock_feet is not None else record.action.action in ("walk", "run")
     frames = Path(_step_result(job, MATTE)["frames"])
     placement = take_job_file(job, job.accepted_take()[1])
-    params: dict[str, Any] = {"lock": lock, "placement": files.sha256_file(placement)}
+    params: dict[str, Any] = {"lock": lock, "placement": files.sha256_file(placement), "grow": True}
     if edge_touch:
         params["edge_touch"] = edge_touch
+    if padding is not None:
+        params["padding"] = list(padding)
     out, key, done = J.cached(job, REGISTER, params)
     if done is None:
-        options = reg.ApplyOptions(lock=("feet",) if lock else (), max_edge_share=edge_touch)
-        summary = reg.register_frames(placement, frames, _clear(out), options)
-        done = {"frames": str(out / "frames"), "qa": summary.get("qa"), "warnings": summary.get("warnings", 0)}
+        used = padding   # None：对位按 job 里的（特效另有默认）
+        grown = False
+        for _ in range(GROW_TRIES):
+            options = reg.ApplyOptions(lock=("feet",) if lock else (), max_edge_share=edge_touch,
+                                       action_padding=used)
+            try:
+                summary = reg.register_frames(placement, frames, _clear(out), options)
+                break
+            except reg.RegistrationQAError as e:
+                if e.grown_padding is None:
+                    raise
+                used, grown = e.grown_padding, True
+        else:
+            raise InputError("anim_step_failed", f"动画处理失败：扩了 {GROW_TRIES} 次画布还是放不下（最后是 {used}）")
+        final = [int(v) for v in files.read_json(out / "registration.json").get("padding") or []]
+        done = {"frames": str(out / "frames"), "qa": summary.get("qa"), "warnings": summary.get("warnings", 0),
+                "padding": final, "grown_padding": final if grown else None}
     return J.finish(job, REGISTER, key, done)
 
 

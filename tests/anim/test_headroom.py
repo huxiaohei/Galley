@@ -141,3 +141,72 @@ def test_no_pay_commands_use_the_takes_they_have(tmp_path: Path, monkeypatch: py
     opts = runner.RunOptions(briefs="x.yaml", item="attack", root=str(tmp_path))
     runner.run_chain(opts, None, tag="t")
     assert calls[0] == "use" and "generate" not in calls and "register" in calls
+
+
+# ---------------------------------------------------------------- 第二轮反馈：右边留边不够、旧片子按老摆放对位
+def _reach_right(job_path: Path, reach: int) -> list[Any]:
+    """原样摆好的一帧，再从人物腰部往右画一根刀（reach 像素长，还在视频画面里）。"""
+    frame = placed(job_path).copy()
+    rows, cols = np.where(frame[..., 3] > 16)
+    y = int(rows.mean())
+    frame[y:y + 3, cols.max():min(frame.shape[1] - 8, cols.max() + reach)] = (90, 90, 90, 255)
+    return [placed(job_path), frame]
+
+
+def test_overflow_error_says_how_far_to_grow(tmp_path: Path) -> None:
+    job_path, job = prepare(tmp_path, "reach", action="attack", canvas=(320, 180), key="magenta")
+    frames = write_frames(tmp_path / "reach-frames", _reach_right(job_path, 200))
+    with pytest.raises(RC.RegistrationQAError, match="canvas-overflow") as failed:
+        register(tmp_path, job_path, frames, "tight")
+    grown = failed.value.grown_padding
+    assert grown is not None and grown[2] > job["padding"][2] and tuple(grown[:2]) == tuple(job["padding"][:2])
+    document, _ = register(tmp_path, job_path, frames, "grown", action_padding=grown)
+    assert document["padding"] == list(grown)
+    # 别的检查也没过时不给扩法：扩边救不了
+    edge = write_frames(tmp_path / "edge-frames", _edge_frames(job_path, 40))
+    with pytest.raises(RC.RegistrationQAError) as other:
+        register(tmp_path, job_path, edge, "edge")
+    assert other.value.grown_padding is None
+
+
+def test_register_grows_the_canvas_by_itself(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    job = P.prepare(_job(tmp_path))
+    clip = tmp_path / "a.mp4"
+    clip.write_bytes(b"one")
+    P.load_clip(job, clip)
+    job = J.finish(job, P.MATTE, "k", {"frames": str(tmp_path)})
+    tried: list[Any] = []
+
+    def fake(placement: Path, frames: Path, out: Path, options: RC.ApplyOptions) -> dict[str, Any]:
+        tried.append(options.action_padding)
+        if options.action_padding is None:
+            raise RC.RegistrationQAError("canvas-overflow", (10, 20, 45, 5))
+        out.mkdir(parents=True)
+        (out / "registration.json").write_text(json.dumps({"padding": list(options.action_padding)}))
+        return {"qa": {}, "warnings": 0}
+
+    monkeypatch.setattr(RC, "register_frames", fake)
+    done = P.register(job).read().steps[P.REGISTER].result
+    assert tried == [None, (10, 20, 45, 5)] and done["grown_padding"] == [10, 20, 45, 5]
+
+
+def test_old_takes_get_their_old_placement_back(tmp_path: Path) -> None:
+    job = P.prepare(_job(tmp_path))          # 攻击：现在头顶留空
+    clip = tmp_path / "old.mp4"
+    clip.write_bytes(b"old")
+    J.add_take(job, clip, J.Take(file="", source="generated", prompt_key="old"))   # 更新前收下的，没有副本
+    take = job.read().takes[0]
+    used = P.take_job_file(job, take)
+    old = json.loads(used.read_text(encoding="utf-8"))
+    now = json.loads(job.path(P.JOB_FILE).read_text(encoding="utf-8"))
+    assert used != job.path(P.JOB_FILE) and old["headroom"] == 0.0 and now["headroom"] == RAISED_HEADROOM
+    assert old["referenceScale"] > now["referenceScale"] and old["keyColor"] == now["keyColor"]
+    assert P.take_job_file(job, take) == used                                   # 补过一次就留着
+
+
+def test_old_takes_without_headroom_use_the_current_placement(tmp_path: Path) -> None:
+    job = P.prepare(_job(tmp_path, "walk"))
+    clip = tmp_path / "old.mp4"
+    clip.write_bytes(b"old")
+    J.add_take(job, clip, J.Take(file="", source="generated", prompt_key="old"))
+    assert P.take_job_file(job, job.read().takes[0]) == job.path(P.JOB_FILE)
