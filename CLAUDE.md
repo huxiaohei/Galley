@@ -248,6 +248,14 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 - **提示词长度上限**（2026-12-13 第四份反馈：kling-video-o1 两次被中转站拒收，"prompt: size must be between 0 and 2500"，提示词 2941、2703 个字符，清单里的描述缩到一句也不够）。超出的主要是扩写写的人物长描述（关羽那段 861 个字符）和模板里的固定要求。`providers/video/unified.py` 的 `PROMPT_LIMITS`（`kling-*` 2500）或模型组 params 的 `max_prompt`（0 = 不限）定上限；`pipeline.generate` 每次都用 `prepare.shorten_prompt` 备一份压缩版（人物描述换成 `subject_head` 的短名——模型手里有首帧图，长相不靠文字；去掉和 Avoid 重复的 Body only 一行；不调模型）放进 `VideoRequest.short_prompt`，`fit_prompt` 在原版超了时改发它，还超就报 `prompt_too_long`（这时还没发请求）。关羽那段 2879 → 2076。`Take.prompt_shortened` 记下发的是哪版；`take_key` 仍按原版算。没有用 kling 真实拍过。
 - **关掉声音**：`UnifiedVideoProvider.body` 一律带 `generate_audio: false`（seedance、happywan 默认出声音、多花钱）；minimax-h3-max 不认这个字段，模型组的 params 里写 `generate_audio: null` 去掉。
 - **关键帧**（同一份请求）：`AnimAction.keyframe`（读清单时按清单所在的文件夹换成绝对路径；循环动作不许写）。`pipeline.prepare` 把它交给 `prepare_input(keyframe=…)`：`place_keyframe` 用原画的缩放和偏移摆上画布（画布要和原画一样大，比例一样时先缩放；不透明的按原画的办法抠一次），写 `prepare/keyframe.png`，`registration_job.json` 记 `keyframe`；时间轴换成 `actions.with_keyframe`（动到最后一帧的姿势后停住）；工作区域并上关键帧里人物的外框。`generate` 拿它当尾帧（停在新姿势的动作也发），`take_key` 多带关键帧的哈希（没有关键帧时指纹不变，旧片子照常认）。**单次动作的回收靠倒放**：`video.bounce` 把原片接上自己的倒放（`Take.bounced`，原片在 `take_NN.raw.mp4`），初检、抠图、对位都对着这段"原片 + 倒放"做、结尾回到原画姿势，不用改；`cut` 看到 `bounced` 就把打击点钉在正中（`count // 2`，没写 `hit` 时放在 `KEYFRAME_HIT` 0.4）。没做：另拍一段"关键帧 → 站姿"当回收；`--clip` 载入的片子不倒放。没有真实拍过。
+- **分段拍**（2026-12-13 第六份请求：关羽出手要转刀、跨步，只给首尾两帧时 seedance 转不到位、kling 来回抡好几次，想把"蓄力到顶"也画出来）。清单的 `keyframes`（`briefs.KeyPose`：`image`、`brief`、`share`、`hit`；和 `keyframe` 二选一，`hit` 只许标在最后一张，`share` 不许超过 1）。
+  - **所有段共用原画的一套摆放**：`prepare_input(keyframes=…)` 按原画的缩放和偏移摆每一张（`keyframe_01.png`……），每段一份提示词（`segment_01.txt`……，`actions.segment_template`：动作说明换成"整个动作的第几段，只做这一步"，时间轴动到 `SEGMENT_ARRIVE_S` 再停一小会儿，每段 `SEGMENT_DURATION_S` 4 秒），`registration_job.json` 的 `segments` 记每段的首帧、尾帧、提示词。所以接起来以后只抠一次图、按原画对一次位，接缝处的位置和大小天然一致，不用每段各对各的。
+  - **扩写**：`pipeline.expand` 看到 `keyframes` 走 `_expand_segments`：整个动作扩写一次（取主体、朝向），每段再按 `segment_text` 扩写一次动作，记进 `prompt.segments`（各自的 `key`、`fixes`、`feedback`、`extra`）。整个动作的修正语句和意见加给每一段；`segment_fixes`、`segment_feedback` 只加给某一段，没给的段沿用上次记下的。
+  - **生成**：`generate` 看到 `segments` 走 `_generate_segments`。每段的片子是 `J.Part`，存在 `parts/seg<段>_<次>.mp4`，钱记在 Part 上；每段按自己的指纹（带段号）补齐到 n 段，`reroll` 里的段不管有没有都再拍 n 段（`retake --segment`）。然后选组合交给 `_join_take`：这次新拍的段用新的（几段都新拍时按序号配对），没新拍的段用当前接受（或分最高）那段视频里用的，指纹不对了才用最新的。`video.join` 一次 ffmpeg 接好（后一段去掉第一帧，各段换成第一段的大小和帧率），单次动作再接整段的倒放，收成一个 `source="joined"` 的 Take（`parts`、`marks`：每张关键帧落在整段的第几成），之后初检、抠图、对位、剪辑和普通的一段视频一样。各段已经花钱收下了、接失败时报 `anim_join_failed`，下次运行再接。
+  - **剪辑**：打击点仍按倒放钉在正中；写了 `share` 时 `share_keys` 把中间几张关键帧钉在"打击点位置 × 前几段 share 之和"（retime 的 `key1=SRC@F`），钉住的帧不跳。
+  - **看图质检**：`segment_qc_brief` 告诉模型每段在接触表的第几格、只该做什么、接缝在哪两格之间、后半是倒放；`issue_segments` 按问题里写的"第 N 帧 / 格"标上是第几段（`segment_of`，倒放的一半按镜像算），命令行输出里提示 `retake --segment`。
+  - **秒数**：`RunOptions.segment_seconds`（`run --segment-seconds`）。中转站各模型最短时长不一样，配置的模型组 params 写 `min_seconds`，`UnifiedVideoProvider.body` 按它抬（提示词里的时间轴仍按要的秒数写）。估价按段算（`cli/commands/anim.py` 的 `_estimate`、`_segment_plan`）；编辑器「图生视频」节点的估价没改，还是按一段算。
+  - 没做：最后一张"收刀"关键帧不倒放、自己拍回收；没有真实拍过。
 - **单次动作的取帧**（2026-12-13 第五份反馈：关羽第 5 段 Seedance 加关键帧，0.67 秒的剪法起手一步从站姿跳到刀过头顶，劈下去那几帧是模型画的拖影，倒放又让它出现两次）。都在 `anim/pick.py`，由 `retime.auto_oneshot` / `_retime_auto` 的 `skip`、`fill_jumps` 接进去，`pipeline.cut` 决定跳哪些：
   - **拖影帧整帧跳过，不修**：`smear_frames` 量两样——和最大那块断开的第二块占它超过 `SMEAR_PIECE`（甩出去的刀片），或面积比前后各 `SMEAR_WINDOW` 帧的中位数大出 `SMEAR_GROWTH`（大刀光）。阈值是拿那段片子量的：第 61 帧断开的一块 0.29，第 62、63 帧面积 1.17、1.47 倍，其余帧和管亥的四个动作都在 1.05 以下、没有断开的块。半透明像素的比例也量过，拖影帧只多两成，分不开，没用。`auto_oneshot` 把 `skip` 里的帧从 `kept` 里拿掉，首尾两帧和 keys（打击点）不跳。
   - 跳哪些 = 本地量的 ∪ 看图质检报过 `no-extras` 的（`Take.smears`）∪ `--skip`；倒放的片子再并上镜像（`pick.mirrored`，`count - 1 - i`）。质检说的"第 N 帧"是接触表的第 N 格，`pipeline.review` 用 `qc_smears` 按这次的 `sourceIndices` 换成源帧号，**累计**进 `Take.smears`、不清：要是每次按最新的质检算，跳过以后质检不再报，下一次又会选回来。质检在剪辑之后，所以它报的帧要到下一次剪辑才生效。
@@ -329,6 +337,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | 换图生视频的模型 | 配置：写进那一家的 `video_models`、`profiles.video` 和 `pricing`；各模型的时长、分辨率、提示词上限（`max_prompt`）写在 `params`，内置的上限在 `providers/video/unified.py` 的 `PROMPT_LIMITS`。只给某个动作换：清单的 `model` 或 `--model` |
 | 调整拖影帧、补帧的判断 | `anim/pick.py` 的 `SMEAR_GROWTH`、`SMEAR_PIECE`、`JUMP_CHANGE`、`JUMP_GAIN`；质检里哪些修正语句算拖影在 `pipeline.SMEAR_CLAUSES` |
 | 改关键帧的时间轴（什么时候到位、停多久） | `anim/actions.py` 的 `with_keyframe`、`KEYFRAME_MOVE_S`；倒放在 `anim/video.py` 的 `bounce` |
+| 改分段拍每段的时间轴、默认秒数、怎么接 | `anim/actions.py` 的 `segment_template`、`SEGMENT_ARRIVE_S`；`anim/prepare.py` 的 `SEGMENT_DURATION_S`（`pipeline.SEGMENT_SECONDS` 一起改）；接片子在 `anim/video.py` 的 `join`，选哪几段接在 `pipeline._generate_segments` |
 | 视频接口不是中转站统一接口那种 | 在 `providers/video/` 新写一个，`registry.get_video_provider` 加分支 |
 | 让中转站的另一个音效模型可用 | 配置：加进那一家的 `sound_models`，再写进 `profiles.sound` 和 `pricing` |
 | 换出音效的厂商（接口不是 ElevenLabs 那种） | 新写一个 `SoundProvider`，在 `registry.get_sound_provider` 加分支，类型名加进 `config.SOUND_PROVIDER_TYPES` |
@@ -482,6 +491,8 @@ generate ──▶ qc ──▶ route ──┐ 还有没处理完的项：回�
 | 报 `video-edge-touch`，"刀尖冒出去一点，切掉算了" | 看报错里贴边的比例，很小时 `galley anim recut <动作目录> --allow-edge-touch 1% --json`（不花钱）；多了就重拍，必要时清单里把 `headroom` 写大。伸出成品画布（`canvas-overflow`）不用管，会自动扩 |
 | "重拍，改成腰间横扫" | `galley anim retake <动作目录> --note "…"`；想整个换掉动作描述用 `--brief "…"`（要花钱，先说） |
 | "方向、握法改不过来，换个模型 / 用关键帧" | 换模型：`galley anim retake <动作目录> --model video_kling`（要花钱，先说）；关键帧：请美术用改图从原画改出"打到位"那一张（同样大小、透明底），清单里加 `keyframe:`（**先给用户确认**），再 `galley anim run <清单> --item <id>` |
+| "首尾差太远，中间加一张蓄力的关键帧分段拍" | 请美术从原画改出中间那张（同样大小、透明底），清单里把 `keyframe:` 换成 `keyframes:`（每张写 `image`、`brief`，**先给用户确认**），`galley anim run <清单> --item <id> --dry-run` 按段报费用，再去掉 `--dry-run` 跑（要花钱，先说） |
+| "第一段拍坏了，只重拍第一段" | `galley anim retake <动作目录> --segment 1 [--note "…"] --json`（只花一段的钱，先说） |
 | "用第二段 / 就这个，导出给 Godot" | `galley anim accept <动作目录> --take 2 --json`；`galley anim final <动作目录> --godot --json`（不花钱） |
 | "把这个角色的待机、走、攻击、倒地一起做了" | 写一份 `kind: anim` 的批量清单（见 `examples/batch/anim_smoke.yaml`，**一定设 `budget`，先给用户确认**），`galley batch start <清单> --json`；停在等待接受时把总览图和每段的得分给用户，`galley batch select <目录> --item idle=1 …` |
 | "这张序列图换成按脚底对齐 / 帧率改 8" | `galley slice <图> --anchor bottom --fps 8 --json`（不花钱） |

@@ -5,6 +5,7 @@
       master.png           原画（定稿图的副本）
       input.png prompt.txt 准备好的视频输入
       takes/take_01.mp4 …  每段视频；重拍是往这里加，不另开目录
+      parts/seg1_01.mp4 …  分段拍时每一段单独生成的片子；接好（再接上倒放）的那段才进 takes/
       matte/ register/ finish/ cut/ review/ package/   各步骤的输出，一步一个子目录
 
 每一步把"参数 + 上游那一步的结果"算成指纹记在 anim.json 的 steps 里，指纹没变、输出还在就不重算，
@@ -32,6 +33,7 @@ from galley.core.records import read_record, record_path
 RECORD = "anim.json"
 MASTER = "master.png"
 TAKES = "takes"
+PARTS = "parts"
 MASTER_DIR = "_master"
 VERSION = 1
 
@@ -54,6 +56,22 @@ class Take(BaseModel):
     score: float | None = None
     qc: dict[str, Any] | None = None       # 看图质检
     smears: list[int] = Field(default_factory=list)   # 看图质检报过 no-extras 的源帧（剪辑时跳过，累计不清）
+    parts: list[str] = Field(default_factory=list)    # 分段拍接成的：用了哪几段片子（parts/ 下，按段的顺序）
+    marks: list[float] = Field(default_factory=list)  # 分段拍接成的：每张关键帧落在整段视频的第几成（按帧数算）
+
+
+class Part(BaseModel):
+    """分段拍时单独生成的一段片子（从上一张关键帧动到这一张）。钱记在这里，接成的 Take 不再记。"""
+
+    model_config = ConfigDict(extra="allow")
+    segment: int                      # 第几段，从 0 数
+    file: str                         # 相对任务目录，如 parts/seg1_01.mp4
+    prompt_key: str = ""
+    model: str = ""
+    seconds: float = 0.0
+    cost: float = 0.0
+    last_frame_used: bool | None = None
+    prompt_shortened: bool = False
 
 
 class Step(BaseModel):
@@ -74,6 +92,7 @@ class AnimRecord(BaseModel):
     action: AnimAction | None = None
     prompt: dict[str, Any] | None = None   # 动作扩写的结果：subject、facing、motion、extra、text
     takes: list[Take] = Field(default_factory=list)
+    parts: list[Part] = Field(default_factory=list)   # 分段拍的每段片子
     accepted: int | None = None       # 接受的是第几段（从 0 数）
     steps: dict[str, Step] = Field(default_factory=dict)
     cost: float = 0.0
@@ -168,7 +187,7 @@ def for_action(job: AnimJob, action: AnimAction) -> AnimJob:
     target = job.dir.parent / action.id
     folder = job.dir if job.dir.name == action.id else target
     adopted = _adopt(folder, job.path(MASTER), base.model_copy(update={
-        "action": None, "prompt": None, "takes": [], "accepted": None, "steps": {}, "cost": 0.0}))
+        "action": None, "prompt": None, "takes": [], "parts": [], "accepted": None, "steps": {}, "cost": 0.0}))
 
     def change(record: AnimRecord) -> None:
         if record.action != action:
@@ -244,3 +263,18 @@ def add_take(job: AnimJob, video: Path, take: Take) -> int:
         record.cost = round(record.cost + take.cost, 6)
     record = job.update(change)
     return len(record.takes) - 1
+
+
+def add_part(job: AnimJob, video: Path, part: Part) -> int:
+    """把分段拍的一段片子收进 parts/（seg<段>_<第几次>），费用记进这个动作，返回它在 parts 里的序号。"""
+    def change(record: AnimRecord) -> None:
+        number = sum(1 for p in record.parts if p.segment == part.segment) + 1
+        target = job.path(PARTS, f"seg{part.segment + 1}_{number:02d}{video.suffix.lower() or '.mp4'}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if video.resolve() != target.resolve():
+            shutil.copyfile(video, target)
+        part.file = target.relative_to(job.dir).as_posix()
+        record.parts.append(part)
+        record.cost = round(record.cost + part.cost, 6)
+    record = job.update(change)
+    return len(record.parts) - 1

@@ -35,6 +35,7 @@ class RunOptions(BaseModel):
     video_profile: str = "video"
     model: str = ""            # --model：视频模型，优先于清单里这个动作的 model
     seconds: int = pipeline.TAKE_SECONDS
+    segment_seconds: float = pipeline.SEGMENT_SECONDS   # 分段拍时每段几秒
     resolution: str = "720p"
     text_profile: str = "text"
     vision_profile: str = "vision"
@@ -98,8 +99,11 @@ def video_model(opts: RunOptions) -> str:
 
 
 def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[str] | None = None,
-              feedback: str = "", qc: bool = False) -> J.AnimJob:
-    """从原画一路走到审阅。fixes 为 None 时沿用上次的修正语句和意见；给了就换成这些。"""
+              feedback: str = "", qc: bool = False, segment: int | None = None,
+              segment_fixes: list[str] | None = None, segment_feedback: str | None = None) -> J.AnimJob:
+    """从原画一路走到审阅。fixes 为 None 时沿用上次的修正语句和意见；给了就换成这些。
+    segment（分段拍的第几段，从 0 数）给了时只重拍这一段：segment_fixes、segment_feedback 只加给这一段，
+    这一段不管有没有都再拍 n 段，别的段不动。"""
     from galley.anim import video
 
     video.set_ffmpeg_path(load_settings().ffmpeg)
@@ -112,9 +116,12 @@ def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[
         old = record.prompt or {}
         chosen = fixes if fixes is not None else list(old.get("fixes") or [])
         note = feedback if fixes is not None else str(old.get("feedback") or "")
+        own_fixes = {segment: segment_fixes} if segment is not None and segment_fixes is not None else None
+        own_note = {segment: segment_feedback} if segment is not None and segment_feedback is not None else None
         job = pipeline.expand(job, need(router), brief=opts.brief, style=_style(opts), fixes=chosen, feedback=note,
-                              profile=opts.text_profile, tag=tag)
-    job = pipeline.prepare(job)
+                              profile=opts.text_profile, tag=tag, segment_fixes=own_fixes,
+                              segment_feedback=own_note)
+    job = pipeline.prepare(job, segment_seconds=opts.segment_seconds)
     for clip in opts.clips:
         job = pipeline.load_clip(job, Path(clip))
     if not opts.clips and router is None and record.takes:
@@ -122,7 +129,8 @@ def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[
         job = pipeline.use_takes(job)
     elif not opts.clips:
         job = pipeline.generate(job, need(router), n=opts.n, profile=video_model(opts), seconds=opts.seconds,
-                                resolution=opts.resolution, tag=tag)
+                                resolution=opts.resolution, tag=tag,
+                                reroll=() if segment is None else (segment,))
     job = pipeline.gates(job)
     job = pipeline.matte(job, protect=tuple(opts.protect))
     padding = (opts.padding[0], opts.padding[1], opts.padding[2], opts.padding[3]) if opts.padding else None

@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from PIL import Image
 
 from galley.anim import job as J
+from galley.anim.briefs import AnimAction
 from galley.core import files
 from galley.core.config import Target
 from galley.core.errors import InputError
@@ -25,6 +26,7 @@ from galley.prompting.style import StyleCard
 from galley.providers.base import VideoRequest, VideoResult
 
 TAKE_SECONDS = 6          # 动作模板的时间线是按 6 秒一段写的
+SEGMENT_SECONDS = 4.0     # 分段拍时每段几秒：动作占满整段，不用 6 秒（模型要求更长时由配置的 min_seconds 抬上去）
 PREPARE, GATES, MATTE, REGISTER, FINISH, CUT, REVIEW, PACKAGE = (
     "prepare", "gates", "matte", "register", "finish", "cut", "review", "package")
 INPUT = f"{PREPARE}/input.png"
@@ -51,10 +53,24 @@ def action_note(action: str) -> str:
     return note
 
 
+def segment_text(action: AnimAction, index: int) -> str:
+    """分段拍时交给动作扩写的第 index 段描述：整个动作是什么、这一段只拍哪一步。"""
+    poses = action.keyframes or []
+    return (f"{action.brief}\n这个动作分 {len(poses)} 段拍、再接起来。这一段是第 {index + 1} 段，只拍这一步："
+            f"{poses[index].brief}。首帧是上一个关键姿势（第一段是原画），尾帧是这一步结束的关键姿势；"
+            "motion 只写这一步，不写别的段。")
+
+
 def expand(job: J.AnimJob, router: ChatRouter, *, brief: str = "", style: StyleCard | None = None,
-           feedback: str = "", fixes: list[str] | None = None, profile: str = "text", tag: str) -> J.AnimJob:
+           feedback: str = "", fixes: list[str] | None = None, profile: str = "text", tag: str,
+           segment_fixes: dict[int, list[str]] | None = None,
+           segment_feedback: dict[int, str] | None = None) -> J.AnimJob:
     """一句中文动作描述 → 视频提示词的三段（主体、朝向、动作），记进 anim.json 的 prompt。
-    brief 为空时用动作清单里的描述；fixes 是要加的修正语句 id，拼在动作后面。输入没变就不再问模型。"""
+    brief 为空时用动作清单里的描述；fixes 是要加的修正语句 id，拼在动作后面。输入没变就不再问模型。
+
+    清单写了 keyframes（分段拍）时每段再各扩写一次动作（segment_text），记进 prompt 的 segments。
+    segment_fixes、segment_feedback 是只给某一段（从 0 数）的修正语句和意见，和上面整个动作的那份合在一起用；
+    没给的段沿用上次记下的。"""
     record = job.read()
     if record.action is None:
         raise InputError("anim_no_action", "还没选动作：先接「动作设定」节点")
@@ -63,6 +79,10 @@ def expand(job: J.AnimJob, router: ChatRouter, *, brief: str = "", style: StyleC
                      feedback=feedback, profile=profile)
     old = record.prompt or {}
     fix_ids = list(fixes or [])
+    if record.action.keyframes:
+        return _expand_segments(job, router, text=text, key=key, style=style, feedback=feedback, fixes=fix_ids,
+                                profile=profile, tag=tag, segment_fixes=segment_fixes or {},
+                                segment_feedback=segment_feedback or {})
     if old.get("key") == key and old.get("fixes", []) == fix_ids:
         return job.at("expand", J.fingerprint(job.token, key, fix_ids))
     if old.get("key") == key:
@@ -82,6 +102,61 @@ def expand(job: J.AnimJob, router: ChatRouter, *, brief: str = "", style: StyleC
         r.prompt = prompt
     job.update(change)
     return job.at("expand", J.fingerprint(job.token, key, fix_ids))
+
+
+def _merge_feedback(*parts: str) -> str:
+    from galley.prompting._common import feedback_lines
+
+    return "\n".join(dict.fromkeys(line for part in parts for line in feedback_lines(part)))
+
+
+def _expand_segments(job: J.AnimJob, router: ChatRouter, *, text: str, key: str, style: StyleCard | None,
+                     feedback: str, fixes: list[str], profile: str, tag: str,
+                     segment_fixes: dict[int, list[str]], segment_feedback: dict[int, str]) -> J.AnimJob:
+    """分段拍的扩写：先按整个动作扩写一次（主体、朝向），再每段扩写这一段的动作。没变的段不再问模型。"""
+    record = job.read()
+    action = record.action
+    assert action is not None and action.keyframes
+    old = record.prompt or {}
+    colour = record.key if record.key != "auto" else "magenta"
+    if old.get("key") == key:
+        subject, facing, motion = old["subject"], old["facing"], old["motion"]
+    else:
+        result = expand_motion(router, text, action=action.action, action_note=action_note(action.action),
+                               master_brief=record.master_brief, style=style, feedback=feedback, tag=tag,
+                               profile=profile)
+        subject, facing, motion = result.subject, result.facing, result.motion
+    old_segments = [s for s in old.get("segments") or [] if isinstance(s, dict)]
+    segments: list[dict[str, Any]] = []
+    for index in range(action.segments):
+        before = old_segments[index] if index < len(old_segments) else {}
+        own_fixes = list(segment_fixes[index] if index in segment_fixes else before.get("fixes") or [])
+        own_note = segment_feedback.get(index, str(before.get("feedback") or ""))
+        seg_text = segment_text(action, index)
+        note = _merge_feedback(feedback, own_note)
+        seg_key = motion_key(seg_text, action=action.action, master_brief=record.master_brief, style=style,
+                             feedback=note, profile=profile)
+        if before.get("key") == seg_key:
+            seg_motion = str(before["motion"])
+        else:
+            seg_motion = expand_motion(router, seg_text, action=action.action,
+                                       action_note=action_note(action.action), master_brief=record.master_brief,
+                                       style=style, feedback=note, tag=tag, profile=profile).motion
+        chosen = list(dict.fromkeys([*fixes, *own_fixes]))
+        extra = " ".join(p for p in (seg_motion, fix_sentences(chosen, facing=facing, action=action.action,
+                                                               key=colour)) if p)
+        segments.append({"key": seg_key, "brief": action.keyframes[index].brief, "motion": seg_motion,
+                         "fixes": own_fixes, "feedback": own_note, "extra": extra})
+    whole_extra = " ".join(p for p in (motion, fix_sentences(fixes, facing=facing, action=action.action,
+                                                             key=colour)) if p)
+    prompt = {"key": key, "brief": text, "subject": subject, "facing": facing, "motion": motion, "fixes": fixes,
+              "feedback": feedback, "extra": whole_extra, "segments": segments}
+
+    def change(r: J.AnimRecord) -> None:
+        r.prompt = prompt
+    if prompt != old:
+        job.update(change)
+    return job.at("expand", J.fingerprint(job.token, key, fixes, segments))
 
 
 def set_prompt(job: J.AnimJob, *, subject: str, facing: str, motion: str) -> J.AnimJob:
@@ -159,17 +234,27 @@ def use_takes(job: J.AnimJob) -> J.AnimJob:
 
 
 def generate(job: J.AnimJob, router: VideoRouter, *, n: int = 1, profile: str = "video",
-             seconds: int = TAKE_SECONDS, resolution: str = "720p", tag: str) -> J.AnimJob:
+             seconds: int = TAKE_SECONDS, resolution: str = "720p", tag: str,
+             reroll: Sequence[int] = ()) -> J.AnimJob:
     """按准备好的输入图和提示词生成视频，补齐到这个提示词有 n 段。要求先跑过「准备视频输入」。
     回到原画姿势的动作（idle、walk、attack……）把输入图同时当尾帧发；倒地、胜利这类停在新姿势的不发尾帧。
     清单给了关键帧时尾帧换成摆好的关键帧（prepare/keyframe.png）；单次动作的片子再接上自己的倒放
-    （video.bounce），原片留在旁边的 take_NN.raw.mp4。profile 可以是模型组、provider:model 或只写模型名。"""
+    （video.bounce），原片留在旁边的 take_NN.raw.mp4。profile 可以是模型组、provider:model 或只写模型名。
+
+    分段拍（清单写了 keyframes）时每段单独生成、再接成一段（见 _generate_segments），seconds 不用，
+    每段的秒数是准备输入时定的；reroll 里的段（从 0 数）不管有没有都再拍 n 段。"""
     record = job.read()
     if record.action is None:
         raise InputError("anim_no_action", "还没选动作：先接「动作设定」节点")
     image_path, prompt_path = job.path(INPUT), job.path(PROMPT)
     if not image_path.is_file() or not prompt_path.is_file():
         raise InputError("anim_not_prepared", "还没有准备好视频输入：先接「准备视频输入」节点")
+    spec = files.read_json(job.path(JOB_FILE)) if job.path(JOB_FILE).is_file() else {}
+    if spec.get("segments"):
+        return _generate_segments(job, router, spec["segments"], n=n, profile=profile, resolution=resolution,
+                                  tag=tag, reroll=set(reroll))
+    if reroll:
+        raise InputError("anim_no_segments", "这个动作不是分段拍的，没有第几段可以单独重拍")
     prompt = prompt_path.read_text(encoding="utf-8").strip()
     keyframe_path = job.path(KEYFRAME)
     keyframe = files.sha256_file(keyframe_path) if keyframe_path.is_file() else ""
@@ -210,6 +295,101 @@ def generate(job: J.AnimJob, router: VideoRouter, *, n: int = 1, profile: str = 
             raise InputError("anim_bounce_failed", f"视频收下了，但接倒放失败（原片在 takes/ 里）：{problem}")
     files_now = [t.file for t in job.read().takes if t.prompt_key == key]
     return job.at("takes", J.fingerprint(job.token, key, files_now))
+
+
+def _video_bytes(router: VideoRouter, profile: str, req: VideoRequest, tag: str,
+                 tmp: Path) -> tuple[Path, VideoResult, Target]:
+    result, target = router.video(profile, req, tag=tag)
+    raw = tmp / f"part.{result.format or 'mp4'}"
+    raw.write_bytes(result.data)
+    return raw, result, target
+
+
+def _generate_segments(job: J.AnimJob, router: VideoRouter, segments: list[dict[str, Any]], *, n: int,
+                       profile: str, resolution: str, tag: str, reroll: set[int]) -> J.AnimJob:
+    """分段拍：第 k 段拿上一张关键帧（第一段是输入图）当首帧、这一张当尾帧，各自生成，收进 parts/；
+    然后每段挑一个接成一段（单次动作再接上整段的倒放），收进 takes/ 当一段普通的视频往下做。
+
+    每段按自己的指纹补齐到 n 段，没变的段不再花钱。接哪几个：这次新拍的段用新的（拍了几个就接几种，
+    几段都新拍时按序号配对），没新拍的段用现在接受（或分最高）的那一段里用的，它的指纹不对了才用最新的。"""
+    from galley.anim.prepare import shorten_prompt
+
+    record = job.read()
+    assert record.action is not None
+    oneshot = record.action.kind == "oneshot"
+    subject = str((record.prompt or {}).get("subject") or "")
+    keys: list[str] = []
+    fresh: list[list[str]] = [[] for _ in segments]
+    for index, segment in enumerate(segments):
+        prompt = job.path(PREPARE, segment["prompt"]["path"]).read_text(encoding="utf-8").strip()
+        first_path, last_path = job.path(PREPARE, segment["first"]), job.path(PREPARE, segment["last"])
+        seconds = round(float(segment.get("durationS") or SEGMENT_SECONDS))
+        key = J.fingerprint("segment", index, take_key(prompt, files.sha256_file(first_path), profile=profile,
+                                                       seconds=seconds, resolution=resolution, last_frame=True,
+                                                       keyframe=files.sha256_file(last_path)))
+        keys.append(key)
+        have = sum(1 for p in job.read().parts if p.prompt_key == key)
+        count = n if index in reroll else max(0, n - have)
+        if not count:
+            continue
+        with Image.open(first_path) as im:
+            first = im.convert("RGB")
+        with Image.open(last_path) as im:
+            last = im.convert("RGB")
+        short = shorten_prompt(prompt, subject)
+        for _ in range(count):
+            req = VideoRequest(prompt=prompt, first_frame=first, last_frame=last, duration=seconds,
+                               resolution=resolution, short_prompt=short if short != prompt else None)
+            with tempfile.TemporaryDirectory(prefix="galley_part_") as tmp:
+                raw, result, target = _video_bytes(router, profile, req, tag, Path(tmp))
+                at = J.add_part(job, raw, J.Part(
+                    segment=index, file="", prompt_key=key, model=f"{target.provider}:{target.model}",
+                    seconds=result.seconds or seconds, cost=result.cost or 0.0,
+                    last_frame_used=result.last_frame_used, prompt_shortened=result.prompt_shortened))
+            fresh[index].append(job.read().parts[at].file)
+    record = job.read()
+    by_file = {p.file: p for p in record.parts}
+    latest = [next((p.file for p in reversed(record.parts) if p.prompt_key == key), "") for key in keys]
+    missing = [i + 1 for i, f in enumerate(latest) if not f]
+    if missing:
+        raise InputError("anim_segment_missing", f"第 {'、'.join(map(str, missing))} 段还没有片子")
+    base = list(latest)
+    if record.takes:
+        chosen = job.accepted_take()[1]
+        for index, file in enumerate(chosen.parts[:len(segments)]):
+            if file in by_file and by_file[file].prompt_key == keys[index]:
+                base[index] = file
+    rounds = max((len(f) for f in fresh), default=0)
+    combos = [tuple(f[min(i, len(f) - 1)] if f else base[k] for k, f in enumerate(fresh)) for i in range(rounds)]
+    combos = list(dict.fromkeys(combos or [tuple(base)]))
+    known = {tuple(t.parts) for t in record.takes if t.parts}
+    for combo in combos:
+        if combo not in known:
+            _join_take(job, [by_file[f] for f in combo], bounce=oneshot)
+    current = [t.file for t in job.read().takes if tuple(t.parts) in set(combos)]
+    return job.at("takes", J.fingerprint(job.token, keys, current))
+
+
+def _join_take(job: J.AnimJob, parts: list[J.Part], *, bounce: bool) -> int:
+    """几段片子接成一段视频收进 takes/（单次动作接上倒放）。钱已经记在各段上，这里不再记。"""
+    from galley.anim import video
+
+    spec = files.read_json(job.path(JOB_FILE))
+    last = (spec.get("keyframes") or [{}])[-1].get("sha256", "")
+    with tempfile.TemporaryDirectory(prefix="galley_join_") as tmp:
+        try:
+            joined = video.join([job.path(p.file) for p in parts], Path(tmp) / "joined.mp4", bounce=bounce)
+        except (RuntimeError, OSError, ValueError) as e:   # 各段已经花钱收下了：报错，下次运行再接
+            raise InputError("anim_join_failed", f"各段视频收下了（在 parts/ 里），但接起来失败：{e}") from e
+        models = list(dict.fromkeys(p.model for p in parts))
+        index = J.add_take(job, Path(joined["path"]), J.Take(
+            file="", source="joined", prompt_key=J.fingerprint("joined", [p.file for p in parts]),
+            model=" + ".join(models), seconds=sum(p.seconds for p in parts), keyframe=last, bounced=bounce,
+            last_frame_used=all(bool(p.last_frame_used) for p in parts),
+            prompt_shortened=any(p.prompt_shortened for p in parts),
+            parts=[p.file for p in parts], marks=[float(m) for m in joined["marks"]]))
+    _keep_placement(job, index)
+    return index
 
 
 def _bounce(raw: Path, out: Path) -> Path:
@@ -275,9 +455,10 @@ def _step_result(job: J.AnimJob, step: str) -> dict[str, Any]:
     return done.result
 
 
-def prepare(job: J.AnimJob, *, pixel_art: bool = False) -> J.AnimJob:
+def prepare(job: J.AnimJob, *, pixel_art: bool = False, segment_seconds: float = SEGMENT_SECONDS) -> J.AnimJob:
     """把原画摆上视频画布、铺抠图底色，写 prepare/input.png、prompt.txt 和对位用的 registration_job.json。
-    提示词取动作扩写（或自己写）的主体、朝向和动作；载入现成视频时可以没有提示词，只用来对位。"""
+    提示词取动作扩写（或自己写）的主体、朝向和动作；载入现成视频时可以没有提示词，只用来对位。
+    分段拍时另写每张关键帧（keyframe_01.png……）和每段的提示词（segment_01.txt……），每段 segment_seconds 秒。"""
     from galley.anim import prepare as prep
     from galley.anim.actions import template_for
 
@@ -295,12 +476,21 @@ def prepare(job: J.AnimJob, *, pixel_art: bool = False) -> J.AnimJob:
         if not keyframe.is_file():
             raise InputError("anim_keyframe_missing", f"找不到关键帧：{keyframe}")
         params["keyframe"] = files.sha256_file(keyframe)   # 没有关键帧时参数和以前一样，缓存照常认
+    poses = [Path(k.image) for k in record.action.keyframes or []]
+    extras = [str(s.get("extra") or "") or None for s in prompt.get("segments") or []]
+    if poses:
+        missing = [str(p) for p in poses if not p.is_file()]
+        if missing:
+            raise InputError("anim_keyframe_missing", f"找不到关键帧：{'、'.join(missing)}")
+        params.update({"keyframes": [files.sha256_file(p) for p in poses], "segment_extras": extras,
+                       "segment_seconds": segment_seconds})
     out, key, done = J.cached(job, PREPARE, params)
     if done is None:
         summary = prep.prepare_input(job.path(J.MASTER), _clear(out), action=record.action.action, key=record.key,
                                      pixel_art=pixel_art, subject=str(params["subject"]), headroom=headroom,
                                      facing=prompt.get("facing"), extra=prompt.get("extra") or None,
-                                     keyframe=keyframe)
+                                     keyframe=keyframe, keyframes=poses, segment_extras=extras,
+                                     segment_duration=segment_seconds)
         done = {"key_color": _key_hex(summary.get("keyColor")), "warnings": summary.get("warnings", 0)}
     return J.finish(job, PREPARE, key, done)
 
@@ -459,6 +649,9 @@ def cut(job: J.AnimJob, *, seconds: float | None = None, hit: float | None = Non
     params: dict[str, Any] = {"fps": fps, "seconds": duration, "hit": point, "hold": hold_ms}
     if bounced:
         params["bounced"] = True
+    shares = action.shares() if take.marks else None
+    if shares:   # 分段拍、写了 share：中间几张关键帧钉在出手时长的对应位置
+        params["shares"] = {"marks": take.marks, "shares": shares}
     if action.kind != "loop":   # 改了取帧的办法：旧的剪法一律重算一次
         params["pick"] = {"v": 1, "frames": list(frames or []), "skip": sorted(set(skip)), "smears": smears,
                           "qc": sorted(take.smears) if smears else []}
@@ -489,9 +682,13 @@ def cut(job: J.AnimJob, *, seconds: float | None = None, hit: float | None = Non
                     contact = {"sourceIndex": count // 2}
                 if point is not None and contact.get("sourceIndex") is not None:
                     shutil.rmtree(out)
+                    hit_at = int(contact["sourceIndex"])
+                    keys = [f"hit={hit_at}@{point}+{hold_ms}",
+                            *share_keys(take.marks, shares or [], count=count, point=point, hit=hit_at)]
+                    drop = tuple(i for i in drop if i not in {int(k.split("=")[1].split("@")[0]) for k in keys})
                     summary = retime.retime_oneshot(
                         frame_dir, out, fps=fps, frame_range=(0, count), duration=ms, output_fps=OUTPUT_FPS,
-                        keys=[f"hit={contact['sourceIndex']}@{point}+{hold_ms}"], skip=drop, fill_jumps=True)
+                        keys=keys, skip=drop, fill_jumps=True)
                 auto = summary.get("auto") or {}
                 done = {"kind": "oneshot", "frames": summary.get("frames"), "duration_ms": summary.get("durationMs"),
                         "impact_ms": summary.get("impactMs"), "skipped": auto.get("skipped", []),
@@ -499,6 +696,37 @@ def cut(job: J.AnimJob, *, seconds: float | None = None, hit: float | None = Non
             done["source_indices"] = files.read_json(out / "selection.json").get("sourceIndices")
         done["selection"] = str(out / "selection.json")
     return J.finish(job, CUT, key, done)
+
+
+def share_keys(marks: Sequence[float], shares: Sequence[float], *, count: int, point: float,
+               hit: int) -> list[str]:
+    """分段拍、清单写了 share 时，中间几张关键帧（最后一张是打击点，另算）钉在出手时长的哪里：
+    第 k 张落在 打击点的位置 × 前 k 段的 share 之和。marks 是每张关键帧在整段视频里的第几成。"""
+    keys: list[str] = []
+    total = 0.0
+    last_source = 0
+    for index, (mark, share) in enumerate(zip(marks[:-1], shares[:-1], strict=False)):
+        total += share
+        source = min(count - 1, round(mark * count))
+        at = round(point * total, 4)
+        if not 0 < at < point or not last_source < source < hit:
+            continue
+        keys.append(f"key{index + 1}={source}@{at}")
+        last_source = source
+    return keys
+
+
+def segment_of(source: int, marks: Sequence[float], count: int) -> int:
+    """接好的视频里第 source 帧属于第几段（从 0 数）；倒放的那一半按镜像算。"""
+    if not marks:
+        return 0
+    forward = round(marks[-1] * count)
+    if source > forward:   # 倒放回去的那一半：和正放里对称的那一帧同一段
+        source = max(0, 2 * forward - source)
+    for index, mark in enumerate(marks):
+        if source <= round(mark * count):
+            return index
+    return len(marks) - 1
 
 
 def _cut_frames(frame_dir: Path, out: Path, frames: list[int], *, fps: str, ms: int, count: int,
@@ -550,6 +778,48 @@ def _selected_frames(job: J.AnimJob) -> list[Path]:
     return [frames / names[int(i) - start] for i in selection.get("sourceIndices") or []]
 
 
+def _cell_segments(job: J.AnimJob, take: J.Take) -> list[tuple[int, bool]]:
+    """分段拍接成的视频：接触表上每一格（按顺序）属于第几段、是不是倒放回去的那一半。不是分段拍的给空列表。"""
+    if not take.marks:
+        return []
+    count = len(list(Path(_step_result(job, FINISH)["frames"]).glob("*.png")))
+    forward = round(take.marks[-1] * count)
+    return [(segment_of(i, take.marks, count), take.bounced and i > forward) for i in _selected_sources(job)]
+
+
+def segment_qc_brief(action: AnimAction, brief: str, cells: list[tuple[int, bool]], *, bounced: bool) -> str:
+    """分段拍时交给看图质检的描述：每段在接触表的第几格、这一段只该做什么，接缝在哪几格之间。"""
+    poses = action.keyframes or []
+    lines = [brief, f"这段动画是分 {len(poses)} 段拍、再接起来的。接触表里："]
+    seams: list[str] = []
+    for index, pose in enumerate(poses):
+        own = [n for n, (seg, back) in enumerate(cells, 1) if seg == index and not back]
+        where = f"第 {own[0]}–{own[-1]} 格" if own else "（这一段没有选到帧）"
+        lines.append(f"- 第 {index + 1} 段（{where}）只做这一步：{pose.brief}。只按这一步检查这几格。")
+        if own and index + 1 < len(poses):
+            seams.append(f"第 {own[-1]} 格和第 {own[-1] + 1} 格之间")
+    back = [n for n, (_seg, flag) in enumerate(cells, 1) if flag]
+    if bounced and back:
+        lines.append(f"- 第 {back[0]} 格以后是整段倒放、回到原画姿势，这是回收，不算连做两遍。")
+    if seams:
+        lines.append(f"- 接缝在{'、'.join(seams)}：单独看一眼有没有跳（人物位置、大小、颜色突然变，姿势一下跳一大步），"
+                     "有就报出来、写清楚是哪两格。")
+    return "\n".join(lines)
+
+
+def issue_segments(text: str, cells: list[tuple[int, bool]]) -> list[int]:
+    """看图质检的一条问题说的是第几段（从 1 数）：按它写的"第 N 帧 / 第 N 格"换算。"""
+    found: set[int] = set()
+    for a, b in _CELL_NO.findall(text):
+        for n in range(int(a), int(b or a) + 1):
+            if 1 <= n <= len(cells):
+                found.add(cells[n - 1][0] + 1)
+    return sorted(found)
+
+
+_CELL_NO = re.compile(r"第\s*(\d+)\s*(?:[–—\-~至到和]\s*(?:第\s*)?(\d+)\s*)?[帧格]")
+
+
 def contact_sheet(paths: list[Path], out: Path, *, columns: int = 8, cell: int = 160,
                   background: tuple[int, int, int] = (128, 128, 128)) -> Path:
     """把选中的帧按顺序排成一张接触表（灰底，等大的格子），给人看、也给看图质检看。"""
@@ -584,12 +854,19 @@ def review(job: J.AnimJob, *, router: ChatRouter | None = None, style: StyleCard
                               out / "preview.gif", passes=3 if action.kind == "loop" else 1)
         done = {"sheet": str(sheet), "preview": str(out / "preview.gif"), "qc": None}
         if router is not None:
+            brief = str((record.prompt or {}).get("brief") or action.brief)
+            _index, take = job.accepted_take()
+            cells = _cell_segments(job, take)
+            if cells:
+                brief = segment_qc_brief(action, brief, cells, bounced=take.bounced)
             with Image.open(job.path(J.MASTER)) as m, Image.open(sheet) as s:
                 result = qc_anim(router, m.convert("RGBA"), s.convert("RGB"), action=action.action,
-                                 action_note=action_note(action.action),
-                                 brief=str((record.prompt or {}).get("brief") or action.brief), style=style,
+                                 action_note=action_note(action.action), brief=brief, style=style,
                                  tag=tag or "anim/review", profile=profile)
             done["qc"] = result.model_dump()
+            if cells:
+                for issue in done["qc"]["issues"]:
+                    issue["segments"] = issue_segments(str(issue.get("text") or ""), cells)
     index, _take = job.accepted_take()
     if router is not None:   # 不看图时保留这段视频上次的质检结果
         found = qc_smears(done.get("qc") if done else None, _selected_sources(job))

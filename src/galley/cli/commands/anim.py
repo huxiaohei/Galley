@@ -26,14 +26,43 @@ app.add_typer(anim_app, name="anim")
 DEFAULT_ROOT = Path("outputs") / "anim"
 
 
-def _estimate(opts: RunOptions, *, generate: bool, expand: bool, qc: bool, max_cost: float | None) -> float:
-    """按配置单价估这次最多花多少：沿用出图那套估价（拼一个只有花钱节点的小工作流）。"""
+def _segments(opts: RunOptions) -> int:
+    """这个动作分几段拍（清单没写 keyframes 时 0）。"""
+    return load_anim_briefs(Path(opts.briefs)).get(opts.item).segments
+
+
+def _video_node(opts: RunOptions, seconds: float) -> dict[str, Any]:
+    return {"class_type": "GalleyVideoGenerate",
+            "inputs": {"profile": runner.video_model(opts), "n": opts.n, "seconds": seconds}}
+
+
+def _segment_plan(opts: RunOptions, which: list[int]) -> list[dict[str, Any]]:
+    """分段拍时这次要拍的每一段：模型、秒数、几段、估价（按配置单价，没配单价时是 0）。"""
+    from galley.core.estimate import estimate_cost
+
+    action = load_anim_briefs(Path(opts.briefs)).get(opts.item)
+    settings = load_settings()
+    return [{"segment": k + 1, "brief": (action.keyframes or [])[k].brief, "model": runner.video_model(opts),
+             "seconds": opts.segment_seconds, "n": opts.n,
+             "estimate": estimate_cost({"v": _video_node(opts, opts.segment_seconds)}, settings)} for k in which]
+
+
+def _estimate(opts: RunOptions, *, generate: bool, expand: bool, qc: bool, max_cost: float | None,
+              segments: list[int] | None = None) -> float:
+    """按配置单价估这次最多花多少：沿用出图那套估价（拼一个只有花钱节点的小工作流）。
+    分段拍时每段一次动作扩写、一次（n 段）视频，segments 是这次要拍哪几段（从 0 数，None 是全部）。"""
     wf: dict[str, Any] = {}
+    count = _segments(opts)
+    which = list(range(count)) if segments is None else segments
     if expand:
         wf["expand"] = {"class_type": "GalleyMotionExpand", "inputs": {"profile": opts.text_profile}}
-    if generate:
-        wf["video"] = {"class_type": "GalleyVideoGenerate",
-                       "inputs": {"profile": runner.video_model(opts), "n": opts.n, "seconds": opts.seconds}}
+        for k in which:
+            wf[f"expand_seg{k + 1}"] = {"class_type": "GalleyMotionExpand", "inputs": {"profile": opts.text_profile}}
+    if generate and count:
+        for k in which:
+            wf[f"video_seg{k + 1}"] = _video_node(opts, opts.segment_seconds)
+    elif generate:
+        wf["video"] = _video_node(opts, opts.seconds)
     if qc:
         wf["review"] = {"class_type": "GalleyAnimReview", "inputs": {"profile": opts.vision_profile, "qc": True}}
     return common.check_cost(wf, max_cost) if wf else 0.0
@@ -83,14 +112,17 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
     takes: list[dict[str, Any]] = [{"take": i + 1, "file": str(job.path(t.file)), "score": t.score,
               "status": (t.gates or {}).get("status"), "failed": (t.gates or {}).get("failed") or [],
               "issues": (t.qc or {}).get("issues") or [], "cost": t.cost, "model": t.model,
-              "keyframe": t.bounced or bool(t.keyframe), "prompt_shortened": t.prompt_shortened}
+              "keyframe": t.bounced or bool(t.keyframe), "prompt_shortened": t.prompt_shortened,
+              "parts": t.parts}
              for i, t in enumerate(record.takes)]
+    parts = [{"segment": p.segment + 1, "file": str(job.path(p.file)), "model": p.model, "seconds": p.seconds,
+              "cost": p.cost, "prompt_shortened": p.prompt_shortened} for p in record.parts]
     cut = steps.get(pipeline.CUT, {})
     grown = steps.get(pipeline.REGISTER, {}).get("grown_padding")
     out: dict[str, Any] = {
         "ok": True, "job": str(job.dir), "character": record.character,
         "action": record.action.id if record.action else None, "accepted": chosen + 1,
-        "pinned": record.accepted is not None, "takes": takes, "cut": cut,
+        "pinned": record.accepted is not None, "takes": takes, "parts": parts, "cut": cut,
         "sheet": review.get("sheet"), "preview": review.get("preview"),
         "grown_padding": grown, "cost": common.spent(tag) if tag else 0.0, "total_cost": record.cost,
         **(extra or {})}
@@ -98,6 +130,10 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
         common.emit_json(out)
         return
     typer.echo(f"动作目录：{job.dir}")
+    for p in record.parts:
+        short = "，提示词超长发的是压缩版" if p.prompt_shortened else ""
+        typer.echo(f"  第 {p.segment + 1} 段的片子 {Path(p.file).name}（{p.model}，{p.seconds:g} 秒，"
+                   f"约 {p.cost:.4f} 美元{short}）")
     for t in takes:
         mark = "*" if t["take"] == chosen + 1 else " "
         score = "未检" if t["score"] is None else f"{t['score']:.2f}"
@@ -105,9 +141,13 @@ def _report(job: J.AnimJob, *, tag: str | None, as_json: bool, extra: dict[str, 
         notes = (("，用了关键帧" if t["keyframe"] else "")
                  + ("，提示词超长发的是压缩版" if t["prompt_shortened"] else ""))
         model = f"（{t['model']}{notes}）" if t["model"] else ""
-        typer.echo(f"{mark} 第 {t['take']} 段{model}：{t['status']}，得分 {score}，没过：{failed}")
+        joined = f"，由 {'、'.join(Path(f).stem for f in t['parts'])} 接成" if t["parts"] else ""
+        typer.echo(f"{mark} 第 {t['take']} 段{model}{joined}：{t['status']}，得分 {score}，没过：{failed}")
         for issue in t["issues"]:
-            typer.echo(f"    {issue.get('level')}：{issue.get('text')}（修正语句 {issue.get('clause') or '无'}）")
+            where = (f"（第 {'、'.join(map(str, issue['segments']))} 段的问题，可以 retake --segment 单独重拍）"
+                     if issue.get("segments") else "")
+            clause = issue.get("clause") or "无"
+            typer.echo(f"    {issue.get('level')}：{issue.get('text')}（修正语句 {clause}）{where}")
     typer.echo(f"剪辑：{cut.get('frames')} 帧" + (f"，{cut.get('duration_ms')} 毫秒" if cut.get("duration_ms") else "")
                + (f"，用的帧 {cut['source_indices']}" if cut.get("source_indices") else "")
                + ("（手动指定）" if cut.get("manual") else ""))
@@ -136,6 +176,8 @@ def run(
     height: int = typer.Option(0, "--height", help="成品高度（像素），默认用清单里的"),
     qc: bool = typer.Option(True, "--qc/--no-qc", help="让看图模型对照原画看接触表（约 1 美分）"),
     edge_touch: str | None = typer.Option(None, "--allow-edge-touch", help=EDGE_TOUCH_HELP),
+    segment_seconds: float = typer.Option(pipeline.SEGMENT_SECONDS, "--segment-seconds", min=2, max=15, help=(
+        "分段拍（清单写了 keyframes）时每段拍几秒；模型最短要几秒时按配置里的 min_seconds 抬上去")),
     out: Path = typer.Option(DEFAULT_ROOT, "--out", help="动画任务放在哪，按 <角色>/<动作> 分目录"),
     dry_run: bool = typer.Option(False, "--dry-run", help="只估费用，不生成"),
     max_cost: float | None = typer.Option(None, "--max-cost", help="估算超过这个美元数就不做（退出码 9）"),
@@ -149,12 +191,18 @@ def run(
         opts = RunOptions(briefs=str(briefs.expanduser().resolve()), item=item, root=str(out.expanduser().resolve()),
                           style=str(style.expanduser().resolve()) if style else "",
                           clips=[str(c.expanduser().resolve()) for c in clip], n=n, finish=finish, height=height,
-                          qc=qc, edge_touch=_edge_touch(edge_touch) or 0.0, model=model.strip())
+                          qc=qc, edge_touch=_edge_touch(edge_touch) or 0.0, model=model.strip(),
+                          segment_seconds=segment_seconds)
         est = _estimate(opts, generate=not clip, expand=not clip, qc=qc, max_cost=max_cost)
         if dry_run:
+            plan = _segment_plan(opts, list(range(_segments(opts)))) if not clip else []
             payload = {"ok": True, "dry_run": True, "estimate": est, "item": item, "n": n, "clips": opts.clips,
-                       "model": runner.video_model(opts)}
-            common.emit_json(payload) if as_json else typer.echo(f"估算最多 {est:.4f} 美元（没有生成）")
+                       "model": runner.video_model(opts), "segments": plan}
+            if as_json:
+                common.emit_json(payload)
+                return
+            _echo_plan(plan)
+            typer.echo(f"估算最多 {est:.4f} 美元（没有生成）")
             return
         tag = common.new_tag("anim")
         router = Router.from_settings(load_settings())
@@ -164,6 +212,12 @@ def run(
         _report(job, tag=tag, as_json=as_json)
 
     common.guarded(as_json, body)
+
+
+def _echo_plan(plan: list[dict[str, Any]]) -> None:
+    for row in plan:
+        typer.echo(f"第 {row['segment']} 段：{row['brief']}（{row['model']}，{row['seconds']:g} 秒 × {row['n']}，"
+                   f"约 {row['estimate']:.4f} 美元）")
 
 
 def _frame_list(text: str, flag: str) -> list[int]:
@@ -252,6 +306,8 @@ def retake(
     n: int = typer.Option(1, "--n", min=1, max=4, help="这次生成几段"),
     model: str | None = typer.Option(None, "--model", help=(
         MODEL_HELP + "；换了以后之后的重拍都用它，写空字符串回到清单里的")),
+    segment: int | None = typer.Option(None, "--segment", min=1, help=(
+        "分段拍时只重拍第几段（从 1 数），别的段不动；--fix、--note 只加给这一段。什么都不改也会再拍一次")),
     max_cost: float | None = typer.Option(None, "--max-cost", help="估算超过这个美元数就不做（退出码 9）"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
@@ -260,25 +316,41 @@ def retake(
         folder, opts = runner.load_options(job_dir)
         if opts.clips:
             raise InputError("anim_clip_job", "这个动作用的是现成的视频，没法重拍：换一段视频用 galley anim run --clip")
-        if not fix and not note and brief is None and model is None:
-            raise InputError("anim_retake_empty", "至少给一条 --fix、--note、--brief 或 --model")
+        if segment is None and not fix and not note and brief is None and model is None:
+            raise InputError("anim_retake_empty", "至少给一条 --fix、--note、--brief、--model 或 --segment")
+        count = _segments(opts)
+        if segment is not None and not 1 <= segment <= count:
+            raise InputError("anim_bad_segment", (f"这个动作分 {count} 段拍，没有第 {segment} 段" if count else
+                                                  "这个动作不是分段拍的（清单里没写 keyframes），不能用 --segment"))
         record = J.open_job(folder).read()
         old = record.prompt or {}
-        fixes = list(dict.fromkeys([*(old.get("fixes") or []), *fix]))
-        lines = [str(old.get("feedback") or ""), *note]
+        own = segment is not None
+        fixes = list(old.get("fixes") or []) if own else list(dict.fromkeys([*(old.get("fixes") or []), *fix]))
+        lines = [str(old.get("feedback") or ""), *([] if own else note)]
         feedback = "\n".join(line for line in dict.fromkeys(s.strip() for s in lines) if line)
+        seg_fixes: list[str] | None = None
+        seg_note: str | None = None
+        if segment is not None:
+            before = (old.get("segments") or [{}] * count)[segment - 1] if old.get("segments") else {}
+            seg_fixes = list(dict.fromkeys([*(before.get("fixes") or []), *fix]))
+            seg_lines = [str(before.get("feedback") or ""), *note]
+            seg_note = "\n".join(line for line in dict.fromkeys(s.strip() for s in seg_lines) if line)
         update: dict[str, Any] = {"n": n}         # 新提示词补齐到 n 段，旧提示词的几段不动
         if brief is not None:
             update["brief"] = brief.strip()
         if model is not None:
             update["model"] = model.strip()
         opts = opts.model_copy(update=update)
-        _estimate(opts, generate=True, expand=True, qc=opts.qc, max_cost=max_cost)
+        which = None if segment is None else [segment - 1]
+        _estimate(opts, generate=True, expand=True, qc=opts.qc, max_cost=max_cost, segments=which)
+        if count and not as_json:
+            _echo_plan(_segment_plan(opts, which if which is not None else list(range(count))))
         J.open_job(folder).update(lambda r: setattr(r, "accepted", None))
         tag = common.new_tag("anim")
         router = Router.from_settings(load_settings())
-        job = runner.step_errors(lambda: runner.run_chain(opts, router, tag=tag, fixes=fixes, feedback=feedback,
-                                                          qc=opts.qc))
+        job = runner.step_errors(lambda: runner.run_chain(
+            opts, router, tag=tag, fixes=fixes, feedback=feedback, qc=opts.qc,
+            segment=None if segment is None else segment - 1, segment_fixes=seg_fixes, segment_feedback=seg_note))
         runner.save_options(folder, opts)
         _report(job, tag=tag, as_json=as_json)
 

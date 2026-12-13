@@ -35,8 +35,8 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _fake_chain(calls: list[dict[str, Any]]) -> Any:
     def chain(opts: anim_runner.RunOptions, router: Any, *, tag: str, fixes: list[str] | None = None,
-              feedback: str = "", qc: bool = False) -> J.AnimJob:
-        calls.append({"opts": opts, "router": router, "fixes": fixes, "feedback": feedback, "qc": qc})
+              feedback: str = "", qc: bool = False, **segment: Any) -> J.AnimJob:
+        calls.append({"opts": opts, "router": router, "fixes": fixes, "feedback": feedback, "qc": qc, **segment})
         root = Path(opts.root)
         base = J.create(root.parent / "hero.png", root, character="hero")
         from galley.anim.briefs import AnimAction
@@ -149,3 +149,44 @@ def test_model_option_and_brief_model_drive_the_estimate(setup: Path, monkeypatc
                                        encoding="utf-8")
     data = json.loads(runner.invoke(cli.app, args).stdout)
     assert data["model"] == "kling-video-o1" and data["estimate"] == pytest.approx(6 * 0.2)
+
+
+SEGMENT_BRIEFS = """character: hero
+master: hero.png
+actions:
+  - id: attack
+    action: attack
+    brief: 抡刀劈下
+    keyframes:
+      - {image: k1.png, brief: 抡到头顶}
+      - {image: k2.png, brief: 劈下}
+"""
+
+
+def test_dry_run_lists_each_segment(setup: Path) -> None:
+    (setup / "briefs.yaml").write_text(SEGMENT_BRIEFS, encoding="utf-8")
+    r = runner.invoke(cli.app, ["anim", "run", str(setup / "briefs.yaml"), "--item", "attack", "--no-qc",
+                                "--dry-run", "--json"])
+    assert r.exit_code == 0, r.output
+    data = json.loads(r.stdout)
+    rows = [(s["segment"], s["brief"], s["seconds"]) for s in data["segments"]]
+    assert rows == [(1, "抡到头顶", 4.0), (2, "劈下", 4.0)]
+    assert data["segments"][0]["estimate"] == pytest.approx(0.4)
+    assert data["estimate"] == pytest.approx(2 * 4 * 0.1)   # 两段各 4 秒，不是一段 6 秒
+
+
+def test_retake_one_segment(setup: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (setup / "briefs.yaml").write_text(SEGMENT_BRIEFS, encoding="utf-8")
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(anim_runner, "run_chain", _fake_chain(calls))
+    opts = anim_runner.RunOptions(briefs=str(setup / "briefs.yaml"), item="attack", root=str(setup / "out"))
+    folder = anim_runner.action_job(opts).dir
+    anim_runner.save_options(folder, opts)
+    r = runner.invoke(cli.app, ["anim", "retake", str(folder), "--segment", "2", "--fix", "never-turn",
+                                "--note", "刀头低一点", "--json"])
+    assert r.exit_code == 0, r.output
+    last = calls[-1]
+    assert last["segment"] == 1 and last["segment_fixes"] == ["never-turn"] and last["segment_feedback"] == "刀头低一点"
+    assert last["fixes"] == [] and last["feedback"] == ""   # 整个动作的那份不动
+    r = runner.invoke(cli.app, ["anim", "retake", str(folder), "--segment", "3", "--json"])
+    assert r.exit_code == 3 and json.loads(r.stdout)["error"]["code"] == "anim_bad_segment"

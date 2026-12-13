@@ -11,6 +11,7 @@ params 里 last_frame: false 表示这个模型不支持尾帧，请求里不带
 不认这个字段的模型（minimax-h3-max，接口按 additionalProperties: false 校验）在 params 里写 generate_audio: null 去掉。
 提示词有长度上限的模型（kling 2500 个字符，超了中转站返回 400）：上限在 PROMPT_LIMITS 里，params 的 max_prompt
 可以改（0 = 不限）；prompt 超了改发请求里的 short_prompt，还超就在发请求之前报错，不等上游拒收。
+params 的 min_seconds 是这个模型最短能拍几秒：要的秒数（分段拍默认每段 4 秒）比它短时按它发。
 """
 from __future__ import annotations
 
@@ -110,12 +111,14 @@ class UnifiedVideoProvider:
         params.pop("poll_seconds", None)
         params.pop("max_wait", None)
         params.pop("max_prompt", None)
+        shortest = int(params.pop("min_seconds", 0) or 0)   # 模型最短能拍几秒：分段拍要 4 秒时按它抬上去
         send_last = bool(params.pop("last_frame", True)) and req.last_frame is not None
         frames: list[dict[str, Any]] = [
             {"frame_type": "first_frame", "image_url": {"url": to_data_url(req.first_frame)}}]
         if send_last and req.last_frame is not None:
             frames.append({"frame_type": "last_frame", "image_url": {"url": to_data_url(req.last_frame)}})
-        body: dict[str, Any] = {"model": model, "prompt": fit_prompt(req, model=model), "duration": round(req.duration),
+        body: dict[str, Any] = {"model": model, "prompt": fit_prompt(req, model=model),
+                                "duration": max(round(req.duration), shortest),
                                 "resolution": req.resolution, "frame_images": frames, "generate_audio": False}
         if req.seed is not None:
             body["seed"] = req.seed

@@ -17,6 +17,13 @@
                                           # 或 video_models 里声明过的模型名），默认用模型组 video
         keyframe: keys/guanyu-strike.png  # 可选：关键帧（"砍到位"那一下的图，和原画同样大小、透明底），
                                           # 拿它当视频的最后一帧；单次动作再把视频倒放接在后面当回收
+        keyframes:                        # 可选，和 keyframe 二选一：几张关键帧按顺序分段拍，再接起来
+          - image: keys/guanyu-windup.png #   第一段：原画 → 这一张；第二段：这一张 → 下一张……
+            brief: 双手把刀向后上方抡起   #   这一段做什么
+            share: 0.6                    #   可选：这一段占出手（原画到最后一张）时长的几成
+          - image: keys/guanyu-strike.png
+            brief: 弓步劈到右前方
+            hit: true                     #   可选：打击点；现在只能是最后一张（不写也是它）
 
 清单在提交之前就校验：id 不重复、动作类型认得、时长和打击点在范围内。
 """
@@ -44,8 +51,19 @@ DEFAULT_SECONDS = {"idle": 2.6, "walk": 0.8, "run": 0.5, "attack": 0.7, "cast": 
 FINISHES = ("hd", "pixel", "hibit")
 MIN_SECONDS, MAX_SECONDS = 0.2, 6.0
 MAX_HEADROOM = 1.5
+MAX_KEYFRAMES = 4
 _ID = re.compile(r"^[\w\-.]+$")
 _COLOUR = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+class KeyPose(BaseModel):
+    """分段拍时的一张关键帧：这一段从上一张（第一段是原画）动到这一张。"""
+
+    model_config = ConfigDict(extra="forbid")
+    image: str = Field(min_length=1)  # 读清单时换成绝对路径
+    brief: str = Field(min_length=1)  # 这一段做什么
+    share: float | None = Field(default=None, gt=0, lt=1)   # 这一段占出手时长的几成
+    hit: bool = False
 
 
 class AnimAction(BaseModel):
@@ -58,11 +76,25 @@ class AnimAction(BaseModel):
     headroom: float | None = Field(default=None, ge=0, le=MAX_HEADROOM)
     model: str | None = None
     keyframe: str | None = None       # 读清单时换成绝对路径
+    keyframes: list[KeyPose] | None = None   # 分段拍，和 keyframe 二选一
 
     @model_validator(mode="after")
     def _keyframe_kind(self) -> AnimAction:
-        if self.keyframe is not None and ACTION_KINDS[self.action] == "loop":
-            raise ValueError("循环动作（idle、walk、run）不能写 keyframe：关键帧只用于单次动作和停在新姿势的动作")
+        if (self.keyframe is not None or self.keyframes) and ACTION_KINDS[self.action] == "loop":
+            raise ValueError("循环动作（idle、walk、run）不能写 keyframe / keyframes："
+                             "关键帧只用于单次动作和停在新姿势的动作")
+        if self.keyframes is not None:
+            if self.keyframe is not None:
+                raise ValueError("keyframe 和 keyframes 只能写一个（只有一张时两种写法一样）")
+            if not 1 <= len(self.keyframes) <= MAX_KEYFRAMES:
+                raise ValueError(f"keyframes 写 1 到 {MAX_KEYFRAMES} 张")
+            if any(k.hit for k in self.keyframes[:-1]):
+                raise ValueError("hit 现在只能标在最后一张关键帧上（倒放回收时打击点在正中）")
+            given = sum(k.share or 0.0 for k in self.keyframes)
+            if given > 1 + 1e-9:
+                raise ValueError("keyframes 的 share 加起来不能超过 1")
+            if given >= 1 - 1e-9 and any(k.share is None for k in self.keyframes):
+                raise ValueError("keyframes 写了的 share 已经加到 1，没写 share 的段分不到时长")
         if self.model is not None and not self.model.strip():
             self.model = None
         return self
@@ -88,6 +120,21 @@ class AnimAction(BaseModel):
     @property
     def seconds(self) -> float:
         return self.duration if self.duration is not None else DEFAULT_SECONDS[self.action]
+
+    @property
+    def segments(self) -> int:
+        """分段拍几段（没写 keyframes 时 0）。"""
+        return len(self.keyframes or [])
+
+    def shares(self) -> list[float] | None:
+        """每段占出手时长的几成；一张都没写 share 时 None（按运动量自动分），写了一部分时剩下的平分。"""
+        poses = self.keyframes or []
+        if not any(k.share for k in poses):
+            return None
+        given = sum(k.share or 0.0 for k in poses)
+        rest = [k for k in poses if not k.share]
+        each = (1.0 - given) / len(rest) if rest else 0.0
+        return [k.share or each for k in poses]
 
 
 class AnimBriefs(BaseModel):
@@ -115,9 +162,14 @@ class AnimBriefs(BaseModel):
                 raise ValueError(f"动作 id 重复：{a.id}")
             seen.add(a.id)
             if a.keyframe:   # 关键帧和原画一样，相对清单所在的文件夹
-                path = Path(a.keyframe).expanduser()
-                a.keyframe = str(path if path.is_absolute() else (self.folder / path).resolve())
+                a.keyframe = self._resolve(a.keyframe)
+            for pose in a.keyframes or []:
+                pose.image = self._resolve(pose.image)
         return self
+
+    def _resolve(self, text: str) -> str:
+        path = Path(text).expanduser()
+        return str(path if path.is_absolute() else (self.folder / path).resolve())
 
     def master_path(self) -> Path:
         path = Path(self.master).expanduser()

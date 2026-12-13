@@ -90,8 +90,9 @@ profiles:
   video_seedance:
     - {provider: aihubmix, model: doubao-seedance-2-5-flash, params: {resolution: 720p}}
   # minimax-h3-max：resolution 只认 480P / 768P（大写 P），没有 generate_audio、seed；时长 5–15 秒
+  # （min_seconds：分段拍默认每段 4 秒，比模型最短的还短时按它发）
   video_minimax:
-    - {provider: aihubmix, model: minimax-h3-max, params: {resolution: 768P, generate_audio: null}}
+    - {provider: aihubmix, model: minimax-h3-max, params: {resolution: 768P, generate_audio: null, min_seconds: 5}}
   video_happywan:
     - {provider: aihubmix, model: happywan, params: {resolution: 720p}}
 

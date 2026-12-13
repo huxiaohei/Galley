@@ -192,6 +192,27 @@ def with_keyframe(template: ActionTemplate) -> ActionTemplate:
          "never move back toward the starting pose")))
 
 
+# 分段拍（2026-12-13《三国守御录》第六份请求：首尾两帧差得太远时模型猜不对中间怎么走，把"蓄力到顶"也画出来）：
+# 每段一段视频，首帧是上一张关键帧（第一段是原画），尾帧是这一张；动作几乎占满整段，最后只停一小会儿，
+# 不像单张关键帧那样停一大半（那段 6 秒的片子里真正在动的不到 1 秒）。
+SEGMENT_ARRIVE_S = 5.2
+
+
+def segment_template(template: ActionTemplate, index: int, count: int) -> ActionTemplate:
+    """分段拍的第 index 段（从 0 数，共 count 段）：只做"首帧的姿势 → 尾帧的关键姿势"这一步。
+    动作说明换成"整个动作的第几段"，免得模型在这一段里把整个攻击做完。"""
+    motion = (f"This clip is part {index + 1} of {count} of ONE {template.name}; the parts are joined into one "
+              "move. Animate ONLY the step described below, from the pose in the first frame to the key pose "
+              "supplied as the final frame; nothing before or after that step, and never repeat it.")
+    return replace(template, motion=motion, timeline=(
+        (0.0, CALM_SPAN_S, "hold exactly the first-frame pose, nothing moves yet"),
+        (CALM_SPAN_S, SEGMENT_ARRIVE_S, "move steadily from the first-frame pose so that it arrives exactly at the "
+         "key pose supplied as the final frame (the same hands on the same grip, the same direction, the same weapon "
+         "angle); every frame stays crisp and solid, with no motion blur, smear frames, speed lines, weapon trails "
+         "or glowing arcs"),
+        (SEGMENT_ARRIVE_S, TEMPLATE_DURATION_S, "HOLD exactly that final-frame key pose")))
+
+
 def template_for(action: str, *, pixel_art: bool = False) -> ActionTemplate:
     """动作名对应的模板；像素画有专门版本时用专门版本。动作名不认识时抛 ValueError。"""
     if action not in ACTIONS:

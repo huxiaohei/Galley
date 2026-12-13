@@ -32,6 +32,7 @@ from galley.anim.actions import (
     TEMPLATE_DURATION_S,
     ActionTemplate,
     default_padding,
+    segment_template,
     template_for,
     with_keyframe,
 )
@@ -48,6 +49,7 @@ JOB_FILE = "registration_job.json"
 INPUT_FILE = "input.png"
 PROMPT_FILE = "prompt.txt"
 KEYFRAME_FILE = "keyframe.png"
+SEGMENT_DURATION_S = 4.0           # 分段拍时每段的秒数：动作占满整段，不用 6 秒
 
 DEFAULT_CANVAS = (1280, 720)
 ROOT_Y_FRACTION = 620 / 720        # Dusk Crossing production root (640, 620) on 1280x720
@@ -470,6 +472,15 @@ def review_guide(rgb: U8, region: Sequence[int], root: Sequence[float], margin: 
 
 # --------------------------------------------------------------------------- keyframe
 
+def keyframe_name(index: int) -> str:
+    """分段拍时第 index 张关键帧（从 0 数）摆好后的文件名。"""
+    return f"keyframe_{index + 1:02d}.png"
+
+
+def segment_prompt_name(index: int) -> str:
+    return f"segment_{index + 1:02d}.txt"
+
+
 def place_keyframe(path: Path, master_size: Sequence[int], origin: Sequence[int], view_size: Sequence[int],
                    scale: float, offset: Sequence[float], canvas: Sequence[int], pixel_art: bool,
                    master_key: str) -> tuple[U8, dict[str, Any]]:
@@ -529,7 +540,9 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
                   allow_key_conflict: bool = False, action_padding: Sequence[int] | None = None,
                   duration: float = TEMPLATE_DURATION_S, subject: str = "", facing: str | None = None,
                   extra: str | None = None, prompt_file: StrPath | None = None,
-                  strict_lint: bool = False, keyframe: StrPath | None = None) -> dict[str, Any]:
+                  strict_lint: bool = False, keyframe: StrPath | None = None,
+                  keyframes: Sequence[StrPath] = (), segment_extras: Sequence[str | None] = (),
+                  segment_duration: float = SEGMENT_DURATION_S) -> dict[str, Any]:
     """把原画摆上视频画布，在新目录 ``output_dir``（必须不存在）里写出 input.png、prompt.txt、原画副本、
     review-guide.png 和 registration_job.json，返回摘要（output、metadata、input、prompt、action、
     referenceScale、referenceRoot、keyColor、workRegion、padding、warnings 条数）。
@@ -549,6 +562,11 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
     - ``strict_lint``：提示词检查有问题时报错，什么也不写。
     - ``keyframe``：关键帧（和原画同样大小、透明底），按原画的缩放和位置摆好写成 keyframe.png，给视频当尾帧；
       时间轴换成"动到关键帧的姿势后停住"（actions.with_keyframe），工作区域扩到包住关键帧里的人物。
+    - ``keyframes``：分段拍，和 ``keyframe`` 二选一。每张都按原画的缩放和位置摆好写成 keyframe_01.png……；
+      第 k 段的首帧是上一张（第一段是 input.png）、尾帧是这一张，提示词写成 segment_01.txt……（时间轴见
+      actions.segment_template，每段 ``segment_duration`` 秒，``segment_extras`` 是每段追加的动作说明）；
+      prompt.txt 是各段提示词连在一起，只给人看。工作区域包住所有关键帧里的人物；registration_job.json 的
+      ``keyframes``、``segments`` 记下这些。所有段共用原画的摆放，所以接起来以后对位只按原画一次。
 
     摆放质检没过、输入不对时抛 ValueError；输出目录已存在时抛 FileExistsError。"""
     template = template_for(action, pixel_art=pixel_art)
@@ -557,6 +575,14 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
     margin = float(margin)
     if not MIN_DURATION_S <= duration <= MAX_DURATION_S:
         raise ValueError(f"duration must be {MIN_DURATION_S:g}-{MAX_DURATION_S:g} s; got {duration:g}")
+    poses = [Path(str(path)) for path in keyframes]
+    if poses and keyframe is not None:
+        raise ValueError("Pass either keyframe or keyframes, not both.")
+    if poses and prompt_file is not None:
+        raise ValueError("A custom prompt_file cannot be split into segments; drop prompt_file or keyframes.")
+    if poses and not MIN_DURATION_S <= segment_duration <= MAX_DURATION_S:
+        raise ValueError(f"segment_duration must be {MIN_DURATION_S:g}-{MAX_DURATION_S:g} s; got {segment_duration:g}")
+    extras = list(segment_extras) + [None] * max(0, len(poses) - len(segment_extras))
     if not 0.05 <= subject_height <= 0.95:
         raise ValueError(f"subject_height must be 0.05-0.95; got {subject_height:g}")
     room = float(headroom)
@@ -631,14 +657,20 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
                          "canvas.")
     input_rgb = composite_on_key(placed, key_rgb(used_key))
     keyframe_rgb: U8 | None = None
-    keyframe_box: tuple[int, int, int, int] | None = None
     keyframe_info: dict[str, Any] = {}
+    pose_boxes: list[tuple[int, int, int, int] | None] = []   # every key pose the motion has to reach
+    pose_rgbs: list[U8] = []
+    pose_infos: list[dict[str, Any]] = []
+    segment_base = template
+    for path in ([Path(str(keyframe))] if keyframe is not None else poses):
+        key_placed, pose_info = place_keyframe(path, (sheet.shape[1], sheet.shape[0]), origin,
+                                               (view.shape[1], view.shape[0]), used_scale, offset,
+                                               canvas_size, pixel_art, master_key)
+        pose_rgbs.append(composite_on_key(key_placed, key_rgb(used_key)))
+        pose_boxes.append(raster.subject_bbox(key_placed[..., 3]))
+        pose_infos.append(pose_info)
     if keyframe is not None:
-        key_placed, keyframe_info = place_keyframe(Path(keyframe), (sheet.shape[1], sheet.shape[0]), origin,
-                                                   (view.shape[1], view.shape[0]), used_scale, offset,
-                                                   canvas_size, pixel_art, master_key)
-        keyframe_rgb = composite_on_key(key_placed, key_rgb(used_key))
-        keyframe_box = raster.subject_bbox(key_placed[..., 3])
+        keyframe_rgb, keyframe_info = pose_rgbs[0], pose_infos[0]
         template = with_keyframe(template)
 
     padding = padding_given if padding_given is not None else default_padding(template, size)
@@ -646,10 +678,12 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
         above = math.ceil(room * (subject_box[3] - subject_box[1]) - subject_box[1])
         padding = (padding[0], max(padding[1], above), padding[2], padding[3])
     region, clipped = work_region(offset, used_scale, size, padding, canvas_size, margin)
-    if keyframe_box is not None:   # the motion has to reach the key pose, so the region covers it
+    for pose_box in pose_boxes:   # the motion has to reach every key pose, so the region covers them
+        if pose_box is None:
+            continue
         low, high = math.ceil(margin), (math.floor(canvas_size[0] - margin), math.floor(canvas_size[1] - margin))
-        region = [max(low, min(region[0], keyframe_box[0])), max(low, min(region[1], keyframe_box[1])),
-                  min(high[0], max(region[2], keyframe_box[2])), min(high[1], max(region[3], keyframe_box[3]))]
+        region = [max(low, min(region[0], pose_box[0])), max(low, min(region[1], pose_box[1])),
+                  min(high[0], max(region[2], pose_box[2])), min(high[1], max(region[3], pose_box[3]))]
     if region[2] <= region[0] or region[3] <= region[1]:
         raise ValueError("The work region is empty; check the root, the scale and the margin.")
     rows = timeline(template, duration)
@@ -667,6 +701,18 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
         prompt = build_prompt(template, subject=subject, facing=facing, key=used_key, region=region,
                               canvas=canvas_size, root=actual_root, duration=duration, rows=rows,
                               pixel_art=pixel_art, extra=extra)
+    segments: list[dict[str, Any]] = []
+    segment_prompts: list[str] = []
+    for index in range(len(poses)):
+        part = segment_template(segment_base, index, len(poses))
+        part_rows = timeline(part, segment_duration)
+        segment_prompts.append(build_prompt(part, subject=subject, facing=facing, key=used_key, region=region,
+                                            canvas=canvas_size, root=actual_root, duration=segment_duration,
+                                            rows=part_rows, pixel_art=pixel_art, extra=extras[index]))
+        segments.append({"first": INPUT_FILE if index == 0 else keyframe_name(index - 1),
+                         "last": keyframe_name(index), "durationS": segment_duration, "timeline": part_rows})
+    if segment_prompts:   # prompt.txt is for people; each segment is sent with its own file
+        prompt = "".join(f"# segment {i + 1}\n{text}" for i, text in enumerate(segment_prompts))
     findings = lint_prompt(prompt, used_key, quiet=template is PIXEL_ACTIONS.get(action))
     if findings and strict_lint:
         raise ValueError("Prompt lint failed (strict_lint): " + "; ".join(
@@ -677,11 +723,12 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
                         "forge_matte.key_still (masterKeying in the job); check master.png over light and dark")
     if key_choice["status"] == "conflict":
         warnings.append(f"key {used_key} overlaps the master's colours (allow_key_conflict)")
-    if keyframe_box is not None and not (keyframe_box[0] >= margin and keyframe_box[1] >= margin
-                                         and keyframe_box[2] <= canvas_size[0] - margin
-                                         and keyframe_box[3] <= canvas_size[1] - margin):
-        warnings.append(f"the keyframe subject {list(keyframe_box)} leaves the {margin:g} px canvas margin; "
-                        "raise the headroom or redraw the key pose smaller")
+    for pose_box in pose_boxes:
+        if pose_box is not None and not (pose_box[0] >= margin and pose_box[1] >= margin
+                                         and pose_box[2] <= canvas_size[0] - margin
+                                         and pose_box[3] <= canvas_size[1] - margin):
+            warnings.append(f"the keyframe subject {list(pose_box)} leaves the {margin:g} px canvas margin; "
+                            "raise the headroom or redraw the key pose smaller")
     subject_share = (placed_box[3] - placed_box[1]) / canvas_size[1]
     if subject_share < 0.25:
         warnings.append(f"the subject fills only {subject_share:.0%} of the canvas height; generators "
@@ -746,11 +793,25 @@ def prepare_input(master: StrPath, output_dir: StrPath, *, action: str,
             job["keyframe"] = {"path": KEYFRAME_FILE, "sha256": files.sha256_file(stage / KEYFRAME_FILE),
                                "sourceName": Path(str(keyframe)).name,
                                "sourceSha256": keyframe_info.get("sha256")}
+        if poses:
+            job["keyframes"] = []
+            for index, (path, rgb, pose_info) in enumerate(zip(poses, pose_rgbs, pose_infos, strict=True)):
+                raster.save_png(rgb, stage / keyframe_name(index))
+                job["keyframes"].append({"path": keyframe_name(index),
+                                         "sha256": files.sha256_file(stage / keyframe_name(index)),
+                                         "sourceName": path.name, "sourceSha256": pose_info.get("sha256")})
+            for index, (segment, text) in enumerate(zip(segments, segment_prompts, strict=True)):
+                data = text.encode("utf-8")
+                (stage / segment_prompt_name(index)).write_bytes(data)
+                segment["prompt"] = {"path": segment_prompt_name(index), "sha256": files.sha256_bytes(data)}
+            job["segments"] = segments
         files.write_json(stage / JOB_FILE, job)
     final = output.parent.resolve() / output.name
     return {"output": str(final), "metadata": str(final / JOB_FILE), "input": str(final / INPUT_FILE),
             "prompt": str(final / PROMPT_FILE), "action": template.name, "referenceScale": used_scale,
             "referenceRoot": [actual_root[0], actual_root[1]], "keyColor": used_key, "workRegion": region,
             "padding": list(padding), "warnings": len(warnings),
-            "keyframe": str(final / KEYFRAME_FILE) if keyframe_rgb is not None else None}
+            "keyframe": str(final / KEYFRAME_FILE) if keyframe_rgb is not None else None,
+            "keyframes": [str(final / keyframe_name(i)) for i in range(len(poses))],
+            "segments": len(poses)}
 

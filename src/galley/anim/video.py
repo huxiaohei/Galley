@@ -198,6 +198,45 @@ def bounce(source: StrPath, out: StrPath, timeout: float = DEFAULT_TIMEOUT) -> P
     return target
 
 
+def join(parts: Sequence[StrPath], out: StrPath, *, bounce: bool = False,
+         timeout: float = DEFAULT_TIMEOUT) -> dict[str, Any]:
+    """分段拍的几段片子按顺序接成一段，写成 ``out``（H.264，近乎无损）；``bounce`` 时再接上整段的倒放。
+    后一段的第一帧和前一段的最后一帧是同一张关键帧，接的时候去掉；各段换成第一段的大小和帧率。
+
+    返回 ``{"path", "frames", "marks"}``：``frames`` 是接好后的帧数（估的，按各段的帧数和帧率算），
+    ``marks`` 是每段的最后一帧（也就是每张关键帧）落在整段的第几成（帧号 / 帧数）。"""
+    if not parts:
+        raise ValueError("join needs at least one part")
+    infos = [probe(p) for p in parts]
+    width, height = infos[0]["width"], infos[0]["height"]
+    rate = infos[0].get("fps_rational") or "30/1"
+    base = float(Fraction(str(rate)))
+    chains: list[str] = []
+    counts: list[int] = []
+    for i, info in enumerate(infos):
+        own = float(Fraction(str(info.get("fps_rational") or rate)))
+        frames = max(1, round(int(info.get("nb_frames") or 1) * base / own))
+        counts.append(frames if i == 0 else max(1, frames - 1))
+        trim = ",trim=start_frame=1" if i else ""
+        chains.append(f"[{i}:v]fps={rate},scale={width}:{height},setsar=1{trim},setpts=PTS-STARTPTS[p{i}]")
+    joined = "".join(f"[p{i}]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=0"
+    if bounce:
+        graph = ";".join([*chains, f"{joined}[j]", "[j]split[a][b]", "[b]reverse[r]",
+                          "[a][r]concat=n=2:v=1:a=0[v]"])
+    else:
+        graph = ";".join([*chains, f"{joined}[v]"])
+    argv = [ffmpeg_path(), "-y", "-v", "error"]
+    for p in parts:
+        argv += ["-i", str(p)]
+    target = Path(out)
+    run([*argv, "-filter_complex", graph, "-map", "[v]", "-an", "-c:v", "libx264", "-crf", "8",
+         "-pix_fmt", "yuv420p", str(target)], timeout)
+    forward = sum(counts)
+    total = forward * 2 if bounce else forward
+    ends = [sum(counts[:i + 1]) - 1 for i in range(len(counts))]
+    return {"path": str(target), "frames": total, "marks": [round(e / total, 6) for e in ends]}
+
+
 def _feed(argv: list[str], chunks: Iterable[bytes], timeout: float) -> None:
     """Run ffmpeg with ``chunks`` streamed to stdin (one frame in memory at a time)."""
     with (tempfile.TemporaryFile() as errors,

@@ -19,6 +19,13 @@ actions:
     # headroom: 0.5                     # 头顶上方空出身高的几成；攻击、施法、胜利默认 0.4，其余 0
     # model: video_kling                # 这个动作用哪个视频模型（模型组名、provider:model 或声明过的模型名）
     # keyframe: keys/attack_strike.png  # 关键帧：在原画上改出"打到位"的那一下（同样大小、透明底），当视频的最后一帧
+    # keyframes:                        # 几张关键帧分段拍再接起来（和 keyframe 二选一）：原画 → 第一张 → 第二张……
+    #   - image: keys/attack_windup.png #   蓄力到顶
+    #     brief: 双手把刀向后上方抡起，举到头顶
+    #     share: 0.6                    #   可选：这一段占出手时长的几成
+    #   - image: keys/attack_strike.png #   劈到底，打击点
+    #     brief: 跨步劈到右前方
+    #     hit: true                     #   可选：只能标在最后一张
   - id: defeat
     action: defeat
     brief: 向后倒下，刀脱手
