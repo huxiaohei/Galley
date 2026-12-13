@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -143,3 +144,22 @@ def test_selected_frames_follow_the_window(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(P, "_step_result", lambda job, step: results[step])
     job = J.AnimJob(dir=tmp_path, stage=P.CUT, token="t")
     assert [p.name for p in P._selected_frames(job)] == expected
+
+
+def test_single_action_godot_files_carry_the_action(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake_godot(packages: list[Path], target: Path, *, name: str, default: str) -> dict[str, Any]:
+        seen.update(name=name, default=default)
+        return {}
+
+    import galley.anim.export as ex
+    import galley.anim.export_godot as eg
+    job = _job(tmp_path)
+    job.update(lambda r: setattr(r, "character", "hero"))
+    monkeypatch.setattr(eg, "export_godot", fake_godot)
+    monkeypatch.setattr(ex, "package", lambda options: {})
+    monkeypatch.setattr(ex.PackageOptions, "create", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(P, "_step_result", lambda j, step: {"frames": str(tmp_path), "selection": "s.json"})
+    P.export(job, formats=("png",), godot=True)
+    assert seen == {"name": "hero-attack", "default": "hero-attack"}

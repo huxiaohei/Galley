@@ -461,7 +461,7 @@ def export(job: J.AnimJob, *, formats: tuple[str, ...] = ("png", "webm"), godot:
                 "duration_ms": summary.get("durationMs"), "verified": checked is not None, "godot": None}
         if godot:
             target = _clear(job.path("godot"))
-            export_godot([out], target, name=record.character, default=label)
+            export_godot([out], target, name=label, default=label)
             done["godot"] = str(target)
     return J.finish(job, PACKAGE, key, done)
 
