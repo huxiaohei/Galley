@@ -121,6 +121,10 @@ galley anim final  <动作目录> --godot                                       
 
 所有命令都支持 `--json`。
 
+**`run` 报"动画处理失败"时**：视频已经生成、钱已经花了，选项也存下了，不用重新 `run`：
+- `no gait period … the motion does not repeat`：走路、跑的步子太小，找不到循环。带修正语句重拍：`retake <动作目录> --fix steady-cycle --fix visible-motion --note "步子大一点，节奏均匀"`（2026-12-13 刀兵的走路就是这样救回来的）。
+- 抠图、对位一类的报错：先看 `matte/`、`register/` 下的报告；换底色要改清单里的 `key` 再 `run`，视频的输入图变了，要重新生成（花钱）。
+
 ## 批量：一个角色的几个动作一次做完
 
 清单里写 `kind: anim`，格式见 `examples/batch/anim_smoke.yaml`：

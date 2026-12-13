@@ -50,6 +50,16 @@ uv run galley comfy install
 
 它在 ComfyUI 的 `custom_nodes/` 下建一个链接 `galley_nodes`，在侧边栏的工作流目录下建一个 `Galley` 链接；旧版留下的链接会一起去掉。
 
+**重启要彻底退出。** ComfyUI Desktop 关掉窗口后，后台的 ComfyUI 还在跑，再点开只是重开窗口，节点还是旧的。要在菜单栏选「Comfy Desktop → 退出」（或 Cmd+Q），也可以在终端里：
+
+```bash
+osascript -e 'quit app "Comfy Desktop"'
+lsof -nP -iTCP:8188 -sTCP:LISTEN     # 没有输出才是真的停了
+open -a "Comfy Desktop"
+```
+
+打开后有时会停在选择安装的界面，要点一下对应的安装，ComfyUI 才会启动。
+
 ## 6. 检查一遍
 
 保持 ComfyUI 开着：
