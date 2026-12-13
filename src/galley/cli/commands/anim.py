@@ -103,8 +103,9 @@ def run(
             return
         tag = common.new_tag("anim")
         router = Router.from_settings(load_settings())
+        # 先存选项：后面哪一步失败了（视频已经花钱生成了），也能接着 retake、recut
+        runner.save_options(runner.step_errors(lambda: runner.action_job(opts)).dir, opts)
         job = runner.step_errors(lambda: runner.run_chain(opts, router, tag=tag, qc=qc))
-        runner.save_options(job.dir, opts)
         _report(job, tag=tag, as_json=as_json)
 
     common.guarded(as_json, body)

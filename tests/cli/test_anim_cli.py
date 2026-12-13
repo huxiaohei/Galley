@@ -93,6 +93,21 @@ def test_run_saves_options_and_recut_reuses_them(setup: Path, monkeypatch: pytes
     assert again["cut_seconds"] == 0.6
 
 
+def test_run_keeps_options_when_a_later_step_fails(setup: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(opts: anim_runner.RunOptions, router: Any, **_: Any) -> J.AnimJob:
+        raise ValueError("no gait period: the motion does not repeat")
+    monkeypatch.setattr(anim_runner, "run_chain", broken)
+    clip = setup / "given.mp4"
+    clip.write_bytes(b"v")
+    r = runner.invoke(cli.app, ["anim", "run", str(setup / "briefs.yaml"), "--item", "attack", "--clip", str(clip),
+                                "--out", str(setup / "out"), "--json"])
+    assert r.exit_code == 3 and json.loads(r.stdout)["error"]["code"] == "anim_step_failed"
+    saved = list((setup / "out").rglob(anim_runner.OPTIONS))
+    assert len(saved) == 1 and saved[0].parent.name == "attack"   # 视频已经花了钱，retake、recut 还能接着做
+    _, opts = anim_runner.load_options(saved[0].parent)
+    assert opts.item == "attack" and opts.clips == [str(clip.resolve())]
+
+
 def test_retake_needs_something_to_change_and_a_generated_job(setup: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(anim_runner, "run_chain", _fake_chain([]))
     clip = setup / "given.mp4"

@@ -75,6 +75,14 @@ def need(router: Router | None) -> Any:
     return router if router is not None else _NoRouter()
 
 
+def action_job(opts: RunOptions) -> J.AnimJob:
+    """这次要做的动作的任务（动作目录在这时就定下来了，原画换了时旧的挪走）。"""
+    briefs = load_anim_briefs(Path(opts.briefs))
+    base = J.create(briefs.master_path(), Path(opts.root), character=briefs.character, key=briefs.key,
+                    target_height=briefs.target_height)
+    return J.for_action(base, briefs.get(opts.item))
+
+
 def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[str] | None = None,
               feedback: str = "", qc: bool = False) -> J.AnimJob:
     """从原画一路走到审阅。fixes 为 None 时沿用上次的修正语句和意见；给了就换成这些。"""
@@ -82,10 +90,7 @@ def run_chain(opts: RunOptions, router: Router | None, *, tag: str, fixes: list[
 
     video.set_ffmpeg_path(load_settings().ffmpeg)
     briefs = load_anim_briefs(Path(opts.briefs))
-    action = briefs.get(opts.item)
-    base = J.create(briefs.master_path(), Path(opts.root), character=briefs.character, key=briefs.key,
-                    target_height=briefs.target_height)
-    job = J.for_action(base, action)
+    job = action_job(opts)
     record = job.read()
     if not opts.clips:
         if router is None and not (record.prompt and record.prompt.get("key")):
