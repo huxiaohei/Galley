@@ -51,11 +51,12 @@ _REST = (0.0, CALM_SPAN_S, "hold exactly the supplied reference pose, nothing mo
 ACTIONS: dict[str, ActionTemplate] = {template.name: template for template in (
     ActionTemplate(
         "idle", "loop", "actor", True, NO_PADDING,
-        "Calm standing idle in place: breathing is clearly visible at game size, the chest and shoulders rise "
-        "and settle by a few pixels, and hair, cloth and attached parts follow with a gentle delay. The feet "
-        "stay planted on the same ground line.",
+        "Standing idle in place with deep, heavy, exaggerated breathing that reads at small game size: on "
+        "each breath the chest swells, the shoulders lift high and the head rises with them by about 5 percent "
+        "of the character's height, then everything sinks back down; held items, hair and cloth ride up and "
+        "down with the body and follow with a slight delay. The feet stay planted on the same ground line.",
         (_REST,
-         (0.4, 5.6, "two complete slow breathing cycles, about one every 2.6 seconds"),
+         (0.4, 5.6, "two complete big breathing cycles, about one every 2.6 seconds, each rise clearly visible"),
          (5.6, 6.0, "settle back into exactly the starting pose, position and scale")),
         "no steps, gestures, attacks, turning, whole-body sliding or large bobbing"),
     ActionTemplate(
