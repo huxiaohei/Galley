@@ -54,7 +54,7 @@ galley anim run    examples/anim/briefs.yaml --item attack [--style <风格卡>]
 galley anim recut  <动作目录> [--seconds 0.6 --hit 0.35 --hold 80 --finish pixel --height 80] [--allow-edge-touch 1%] [--padding L,T,R,B] [--frames 45,48,55-59 | --skip 61-63] [--keep-smears]   # 不花钱
 galley anim retake <动作目录> --fix face-visible --fix never-turn [--note "…"] [--brief "…"] [--segment 1] [--n 1]   # 要花钱
 galley anim accept <动作目录> --take 2                                                          # 不花钱
-galley anim final  <动作目录> [--formats png,webm] [--godot] [--name 名字]                       # 不花钱
+galley anim final  <动作目录> [--formats png,webm] [--godot] [--name 名字] [--allow-key-residue]   # 不花钱
 ```
 
 - **run** 做到审阅为止：生成视频（或用 `--clip` 给的现成视频）→ 初检 → 抠图、对位、后期、剪辑 → 接触表和预览动图，看图质检（`--no-qc` 关掉）。输出里有动作目录（默认 `outputs/anim/<角色>/<动作>/`）、每段视频的得分和问题、这次的花费。选项存在动作目录的 `cli.json`，之后几条命令沿用。

@@ -190,3 +190,24 @@ def test_retake_one_segment(setup: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert last["fixes"] == [] and last["feedback"] == ""   # 整个动作的那份不动
     r = runner.invoke(cli.app, ["anim", "retake", str(folder), "--segment", "3", "--json"])
     assert r.exit_code == 3 and json.loads(r.stdout)["error"]["code"] == "anim_bad_segment"
+
+
+def test_final_passes_the_key_residue_override(setup: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(anim_runner, "run_chain", _fake_chain([]))
+    clip = setup / "given.mp4"
+    clip.write_bytes(b"v")
+    r = runner.invoke(cli.app, ["anim", "run", str(setup / "briefs.yaml"), "--item", "attack", "--clip", str(clip),
+                                "--out", str(setup / "out"), "--json"])
+    folder = json.loads(r.stdout)["job"]
+    seen: list[bool] = []
+
+    def export(job: J.AnimJob, *, formats: tuple[str, ...], godot: bool, name: str,
+               allow_key_residue: bool) -> J.AnimJob:
+        seen.append(allow_key_residue)
+        return J.finish(job, pipeline.PACKAGE, "k", {"package": "p", "godot": None})
+
+    monkeypatch.setattr(pipeline, "export", export)
+    for extra, expected in (([], False), (["--allow-key-residue"], True)):
+        r = runner.invoke(cli.app, ["anim", "final", folder, *extra, "--json"])
+        assert r.exit_code == 0, r.output
+        assert seen[-1] is expected

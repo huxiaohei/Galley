@@ -88,13 +88,21 @@ class GalleyAnimExport:
                 "webm": ("BOOLEAN", {"default": True, "tooltip": "另出一份带透明的 WebM 视频（要 ffmpeg）。"}),
                 "godot": ("BOOLEAN", {"default": False, "tooltip": "另出 Godot 4 的 SpriteFrames 和场景。"}),
             },
-            "optional": {"name": ("STRING", {"default": "", "tooltip": "包的名字，空着用「角色-动作」。"})},
+            "optional": {
+                "name": ("STRING", {"default": "", "tooltip": "包的名字，空着用「角色-动作」。"}),
+                "allow_key_residue": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "导出时报「底色残留」，但你把成品帧放在深色底上看过、边上没有底色时打开，"
+                               "照样导出，包里会记下是人工放行的。"}),
+            },
         }
 
     @galley_errors
-    def run(self, anim: J.AnimJob, webm: bool = True, godot: bool = False, name: str = "") -> dict[str, Any]:
+    def run(self, anim: J.AnimJob, webm: bool = True, godot: bool = False, name: str = "",
+            allow_key_residue: bool = False) -> dict[str, Any]:
         formats = ("png", "webm") if webm else ("png",)
-        job = pipeline.export(anim, formats=formats, godot=godot, name=name.strip())
+        job = pipeline.export(anim, formats=formats, godot=godot, name=name.strip(),
+                              allow_key_residue=allow_key_residue)
         done = job.read().steps[pipeline.PACKAGE].result
         return {"ui": {"text": [str(done["package"])]}, "result": (str(done["package"]),)}
 

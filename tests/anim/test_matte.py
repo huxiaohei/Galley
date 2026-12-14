@@ -847,3 +847,26 @@ def test_matte_qa_does_not_count_a_crimson_outline_as_magenta_spill() -> None:
     spilled[8:32, 8:32] = (200, 40, 170, 255)
     spilled[12:28, 12:28] = (90, 110, 140, 255)
     assert fm.matte_qa(spilled, "magenta")["outer_ring_spill_fraction"] == 1.0
+
+
+def test_matte_qa_does_not_count_design_colours_of_the_master() -> None:
+    """A pink character's own edge colour is not magenta spill when the master has it (小乔, 2026-12-14);
+    a colour further than design_tolerance from every master colour still counts."""
+    sprite = np.zeros((40, 40, 4), np.uint8)
+    sprite[8:32, 8:32] = (210, 110, 160, 255)          # pink sleeve edge: min(R, B) - G = 50, balanced
+    sprite[12:28, 12:28] = (90, 110, 140, 255)
+    assert fm.matte_qa(sprite, "magenta")["outer_ring_spill_fraction"] == 1.0
+
+    master = np.zeros((10, 10, 4), np.uint8)
+    master[:5] = (215, 112, 158, 255)                   # within 12 of the sleeve edge
+    master[5:] = (255, 0, 255, 0)                       # transparent pixels give no design colour
+    palette = fm.design_palette(master)
+    assert palette.tolist() == [[215.0, 112.0, 158.0]]
+    report = fm.matte_qa(sprite, "magenta", design=palette)
+    assert report["outer_ring_spill_fraction"] == 0.0
+    assert report["outer_ring_design_px"] == report["outer_ring_px"] == 24 * 4 - 4
+    assert report["thresholds"]["design_tolerance"] == fm.DESIGN_TOLERANCE
+
+    far = fm.design_palette(np.full((2, 2, 4), (230, 140, 140, 255), np.uint8))   # 30 away
+    assert fm.matte_qa(sprite, "magenta", design=far)["outer_ring_spill_fraction"] == 1.0
+    assert fm.matte_qa(sprite, "magenta")["thresholds"]["design_tolerance"] is None

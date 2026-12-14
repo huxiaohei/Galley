@@ -342,6 +342,7 @@ class PackageOptions:
     budget_class: str | None = None
     key: str = "auto"
     allow_key_residue: bool = False
+    design: Path | None = None
     pixel_art: bool = False
     sampling: str | None = None
     resampler: str = "lanczos"
@@ -367,8 +368,9 @@ class PackageOptions:
                selection: str | os.PathLike[str] | None = None, registration: str | os.PathLike[str] | None = None,
                review: str | os.PathLike[str] | None = None, pipeline_meta: str | os.PathLike[str] | None = None,
                tiers: str | Sequence[TierSpec] | None = None, budget_class: str | None = None, key: str = "auto",
-               allow_key_residue: bool = False, pixel_art: bool = False, sampling: str | None = None,
-               resampler: str | None = None, body_height_px: float | None = None,
+               allow_key_residue: bool = False, design: str | os.PathLike[str] | None = None,
+               pixel_art: bool = False, sampling: str | None = None, resampler: str | None = None,
+               body_height_px: float | None = None,
                shadow: str | Sequence[float] | None = None, display_scale: float | None = None,
                cadence_ms: float | None = None, stride_world_units: float | None = None,
                speed_ref: float | None = None, cycles: float | None = None, terminal: bool = False,
@@ -417,7 +419,8 @@ class PackageOptions:
             selection=_optional_path(selection), registration=_optional_path(registration),
             review=_optional_path(review), pipeline_meta=_optional_path(pipeline_meta),
             tiers=tier_specs, budget_class=budget, key=str(key or "auto"),
-            allow_key_residue=bool(allow_key_residue), pixel_art=bool(pixel_art), sampling=chosen_sampling,
+            allow_key_residue=bool(allow_key_residue), design=_optional_path(design),
+            pixel_art=bool(pixel_art), sampling=chosen_sampling,
             resampler=chosen_resampler, shadow=_parse_shadow(shadow), terminal=bool(terminal),
             art_source=art_source, placeholder=bool(placeholder),
             crf_webm=_crf(crf_webm, 63, "crf-webm"), crf_packed=_crf(crf_packed, 51, "crf-packed"),
@@ -961,11 +964,13 @@ def _key_rgb(value: Any, label: str) -> tuple[int, int, int]:
 
 # --------------------------------------------------------------------------- analysis
 
-def analyze(frames: Sequence[Image.Image], fps: float, loop: bool, *, key: KeyInput = "magenta") -> dict[str, Any]:
+def analyze(frames: Sequence[Image.Image], fps: float, loop: bool, *, key: KeyInput = "magenta",
+            design: Any = None) -> dict[str, Any]:
     """只报诊断，从不凭图像外框认定接触或身份。
 
     cfed170 的外框和接缝诊断不变。``keyResidue`` 对每个不同的帧跑 matte_qa（不透明背景色像素、外圈溢色、
-    半透明、空洞）；``key=None`` 跳过（从没抠过背景的素材）。过不过由调用方的门槛决定。
+    半透明、空洞）；``key=None`` 跳过（从没抠过背景的素材）。过不过由调用方的门槛决定。``design`` 是原画的
+    颜色（matte.design_palette），外圈里原画本来就有的颜色不算溢色。
     """
     boxes = [bbox(im) for im in frames]
     valid = [b for b in boxes if b]
@@ -1003,15 +1008,16 @@ def analyze(frames: Sequence[Image.Image], fps: float, loop: bool, *, key: KeyIn
                   "Airborne poses may legitimately change bottom position; review at runtime scale."],
     }
     if key is not None:
-        report["keyResidue"] = key_residue(frames, key)
+        report["keyResidue"] = key_residue(frames, key, design=design)
     return report
 
 
-def key_residue(frames: Sequence[Image.Image | Frame], key: str | Sequence[float]) -> dict[str, Any]:
+def key_residue(frames: Sequence[Image.Image | Frame], key: str | Sequence[float], *,
+                design: Any = None) -> dict[str, Any]:
     """对每个不同的帧跑 matte.matte_qa，汇总给残留门槛用（report v2 P0-3）。
 
     每帧在透明度 <= RESIDUE_ALPHA_FLOOR（16）清零后的副本上量（D18）：看不见的缩放光晕不算残留，看得见的
-    背景色描边算。像素数是不同帧的总和；比例取最差的一帧；帧列表是片中的 0 起位置。
+    背景色描边算。像素数是不同帧的总和；比例取最差的一帧；帧列表是片中的 0 起位置。``design`` 见 analyze。
     """
     key_rgb = _key_rgb(key, "key")
     measured: dict[int, dict[str, Any]] = {}
@@ -1019,7 +1025,7 @@ def key_residue(frames: Sequence[Image.Image | Frame], key: str | Sequence[float
     for frame in frames:
         qa = measured.get(id(frame))
         if qa is None:
-            qa = measured[id(frame)] = matte.matte_qa(_residue_view(frame), key_rgb)
+            qa = measured[id(frame)] = matte.matte_qa(_residue_view(frame), key_rgb, design=design)
         per_position.append(qa)
     distinct = list(measured.values())
     spill = [q["outer_ring_spill_fraction"] for q in per_position]
@@ -1035,6 +1041,7 @@ def key_residue(frames: Sequence[Image.Image | Frame], key: str | Sequence[float
         "minSemitransparentFraction": round(min(semi), 6),
         "enclosedKeyPockets": int(sum(q["enclosed_key_pockets"] for q in distinct)),
         "keyHuedPx": int(sum(q["key_hued_px"] for q in distinct)),
+        "outerRingDesignPx": int(sum(q["outer_ring_design_px"] for q in distinct)),
         "limits": dict(RESIDUE_LIMITS),
         "thresholds": {**distinct[0]["thresholds"], "alpha_floor": RESIDUE_ALPHA_FLOOR},
         "method": (f"{distinct[0]['method']}; each frame measured on a copy with alpha <= {RESIDUE_ALPHA_FLOOR} "
@@ -1457,17 +1464,23 @@ def _build(opts: PackageOptions, progress: ProgressFn) -> _Package:
     sequence = [images[i] for i in timeline.indices]
     prepared, geometry = prepare(sequence, size, anchor, opts.max_side, opts.crop_union, resampler=opts.resampler)
     progress("residue", None, None, f"key-residue gate on {len(sequence)} frames (key from {key_source})")
-    diagnostics = analyze(sequence, float(timeline.rate), clip.loop_policy != "oneshot", key=key)
+    design = None
+    if opts.design is not None and key is not None:
+        with Image.open(opts.design) as master:
+            design = matte.design_palette(master)
+    diagnostics = analyze(sequence, float(timeline.rate), clip.loop_policy != "oneshot", key=key, design=design)
     residue = diagnostics.get("keyResidue")
+    if residue is not None and opts.design is not None:
+        residue["design"] = _input_ref(opts.design, "design colours")
     checks = residue_checks(residue, opts.allow_key_residue)
     if residue is not None and any(c["status"] == "fail" for c in checks):
         frames_hit = sorted(set(residue["framesWithOpaqueKey"]) | set(residue["framesOverRingSpill"]))
         raise QualityGateError(
             f"key residue: {residue['opaqueKeyPx']} opaque key px, outer-ring spill "
             f"{residue['maxOuterRingSpillFraction']:.1%} (limit {RESIDUE_LIMITS['outerRingSpillFraction']:.0%}) "
-            f"in clip frames {frames_hit[:12]}{' ...' if len(frames_hit) > 12 else ''}; re-key the frames "
-            "(video2dsprite clean with the soft matte) or pass --allow-key-residue to ship them with a recorded "
-            "override")
+            f"in clip frames {frames_hit[:12]}{' ...' if len(frames_hit) > 12 else ''}; look at those frames on a "
+            "dark background: if no key-coloured edge shows, ship them with a recorded override "
+            "(galley anim final --allow-key-residue); otherwise retake the clip")
 
     loop = clip.loop_policy != "oneshot"
     first_position: dict[int, int] = {}

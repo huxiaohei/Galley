@@ -52,6 +52,8 @@ KEY_MATERIAL_SHARE_MAX = 0.005   # subject owns no key-coloured material at or b
 KEY_TOLERANCE = 48.0             # RGB distance of key noise (codec ring noise p99.9 7, max 35)
 OVERLAP_DOMINANCE = 40.0         # a design colour this key-dominant fights the key (choose_key_color)
 SPILL_HUE_BALANCE = 0.5          # matte_qa: two-channel key spill keeps min/max of its channels at or above this
+DESIGN_TOLERANCE = 12.0          # matte_qa: a ring pixel this close (RGB) to a master colour is design, not spill
+DESIGN_ALPHA = 128               # design_palette: master pixels at least this opaque give the design colours
 LOCAL_BACKGROUND_RADIUS = 12     # px window of the local background estimate B(x)
 
 _LUMA = (0.299, 0.587, 0.114)
@@ -1246,8 +1248,33 @@ def flip_count(frames: Sequence[Any], *, delta: float = 0.25, raw: Sequence[Any]
 
 # --------------------------------------------------------------------------- QA and convenience
 
+def design_palette(master: Any, alpha: int = DESIGN_ALPHA) -> F32:
+    """原画里实际用到的颜色（透明度 >= ``alpha`` 的像素，去重），给 `matte_qa` 的 ``design`` 用。"""
+    pixels = _rgba(master)
+    colours = pixels[pixels[..., 3] >= alpha][:, :3]
+    return np.unique(colours, axis=0).astype(np.float32) if len(colours) else np.zeros((0, 3), np.float32)
+
+
+def _near_design(colours: Array, palette: F32, tolerance: float, model: _KeyModel) -> Mask:
+    """Which ``colours`` lie within ``tolerance`` (RGB) of a palette colour. Key dominance changes by at most
+    2x the RGB distance, so only palette colours that dominant can be near a key-hued pixel."""
+    near = np.zeros(len(colours), bool)
+    if not len(colours) or not len(palette):
+        return near
+    floor = float(_dominance(colours, model).min()) - 2.0 * tolerance
+    candidates = palette[_dominance(palette, model) >= floor]
+    limit = tolerance * tolerance
+    for start in range(0, len(colours), 256):
+        chunk = colours[start:start + 256, None, :]
+        for begin in range(0, len(candidates), 4096):
+            part = candidates[None, begin:begin + 4096, :]
+            near[start:start + 256] |= (((chunk - part) ** 2).sum(-1) <= limit).any(-1)
+    return near
+
+
 def matte_qa(rgba: Any, key: Any, *, key_tolerance: float = KEY_TOLERANCE, spill_threshold: float = 20.0,
-             min_pocket_area: int = 16) -> dict[str, Any]:
+             min_pocket_area: int = 16, design: Any = None,
+             design_tolerance: float = DESIGN_TOLERANCE) -> dict[str, Any]:
     """量抠好的 RGBA 图上的背景色残留（report v2 P0-3），给质检门槛和 matte_report.v1 用。
 
     `opaque_key_px`：透明度 >= 128 且离背景色在 `key_tolerance`（RGB）以内的像素数。
@@ -1257,6 +1284,10 @@ def matte_qa(rgba: Any, key: Any, *, key_tolerance: float = KEY_TOLERANCE, spill
     区域（`remove_enclosed_pockets` 的规则，`max_dist` = key_tolerance / 2）。另有 `key_hued_px`
     （透明度 >= 128 且偏向度 >= 100：光晕或设计色，仅供参考）、`visible_px`、`outer_ring_px` 和各阈值。
     传抠图用的那个背景色。
+
+    ``design``（`design_palette` 给的原画颜色）不为空时，外圈里离某个原画颜色不超过 ``design_tolerance``
+    （RGB 距离）的像素是角色本来的颜色，不算溢色（粉色、红色角色的衣边本来就偏品红）；这样排除的个数在
+    `outer_ring_design_px`。
     """
     pixels = _rgba(rgba)
     key_rgb = _key_rgb(key)
@@ -1278,6 +1309,13 @@ def matte_qa(rgba: Any, key: Any, *, key_tolerance: float = KEY_TOLERANCE, spill
     padded = np.pad(visible, 1)
     inner = padded[1:-1, 1:-1] & padded[:-2, 1:-1] & padded[2:, 1:-1] & padded[1:-1, :-2] & padded[1:-1, 2:]
     ring = visible & ~inner
+    design_px = 0
+    if design is not None:
+        suspects = key_hue & ring
+        own = _near_design(colour[suspects], np.asarray(design, np.float32).reshape(-1, 3), design_tolerance, model)
+        design_px = int(own.sum())
+        ys, xs = np.nonzero(suspects)
+        key_hue[ys[own], xs[own]] = False
     _, pockets = _key_pockets(pixels, key_rgb, min_pocket_area, key_tolerance / 2.0)
     visible_px = int(visible.sum())
     return {
@@ -1289,9 +1327,11 @@ def matte_qa(rgba: Any, key: Any, *, key_tolerance: float = KEY_TOLERANCE, spill
         "key_hued_px": int((opaque & key_hue & (dominance >= 100)).sum()),
         "visible_px": visible_px,
         "outer_ring_px": int(ring.sum()),
+        "outer_ring_design_px": design_px,
         "thresholds": {"key_tolerance": key_tolerance, "spill_threshold": spill_threshold,
                        "min_pocket_area": min_pocket_area, "opaque_alpha": 128,
-                       "spill_hue_balance": SPILL_HUE_BALANCE},
+                       "spill_hue_balance": SPILL_HUE_BALANCE,
+                       "design_tolerance": design_tolerance if design is not None else None},
         "method": ("forge_matte.matte_qa v1: straight-colour key distance and dominance on the keyed image; "
                    "two-channel keys count spill only where the key channels are balanced"),
     }

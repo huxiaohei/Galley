@@ -170,6 +170,25 @@ def test_allow_key_residue_is_recorded(tmp_path: Path) -> None:
     assert read(tmp_path / "out" / "provenance.json")["params"]["allowKeyResidue"] is True
 
 
+def test_design_master_exempts_its_own_colours(tmp_path: Path) -> None:
+    """With the master as design reference, a ring the master itself has passes; the override is recorded."""
+    clean = tmp_path / "clean"
+    write_frames(clean, [body(dx=d, fringe=True) for d in range(3)])
+    master = tmp_path / "master.png"
+    Image.fromarray(np.full((8, 8, 4), (210, 70, 200, 255), np.uint8)).save(master)
+    manifest = E.build_package(options(clean, tmp_path / "out", design=str(master)))
+    residue = manifest["qa"]["keyResidue"]
+    assert residue["maxOuterRingSpillFraction"] == 0.0 and residue["outerRingDesignPx"] > 0
+    assert residue["design"]["path"] == "master.png" and residue["design"]["role"] == "design colours"
+
+    other = tmp_path / "other.png"
+    Image.fromarray(np.full((8, 8, 4), (40, 160, 210, 255), np.uint8)).save(other)
+    with pytest.raises(E.QualityGateError, match="galley anim final --allow-key-residue"):
+        E.build_package(options(clean, tmp_path / "out2", design=str(other)))
+    manifest = E.build_package(options(clean, tmp_path / "out3", design=str(other), allow_key_residue=True))
+    assert manifest["qa"]["allowKeyResidue"] is True
+
+
 def test_key_none_and_pipeline_meta_key(tmp_path: Path) -> None:
     """--key none skips the gate (native alpha); auto reads the matte key of pipeline-meta.json."""
     clean = tmp_path / "clean"

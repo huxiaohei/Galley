@@ -878,10 +878,17 @@ def review(job: J.AnimJob, *, router: ChatRouter | None = None, style: StyleCard
     return J.finish(job, REVIEW, key, done)
 
 
+# 底色残留检查改了量法（2026-12-14 起对照原画的颜色）时加一，已有的包下次 final 重新打。
+RESIDUE_VERSION = 2
+
+
 def export(job: J.AnimJob, *, formats: tuple[str, ...] = ("png", "webm"), godot: bool = False,
-           name: str = "") -> J.AnimJob:
+           name: str = "", allow_key_residue: bool = False) -> J.AnimJob:
     """打包：PNG 图集、WebM、animation.json（3.0），解码校验通过才算数；godot 时另出 Godot 的 SpriteFrames。
-    写 package/（和 godot/）。"""
+    写 package/（和 godot/）。
+
+    底色残留检查拿原画的颜色对照（外圈里原画本来就有的颜色不算溢色）；``allow_key_residue`` 是看过成品后
+    放行，记进包的 QA 和 provenance。"""
     from galley.anim import export as ex
     from galley.anim.export_godot import export_godot
 
@@ -890,7 +897,10 @@ def export(job: J.AnimJob, *, formats: tuple[str, ...] = ("png", "webm"), godot:
     assert action is not None
     fin = _step_result(job, FINISH)
     label = name or f"{record.character}-{action.id}"
-    params = {"formats": list(formats), "godot": godot, "name": label}
+    master = job.path(J.MASTER)
+    design = master if master.is_file() else None
+    params = {"formats": list(formats), "godot": godot, "name": label, "residue": RESIDUE_VERSION,
+              "allow_key_residue": allow_key_residue}
     out, key, done = J.cached(job, PACKAGE, params)
     if done is None:
         options = ex.PackageOptions.create(
@@ -898,11 +908,12 @@ def export(job: J.AnimJob, *, formats: tuple[str, ...] = ("png", "webm"), godot:
             loop=action.kind == "loop", terminal=action.kind == "hold",
             selection=Path(_step_result(job, CUT)["selection"]), source_size=fin.get("size"),
             source_anchor=fin.get("anchor"), key=_step_result(job, PREPARE).get("key_color", "auto"),
-            pixel_art=fin.get("mode") in ("pixel", "hibit"))
+            allow_key_residue=allow_key_residue, design=design, pixel_art=fin.get("mode") in ("pixel", "hibit"))
         summary = ex.package(options)
         checked = ex.verify(out) if "webm" in formats else None
         done = {"package": str(out), "manifest": str(out / "animation.json"), "frames": summary.get("frameCount"),
-                "duration_ms": summary.get("durationMs"), "verified": checked is not None, "godot": None}
+                "duration_ms": summary.get("durationMs"), "verified": checked is not None, "godot": None,
+                "allow_key_residue": allow_key_residue}
         if godot:
             target = _clear(job.path("godot"))
             export_godot([out], target, name=label, default=label)

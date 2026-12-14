@@ -183,6 +183,7 @@ galley anim final  <动作目录> --godot                                       
 常用选项：
 - `run`：`--model <模型>`（见上文"按动作选视频模型"）、`--clip <视频>`（用现成的视频，不生成；有关键帧时也不倒放）、`--n 2`（一次拍两段挑好的）、`--no-qc`（不看图）、`--finish pixel`、`--height 80`、`--out <文件夹>`（默认 `outputs/anim/`）、`--dry-run`（只估费用；分段拍时按段列出）、`--max-cost`、`--segment-seconds 4`（分段拍时每段几秒）。
 - `recut`：剪辑的参数之外，`--frames 45,48,51,55-59,64,145`（手动指定播哪几帧，`auto` 回到自动挑）、`--skip 61-63`（手动排除，倒放里的同一帧一起排除，`none` 清掉；和 `--frames` 二选一）、`--keep-smears`（不自动跳拖影帧，`--skip-smears` 改回来）。这几个是对着当前接受的那段视频写的，接受了别的一段就不再用。还可以换 `--finish`、`--height`、`--colour-lock/--no-colour-lock`、`--lock-feet/--free-feet`、`--protect <颜色>`（抠图时不抠的颜色）、`--allow-edge-touch 1%`（见下文）、`--padding L,T,R,B`（成品画布四周留的边，原画像素；人物伸出画布时本来就会自动扩，一般不用写，`auto` 回到按动作定的）。
+- `final`：`--allow-key-residue`（见下文"导出时报底色残留"）。
 - `retake`：`--note` 的意见和清单里的描述矛盾时以意见为准（扩写会按意见改写整个动作）；想彻底换个做法时用 `--brief "<新描述>"`，只对这个动作目录有效，清单不改，`--brief ""` 回到清单里的。`--model` 换模型，之后的重拍都用它，`--model ""` 回到清单里的。`--segment N` 分段拍时只重拍第 N 段（见上文）。
 
 `recut`、`accept`、`final` 只用已经拍好的视频，不会去要新的一段。每段视频都按拍它时的摆放对位：2026-12-13 加头顶留空之前拍的攻击、施法、胜利，会按当时"不留空"的摆放补一份再对位，所以更新前的片子也能接着 `accept`、`recut`。
@@ -193,6 +194,7 @@ galley anim final  <动作目录> --godot                                       
 - `no gait period … the motion does not repeat`：走路、跑的步子太小，找不到循环。带修正语句重拍：`retake <动作目录> --fix steady-cycle --fix visible-motion --note "步子大一点，节奏均匀"`（2026-12-13 刀兵的走路就是这样救回来的）。
 - `video-edge-touch: the subject touches the video frame border in frames …`：人物（多半是举起来的兵器）冒出了视频画面。报错里写了贴边的部分最多占人物的几成；只是刀尖冒出去一点点时可以接受被切掉，`recut <动作目录> --allow-edge-touch 1%` 照常往下做，不用重拍（编辑器里是「对位」节点的 `edge_touch`）。冒出去的多了就要重拍，必要时把清单里的 `headroom` 写大。
 - 人物在视频画面里、但伸出了成品画布（比如刀平伸出去，超出动作周围留的边）：不再报错，自动把那几边扩到放得下，输出里会写"留边自动扩到 …"。只多留透明边，不缩人；同一个角色各动作的画布大小因此可能不一样，引擎里按锚点（脚底）对齐就行。
+- `final` 报 `key residue: … outer-ring spill 2.9% (limit 1%) in clip frames [0, 1, 2, 3, 7]`：导出前会量成品帧最外一圈像素里有多少偏底色，超过 1% 就不打包。原画里本来就有的颜色（误差 12 以内）不算，所以粉色、红色的衣服不会被当成底色；但衣边的暗红被底色染偏一点点也会被量出来，眼睛往往看不出。把报错里的那几帧（编号是成品里的第几帧，从 0 数）放在深色底上看：看不出底色边就 `final <动作目录> --allow-key-residue` 放行，包里的 QA 记成 warn 并写明是人工放行的（编辑器里是「导出」节点的 `allow_key_residue`）；看得出就重拍。批量导出时遇到它，对那个动作目录单独跑一次 `final --allow-key-residue`。
 - 抠图、对位一类的报错：先看 `matte/`、`register/` 下的报告；换底色要改清单里的 `key` 再 `run`，视频的输入图变了，要重新生成（花钱）。
 
 ## 批量：一个角色的几个动作一次做完

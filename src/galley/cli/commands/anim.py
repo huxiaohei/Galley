@@ -379,6 +379,9 @@ def final(
     formats: str = typer.Option("png,webm", "--formats", help="png、webm，逗号隔开"),
     godot: bool = typer.Option(False, "--godot", help="另出 Godot 4 的 SpriteFrames 和场景"),
     name: str = typer.Option("", "--name", help="包的名字，默认 <角色>-<动作>"),
+    allow_key_residue: bool = typer.Option(
+        False, "--allow-key-residue",
+        help="底色残留检查没过、但看过成品帧确认没有底色边时放行，放行记进包里"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """导出动画包：PNG 图集、带透明的 WebM、animation.json，解码核对一遍；--godot 另出 Godot 的资源。不花钱。"""
@@ -388,7 +391,8 @@ def final(
         if not chosen or set(chosen) - {"png", "webm"}:
             raise InputError("anim_bad_formats", "--formats 只能是 png、webm，逗号隔开")
         job = runner.step_errors(lambda: runner.run_chain(opts, None, tag="anim/final"))
-        job = runner.step_errors(lambda: pipeline.export(job, formats=chosen, godot=godot, name=name.strip()))
+        job = runner.step_errors(lambda: pipeline.export(job, formats=chosen, godot=godot, name=name.strip(),
+                                                             allow_key_residue=allow_key_residue))
         done = job.read().steps[pipeline.PACKAGE].result
         _report(job, tag=None, as_json=as_json, extra={"package": done["package"], "godot": done.get("godot")})
 

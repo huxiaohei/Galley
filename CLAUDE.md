@@ -263,6 +263,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
   - **手动**：`--frames`（`RunOptions.frames`）走 `retime` 的 `spans`，每帧一样长，倒放的片子里正中那帧在里面时记成打击点；`--skip`（`RunOptions.skip`）二选一。两样都记下 `frames_take`，接受了别的一段就不用（帧号只对那一段有意义）。`--keep-smears` 关掉自动跳（`skip_smears`，连质检报的一起不跳）。
   - 剪辑的缓存参数里带 `pick`（版本号、手动的帧、质检报的帧），所以更新后第一次 recut 会按新办法重剪一次。
   - 有关键帧时 `actions.with_keyframe` 的那句时间轴要求"每帧清晰、没有动态模糊、拖影和刀光"，没有真实拍过；它让提示词变了，下次 `retake` 是新的一段，`recut` 照旧用已有的视频。
+- **底色残留检查对照原画的颜色**（2026-12-14 小乔的出手被拦：品红底，外圈溢色 2.9%，限 1%，美术看不出品红边，而 `--allow-key-residue` 命令行上没有）。`export.package` 对每帧外圈量偏底色的像素（`matte.matte_qa`，偏向度 > 20 且两个通道平衡）。现在 `pipeline.export` 把动作目录的 `master.png` 作为 `PackageOptions.design` 传进去，`matte.design_palette` 取原画透明度 ≥ 128 的颜色，外圈里离某个原画颜色不超过 `DESIGN_TOLERANCE`（RGB 12）的不算溢色，个数记在 `keyResidue.outerRingDesignPx`，原画记在 `keyResidue.design`。实测：貂蝉被标的外圈像素全在原画颜色 12 以内；小乔的只有一部分（2.9% → 1.9%），其余是衣边暗红被染得 G 降约 8、B 升约 12，是真的轻微溢色，所以仍要人看过后 `final --allow-key-residue`（节点「导出」的 `allow_key_residue`）放行，放行记进包的 QA（warn）和 provenance。量法变了，`pipeline.RESIDUE_VERSION` 进了打包的缓存参数，已有的包下次 `final` 会重打。批量的 `finalize` 没有放行的开关。`key: auto` 选底色用的是偏向度 ≥ 40（`OVERLAP_DOMINANCE`），小乔的粉色够不到，所以仍选品红；没有改成"粉色角色换绿底"。
 - **参考视频（`motion_ref`）没做**：中转站的 `input_references` 里视频只认公开的 http 地址（happywan 的说明写明不认 data: URL，别的没写），本机文件要先传到哪里没有定，seedance 还不许它和首尾帧一起用。
 - **不花钱的命令不去要新视频**：`run_chain` 在 `router is None` 且已经有视频时走 `pipeline.use_takes`，不调 `generate`。模板或摆放改过、提示词变了时，`recut`、`accept`、`final` 以前会因为"这个提示词还缺一段"报 `anim_would_pay`。
 - **碰边容忍**：对位的 `video-edge-touch` 默认一碰就报错。`ApplyOptions.max_edge_share`：碰边的帧里贴着边（最外 `EDGE_BAND` 6 像素）的主体像素占这一帧主体的比例都不超过它时只记警告，`canvas-overflow` 也一起放宽（`_edge_share`，检查结果里有 `edgeShare`）。命令行是 `--allow-edge-touch 1%`（存进 `cli.json` 的 `edge_touch`），节点是「对位」的 `edge_touch`。需求方量过的那段是 15 帧、0.54%。
@@ -335,6 +336,7 @@ ComfyUI 的图不能成环，节点之间也只能顺着连线传数据。凡是
 | 加修正语句、改初检项对应哪些修正语句 | `src/galley/prompting/templates/anim/fix_clauses.yaml`（`clauses`、`gatefix`）；初检项到分类的换算在 `anim/gates.py` 的 `CHECK_GATES` |
 | 加动作类型、改某类动作的默认时长、画布留白和头顶留空 | `anim/actions.py` 的 `ACTIONS`（`padding`、`headroom`），清单这边的 `anim/briefs.py` 的 `ACTION_KINDS`、`DEFAULT_SECONDS` |
 | 换图生视频的模型 | 配置：写进那一家的 `video_models`、`profiles.video` 和 `pricing`；各模型的时长、分辨率、提示词上限（`max_prompt`）写在 `params`，内置的上限在 `providers/video/unified.py` 的 `PROMPT_LIMITS`。只给某个动作换：清单的 `model` 或 `--model` |
+| 调整导出时底色残留检查的宽严 | `anim/export.py` 的 `RESIDUE_LIMITS`；原画颜色的容差在 `anim/matte.py` 的 `DESIGN_TOLERANCE`（改了把 `pipeline.RESIDUE_VERSION` 加一） |
 | 调整拖影帧、补帧的判断 | `anim/pick.py` 的 `SMEAR_GROWTH`、`SMEAR_PIECE`、`JUMP_CHANGE`、`JUMP_GAIN`；质检里哪些修正语句算拖影在 `pipeline.SMEAR_CLAUSES` |
 | 改关键帧的时间轴（什么时候到位、停多久） | `anim/actions.py` 的 `with_keyframe`、`KEYFRAME_MOVE_S`；倒放在 `anim/video.py` 的 `bounce` |
 | 改分段拍每段的时间轴、默认秒数、怎么接 | `anim/actions.py` 的 `segment_template`、`SEGMENT_ARRIVE_S`；`anim/prepare.py` 的 `SEGMENT_DURATION_S`（`pipeline.SEGMENT_SECONDS` 一起改）；接片子在 `anim/video.py` 的 `join`，选哪几段接在 `pipeline._generate_segments` |
